@@ -1,0 +1,5 @@
+{$HUB_BASE_URL} {
+    @private path /worker/*
+    respond @private 404
+    reverse_proxy hub:8080
+}

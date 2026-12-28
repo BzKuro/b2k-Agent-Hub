@@ -1,0 +1,178 @@
+"""Remote MCP entrypoint, owner dashboard and private worker protocol."""
+import asyncio, base64, os, secrets, logging, json, httpx
+from contextlib import asynccontextmanager
+from urllib.parse import urlsplit, quote
+from mcp.server.fastmcp import FastMCP
+from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp.client.streamable_http import streamable_http_client
+from mcp import ClientSession
+from pydantic import AnyHttpUrl
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response, RedirectResponse
+from .store import Store, MAX_TOTAL, MAX_FILES, MAX_FILE, TERMINAL, now, bounded
+from .auth import OAuth, equal
+from .projects import Projects
+from .web import install_web
+
+os.umask(0o077)
+BASE=os.environ["HUB_BASE_URL"].rstrip("/")
+parts=urlsplit(BASE)
+DEV=os.getenv("ALLOW_HTTP_DEV")=="1"
+if not parts.netloc or parts.path or parts.query or parts.fragment or parts.username or (parts.scheme!="https" and not (DEV and parts.scheme=="http" and parts.hostname in ("localhost","127.0.0.1"))):
+    raise RuntimeError("HUB_BASE_URL must be an HTTPS origin")
+PASSWORD=os.environ["ADMIN_PASSWORD"]
+WORKER_KEY=os.environ["WORKER_TOKEN"]
+if len(PASSWORD)<20 or len(WORKER_KEY)<32:raise RuntimeError("Generate strong administrator and worker secrets")
+store=Store(os.getenv("HUB_DB","/data/hub.sqlite3"))
+projects=Projects(store)
+oauth=OAuth(store,BASE,PASSWORD,os.getenv("OAUTH_REDIRECT_ALLOWLIST","").split())
+logger=logging.getLogger("hub")
+
+@asynccontextmanager
+async def lifecycle(server):
+    async def reap():
+        while True:
+            await asyncio.to_thread(store.reap)
+            await asyncio.sleep(20)
+    t=asyncio.create_task(reap())
+    try:yield {}
+    finally:t.cancel()
+
+mcp=FastMCP("B2K Agent Hub",instructions="Delegate independent, non-sensitive repetitive tasks to WorkBuddy. Return short results and artifact IDs. You own review; never treat worker claims as verified. No automatic merge.",
+    auth_server_provider=oauth,auth=AuthSettings(issuer_url=AnyHttpUrl(BASE),resource_server_url=AnyHttpUrl(BASE+"/mcp"),
+    client_registration_options=ClientRegistrationOptions(enabled=True,valid_scopes=["jobs","offline_access"],default_scopes=["jobs","offline_access"]),
+    revocation_options=RevocationOptions(enabled=True),required_scopes=["jobs"]),
+    host="0.0.0.0",port=8080,stateless_http=True,json_response=True,streamable_http_path="/mcp",
+    max_request_body_size=24*1024*1024,
+    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True,allowed_hosts=[parts.netloc,"hub:8080","127.0.0.1:8080","localhost:8080"],allowed_origins=[BASE]),
+    lifespan=lifecycle)
+def decode_files(files):
+    files=files or {}
+    if not isinstance(files,dict) or len(files)>MAX_FILES:raise ValueError("Invalid files")
+    if sum(len(x) for x in files.values())>MAX_TOTAL*4//3+MAX_FILES*4:raise ValueError("Input exceeds size limit")
+    return {k:base64.b64decode(v,validate=True) for k,v in files.items()}
+
+@mcp.tool()
+def submit_task(title:str,instruction:str,mode:str="workspace",project_id:str|None=None,
+                input_files:dict[str,str]|None=None,artifact_ids:list[str]|None=None,origin:str="chatgpt",executor:str="workbuddy")->dict:
+    """Queue an independent task, including goal, constraints, and acceptance criteria. Text/workspace/project modes; files are base64. Project mode requires an approved project ID and creates a draft PR only for changes. Returns task ID immediately."""
+    return store.submit(title,instruction,mode,origin,decode_files(input_files),artifact_ids,project_id=project_id,executor=executor)
+@mcp.tool()
+def get_task(task_id:str,include_log:bool=False)->dict:
+    """Read compact task status, result summary, artifact metadata, draft PR. Request log only when debugging."""
+    return store.get(task_id,include_log)
+@mcp.tool()
+def list_tasks(status:str|None=None,limit:int=20,offset:int=0)->list[dict]:
+    """List tasks without full logs or prompts."""
+    return store.list(limit,status,offset)
+@mcp.tool()
+async def wait_task(task_id:str,seconds:int=18)->dict:
+    """Wait at most 20 seconds for a task; do not repeatedly poll if other useful work is possible."""
+    end=asyncio.get_running_loop().time()+max(0,min(seconds,20))
+    while True:
+        r=store.get(task_id)
+        if r["status"] in TERMINAL or asyncio.get_running_loop().time()>=end:return r
+        await asyncio.sleep(2)
+@mcp.tool()
+def get_artifact(artifact_id:str,offset:int=0,length:int=6000,encoding:str="text")->dict:
+    """Read a requested artifact slice only. offset is characters for UTF-8 text, bytes for base64."""
+    r=store.artifact(artifact_id); data=r["data"];offset=max(0,offset);length=max(1,min(length,12000))
+    if encoding=="text":
+        try:data=data.decode("utf-8")
+        except UnicodeDecodeError:raise ValueError("Binary artifact: use base64 or download through dashboard")
+        value=data[offset:offset+length]
+    elif encoding=="base64":value=base64.b64encode(data[offset:offset+length]).decode()
+    else:raise ValueError("Invalid encoding")
+    return {"name":r["name"],"size":r["size"],"sha256":r["sha256"],"offset":offset,"next_offset":offset+length if offset+length<len(data) else None,"data":value}
+@mcp.tool()
+def cancel_task(task_id:str)->dict:
+    """Cancel queued/running job. Does not roll back published PR."""
+    return store.cancel(task_id)
+@mcp.tool()
+def review_task(task_id:str,verdict:str,note:str="")->dict:
+    """Record supervisor review: accepted or changes_requested. No merge."""
+    return store.review(task_id,verdict,note)
+@mcp.tool()
+def follow_up(task_id:str,instruction:str,artifact_ids:list[str]|None=None)->dict:
+    """Start fresh text/workspace job with previous summary and selected artifacts. Project follow-ups require a new task after PR review/merge."""
+    return store.follow_up(task_id,instruction,artifact_ids=artifact_ids)
+@mcp.tool()
+def list_projects()->list[dict]:
+    """List explicitly registered GitHub projects; never returns credentials."""
+    return [{k:v for k,v in p.items() if k!="rules"} for p in projects.list()]
+@mcp.tool()
+def get_worker_status()->dict:
+    """Queue and worker status, limits; credit balance not guessed."""
+    return store.status()
+
+async def read_json(req):
+    b=bytearray()
+    async for chunk in req.stream():
+        b.extend(chunk)
+        if len(b)>48*1024*1024:raise ValueError("Request too large")
+    v=json.loads(b)
+    if not isinstance(v,dict):raise ValueError("Expected JSON object")
+    return v
+
+async def knowledge(task,project):
+    """Optional bounded, read-only project context via official MCP client."""
+    url=os.getenv("HINDSIGHT_MCP_URL","")
+    bank=project["knowledge_bank"]
+    if not url or not bank:return None
+    if urlsplit(url).scheme!="https" and not DEV:raise ValueError("Hindsight endpoint requires HTTPS")
+    headers={}
+    if os.getenv("HINDSIGHT_TOKEN"):headers["Authorization"]="Bearer "+os.environ["HINDSIGHT_TOKEN"]
+    async with asyncio.timeout(20):
+        async with httpx.AsyncClient(headers=headers,timeout=20) as client, streamable_http_client(url,http_client=client) as (read,write,_):
+            async with ClientSession(read,write) as session:
+                await session.initialize()
+                result=await session.call_tool("search_knowledge_bank",{"bank_id":bank,"query":task["instruction"][:1500],"max_tokens":1500,"budget":"low"})
+                if result.isError:raise RuntimeError("Hindsight search failed")
+                return "\n".join(c.text for c in result.content if getattr(c,"type",None)=="text")[:8000]
+
+@mcp.custom_route("/healthz",methods=["GET"])
+async def health(req):return JSONResponse({"status":"ok","version":"0.1.0"})
+@mcp.custom_route("/worker/{action}",methods=["POST"])
+async def worker(req):
+    if not equal(req.headers.get("Authorization"),"Bearer "+WORKER_KEY):return JSONResponse({"error":"Unauthorized"},401)
+    try:
+        body=await read_json(req);action=req.path_params["action"]
+        wid=bounded(body["worker"],100,"Worker")
+        if action=="claim":
+            t=store.claim(wid,str(body.get("version","")),str(body.get("info","")))
+            if t and t["mode"]=="project":
+                try:
+                    t["project"]=await asyncio.to_thread(projects.prepare,t)
+                    p=projects.get(t["project_id"])
+                    if p["knowledge_bank"]:
+                        try:t["knowledge"]=await knowledge(t,p)
+                        except Exception:t["knowledge_warning"]="Project knowledge unavailable; use repository only."
+                except Exception as e:
+                    store.finish(t["id"],t["lease"],wid,"failed",error=str(e)[:500])
+                    return JSONResponse({"task":None})
+            return JSONResponse({"task":t})
+        args=(body["id"],body["lease"],wid)
+        if action=="heartbeat":return JSONResponse(store.heartbeat(*args))
+        if action=="finish":
+            status=body["status"];summary=str(body.get("summary",""));error=str(body.get("error",""))
+            files=decode_files(body.get("artifacts"))
+            # Validate output before potentially publishing.
+            from .store import safe_name
+            for name,data in files.items():
+                safe_name(name)
+                if len(data)>MAX_FILE:raise ValueError("Output file too large")
+            if sum(map(len,files.values()))>MAX_TOTAL:raise ValueError("Output too large")
+            if status=="succeeded" and store.get(args[0])["mode"]=="project":
+                try:await asyncio.to_thread(projects.publish,*args,body.get("changes",[]),summary)
+                except Exception as e:status="failed";error="PR publication failed; inspect agent-hub/"+args[0]+": "+str(e)[:300]
+            r=store.finish(*args,status,summary,error,files,str(body.get("log","")),str(body.get("session_id","")),body.get("pause") is True)
+            return JSONResponse({"status":r["status"],"pr_url":r["pr_url"]})
+        return JSONResponse({"error":"Unknown action"},404)
+    except (ValueError,KeyError,TypeError) as e:return JSONResponse({"error":str(e)[:300]},400)
+    except Exception:
+        logger.exception("Worker request failed")
+        return JSONResponse({"error":"Internal worker request error"},500)
+
+install_web(mcp,store,projects,oauth,BASE,DEV)
+app=mcp.streamable_http_app()

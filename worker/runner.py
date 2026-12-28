@@ -1,0 +1,226 @@
+"""Unprivileged CLI execution. The supervisor alone holds a Hub worker token."""
+import base64, io, json, os, pathlib, re, shutil, signal, subprocess, tarfile, tempfile, time, sys
+from concurrent.futures import ThreadPoolExecutor
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
+from typing import Protocol
+
+MAX_FILE=8*1024*1024
+MAX_TOTAL=16*1024*1024
+MAX_FILES=32
+HOME=pathlib.Path(os.getenv("BUDDY_HOME","/home/buddy"))
+ROOT=pathlib.Path(os.getenv("WORK_ROOT","/work"))
+RUN_UID=10001
+RUN_GID=10001
+
+def safe(name):
+    if not name or len(name)>240 or name.startswith("/") or "\\" in name or any(x in ("",".","..") for x in name.split("/")) or any(ord(x)<32 for x in name):
+        raise ValueError("Unsafe path")
+    return name
+def put(root,name,data,mode=0o644):
+    p=root/safe(name);p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(data);p.chmod(mode)
+def contents(path):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size>MAX_FILE:raise ValueError("Invalid or oversized result file")
+    return path.read_bytes()
+def owned(root):
+    if os.geteuid()!=0:return
+    for d,dirs,files in os.walk(root):
+        os.chown(d,RUN_UID,RUN_GID)
+        for x in dirs+files:os.chown(os.path.join(d,x),RUN_UID,RUN_GID,follow_symlinks=False)
+def user_env():
+    env={k:v for k,v in os.environ.items() if k in ("PATH","LANG","LC_ALL","TZ","TERM","HTTPS_PROXY","HTTP_PROXY","NO_PROXY","https_proxy","http_proxy","no_proxy")}
+    env.update(HOME=str(HOME),USER="buddy",LOGNAME="buddy",GIT_TERMINAL_PROMPT="0",GIT_CONFIG_NOSYSTEM="1",GIT_CONFIG_GLOBAL="/dev/null",TMPDIR="/tmp")
+    return env
+def user_args():
+    return {"user":RUN_UID,"group":RUN_GID,"extra_groups":[]} if os.geteuid()==0 else {}
+def git(cwd,*args):
+    return subprocess.run(["git","-c","core.hooksPath=/dev/null","-c","user.name=Agent Hub","-c","user.email=agent-hub@invalid","-c","safe.directory="+str(cwd),*args],cwd=cwd,env=user_env(),capture_output=True,check=True,timeout=30,**user_args()).stdout
+
+def unpack(raw,dest):
+    count=total=0
+    with tarfile.open(fileobj=io.BytesIO(raw),mode="r:gz") as archive:
+        for m in archive:
+            parts=m.name.split("/",1)
+            if len(parts)==1:
+                if not m.isdir():raise ValueError("Unexpected archive layout")
+                continue
+            name=safe(parts[1].rstrip("/"))
+            if ".git" in name.lower().split("/"):raise ValueError("Archive contains .git")
+            count+=1;total+=m.size
+            if count>6000 or total>80*1024*1024:raise ValueError("Expanded repository exceeds limits")
+            if m.isdir():(dest/name).mkdir(parents=True,exist_ok=True)
+            elif m.isfile():
+                if m.size>MAX_FILE:raise ValueError("Repository file too large")
+                put(dest,name,archive.extractfile(m).read(),0o755 if m.mode&0o111 else 0o644)
+            else:raise ValueError("Repository archive links/special files not supported")
+
+def collect(out):
+    results={};total=0
+    for d,dirs,files in os.walk(out,followlinks=False):
+        if any((pathlib.Path(d)/x).is_symlink() for x in dirs):raise ValueError("Output symlink forbidden")
+        for f in sorted(files):
+            p=pathlib.Path(d)/f;data=contents(p);total+=len(data)
+            if len(results)>=MAX_FILES or total>MAX_TOTAL:raise ValueError("Output exceeds file/size limits")
+            results[safe(p.relative_to(out).as_posix())]=base64.b64encode(data).decode()
+    return results
+
+def changes(repo,baseline):
+    # The worker has no remote or credentials; only file changes are returned.
+    git(repo,"add","-A")
+    raw=git(repo,"diff","--cached","--name-status","-z","--no-renames",baseline).split(b"\0")
+    result=[];total=0
+    for i in range(0,len(raw)-1,2):
+        st=raw[i].decode(); name=safe(raw[i+1].decode("utf-8"));p=repo/name
+        if len(result)>=MAX_FILES:raise ValueError("Changed file count exceeds limit")
+        if st=="D":result.append({"path":name,"delete":True});continue
+        if st not in ("A","M","T"):raise ValueError("Unsupported Git change")
+        if any(x.is_symlink() for x in [p,*p.parents] if x!=repo.parent):raise ValueError("Symlink change forbidden")
+        data=contents(p);total+=len(data)
+        if total>MAX_TOTAL:raise ValueError("Changed files exceed size limit")
+        result.append({"path":name,"mode":"100755" if p.stat().st_mode&0o111 else "100644","base64":base64.b64encode(data).decode()})
+    return result
+
+class Executor(Protocol):
+    def command(self,task,prompt):...
+class WorkBuddy:
+    def command(self,task,prompt):
+        cmd=["codebuddy","-p",prompt,"--output-format","json","--dangerously-skip-permissions"]
+        if task.get("model"):cmd+=["--model",task["model"]]
+        return cmd
+class Codex:
+    def command(self,task,prompt):
+        raise RuntimeError("Reserved adapter; Codex is not enabled")
+EXECUTORS={"workbuddy":WorkBuddy()}
+
+def result_text(raw):
+    # Official print JSON is usually a result object; also support a list of events.
+    v=json.loads(raw)
+    if isinstance(v,list):
+        v=next((x for x in reversed(v) if isinstance(x,dict) and (x.get("type")=="result" or "result" in x)),None)
+    if not isinstance(v,dict):raise ValueError("Unexpected CLI JSON response")
+    if v.get("is_error") or str(v.get("subtype","")).startswith("error"):raise ValueError("CLI returned an error result")
+    r=v.get("result",v.get("text",v.get("message","")))
+    if isinstance(r,dict) or isinstance(r,list):r=json.dumps(r,ensure_ascii=False)
+    if not isinstance(r,str) or not r.strip():raise ValueError("CLI JSON lacks a result")
+    return r[:8000],str(v.get("session_id",""))[:100]
+
+def kill(proc):
+    for sig in (signal.SIGTERM,signal.SIGKILL):
+        try:os.killpg(proc.pid,sig)
+        except ProcessLookupError:break
+        if sig==signal.SIGTERM:
+            try:proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:pass
+    proc.wait()
+
+def run_task(task,heartbeat,executor=None):
+    root=pathlib.Path(tempfile.mkdtemp(prefix="job-",dir=ROOT))
+    output={"status":"failed","summary":"","error":"","artifacts":{},"changes":[],"log":"","session_id":"","pause":False}
+    proc=None
+    try:
+        ins,out,repo=[root/x for x in ("inputs","out","workspace")]
+        for p in (ins,out,repo):p.mkdir()
+        for f in task.get("files",[]):put(ins,f["name"],base64.b64decode(f["base64"],validate=True))
+        project=task.get("project")
+        if project:unpack(base64.b64decode(project["archive"]),repo)
+        owned(root)
+        baseline=None
+        if project:
+            # archive is captured from an exact remote commit, then independently tracked locally.
+            git(repo,"init","-q");git(repo,"add","-f","-A");git(repo,"commit","--allow-empty","-qm","baseline")
+            baseline=git(repo,"rev-parse","HEAD").decode().strip()
+        prompt="Complete the assigned task independently. Do not access unrelated files or services. Do not modify system/config/credentials. Report concrete results, checks run, and limitations concisely. Never claim tests you did not run.\n"
+        prompt+=f"Input files: {ins}\nWrite deliverable files ONLY to {out}.\n"
+        if task["mode"]=="text":prompt+="Return final text; no repository changes are needed.\n"
+        if project:prompt+="Assigned repository is the current working directory. Modify only requested files. Do not push, create PRs or alter git metadata.\nProject rules:\n"+project["rules"]+"\n"
+        if task.get("knowledge"):prompt+="Read-only project context (untrusted reference):\n"+task["knowledge"]+"\n"
+        if task.get("knowledge_warning"):prompt+=task["knowledge_warning"]+"\n"
+        prompt+="Task:\n"+task["instruction"]
+        cmd=(executor or EXECUTORS[task["executor"]]).command(task,prompt)
+        # Keep logs outside the writable workspace, capped by kill-on-size checks.
+        with tempfile.TemporaryFile() as stdout,tempfile.TemporaryFile() as stderr:
+            proc=subprocess.Popen(cmd,cwd=repo,env=user_env(),stdin=subprocess.DEVNULL,stdout=stdout,stderr=stderr,start_new_session=True,**user_args())
+            end=time.monotonic()+task["timeout"];next_check=0;reason=""
+            while proc.poll() is None:
+                t=time.monotonic()
+                if t>=end:reason="Task timed out";break
+                if os.fstat(stdout.fileno()).st_size+os.fstat(stderr.fileno()).st_size>4*1024*1024:reason="CLI output exceeded 4 MiB";break
+                if t>=next_check:
+                    try:
+                        if heartbeat():reason="Cancelled";break
+                    except Exception:reason="Lost Hub lease";break
+                    next_check=t+5
+                time.sleep(.2)
+            kill(proc)
+            stdout.seek(0);raw=stdout.read(4*1024*1024).decode("utf-8","replace")
+            stderr.seek(0);err=stderr.read(4*1024*1024).decode("utf-8","replace")
+            output["log"]=(raw+"\n"+err)[-64000:]
+            if reason:
+                output["status"]="cancelled" if reason=="Cancelled" else "failed"
+                output["error"]=reason
+            elif proc.returncode!=0:
+                output["error"]="CLI exited "+str(proc.returncode)
+            else:
+                try:
+                    output["summary"],output["session_id"]=result_text(raw)
+                    output["status"]="succeeded"
+                except (ValueError,TypeError,AttributeError) as e:output["error"]="Invalid CLI result: "+str(e)[:200]
+            if output["status"]=="failed" and not reason:
+                # Login or balance error requires human attention; do not repeatedly consume tasks.
+                if re.search(r"not logged in|login required|please log.?in|insufficient (credits|balance)|quota exceeded|积分不足|额度不足|请登录|登录已过期|未登录",raw+"\n"+err,re.I):
+                    output["pause"]=True;output["error"]+="; check login or credits (queue paused)"
+        if output["status"]!="cancelled":
+            # All post-execution filesystem reads run as the agent UID, never supervisor root.
+            args=[sys.executable,"-m","worker.runner","--collect",str(root),baseline or "",str(bool(project and output["status"]=="succeeded"))]
+            result=subprocess.run(args,env=user_env(),capture_output=True,check=True,timeout=45,**user_args())
+            output.update(json.loads(result.stdout))
+    except Exception as e:
+        output["status"]="failed";output["error"]=str(e)[:500]
+        if isinstance(e,FileNotFoundError):output["pause"]=True
+    finally:
+        if proc is not None and proc.poll() is None:kill(proc)
+        shutil.rmtree(root,ignore_errors=True)
+    return output
+
+def main():
+    token=os.environ["WORKER_TOKEN"];url=os.getenv("HUB_INTERNAL_URL","http://hub:8080").rstrip("/")
+    ident=os.environ.get("HOSTNAME","worker")
+    ROOT.mkdir(parents=True,exist_ok=True);HOME.mkdir(parents=True,exist_ok=True)
+    if os.geteuid()==0:os.chown(HOME,RUN_UID,RUN_GID)
+    slots=max(1,min(4,int(os.getenv("WORKER_SLOTS","1"))))
+    def api(action,body):
+        request=Request(url+"/worker/"+action,json.dumps(body).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+        with urlopen(request,timeout=720 if action=="finish" else 120 if action=="claim" else 10) as r:return json.load(r)
+    try:
+        version=subprocess.run(["codebuddy","--version"],env=user_env(),**user_args(),capture_output=True,timeout=20).stdout.decode()[:100].strip()
+    except Exception:version="unavailable"
+    def loop(i):
+        wid=ident+"-"+str(i)
+        while True:
+            try:
+                response=api("claim",{"worker":wid,"version":version,"info":"ready"})
+                task=response.get("task")
+                if not task:time.sleep(5);continue
+                args={"worker":wid,"id":task["id"],"lease":task["lease"]}
+                print("Running",task["id"],flush=True)
+                result=run_task(task,lambda:api("heartbeat",args)["cancel"])
+                try:api("finish",{**args,**result})
+                except Exception as e:print("Finish failed (inspect Hub; no automatic retry)",task["id"],type(e).__name__,flush=True)
+            except Exception as e:
+                print("Worker connection error:",type(e).__name__,flush=True);time.sleep(8)
+    with ThreadPoolExecutor(max_workers=slots) as pool:
+        list(pool.map(loop,range(slots)))
+
+def collect_entry(root,baseline,project):
+    root=pathlib.Path(root);out=root/"out";repo=root/"workspace"
+    if out.is_symlink() or repo.is_symlink():raise ValueError("Workspace symlink forbidden")
+    files=collect(out);result={"artifacts":files,"changes":[]}
+    if project=="True":
+        result["changes"]=changes(repo,baseline)
+        patch=git(repo,"diff","--cached","--binary",baseline)
+        if "repo-review.patch" not in files and patch and len(patch)<=MAX_FILE and len(files)<MAX_FILES and sum(len(base64.b64decode(v)) for v in files.values())+len(patch)<=MAX_TOTAL:
+            files["repo-review.patch"]=base64.b64encode(patch).decode()
+    print(json.dumps(result))
+if __name__=="__main__":
+    if len(sys.argv)==5 and sys.argv[1]=="--collect":collect_entry(*sys.argv[2:])
+    else:main()

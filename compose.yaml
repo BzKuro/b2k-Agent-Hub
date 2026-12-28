@@ -1,0 +1,72 @@
+name: b2k-agent-hub
+services:
+  hub:
+    build: .
+    restart: unless-stopped
+    init: true
+    environment:
+      HUB_BASE_URL: ${HUB_BASE_URL:?set HTTPS origin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set admin password}
+      WORKER_TOKEN: ${WORKER_TOKEN:?set worker token}
+      HINDSIGHT_MCP_URL: ${HINDSIGHT_MCP_URL:-}
+      HINDSIGHT_TOKEN: ${HINDSIGHT_TOKEN:-}
+      OAUTH_REDIRECT_ALLOWLIST: ${OAUTH_REDIRECT_ALLOWLIST:-}
+      TZ: Asia/Shanghai
+    volumes:
+      - ./data/hub:/data
+    ports:
+      - "127.0.0.1:${HUB_PORT:-8765}:8080"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    mem_limit: ${HUB_MEMORY:-256m}
+    pids_limit: 96
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/healthz',timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+  worker:
+    build:
+      context: .
+      dockerfile: worker/Dockerfile
+      args:
+        CODEBUDDY_VERSION: ${CODEBUDDY_VERSION:-latest}
+    restart: unless-stopped
+    init: true
+    depends_on:
+      hub:
+        condition: service_healthy
+    environment:
+      WORKER_TOKEN: ${WORKER_TOKEN:?set worker token}
+      HUB_INTERNAL_URL: http://hub:8080
+      WORKER_SLOTS: ${WORKER_SLOTS:-1}
+      BUDDY_HOME: /home/buddy
+      TZ: Asia/Shanghai
+    volumes:
+      - ./data/worker:/home/buddy
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, CHOWN, KILL, DAC_OVERRIDE]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs:
+      - /tmp:size=96m,mode=1777
+      - /work:size=${WORKSPACE_SIZE:-192m},mode=755
+    mem_limit: ${WORKER_MEMORY:-896m}
+    pids_limit: 256
+  caddy:
+    image: caddy:2-alpine
+    profiles: [tls]
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      HUB_BASE_URL: ${HUB_BASE_URL}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./data/caddy:/data
+      - ./data/caddy-config:/config
+    mem_limit: 128m
