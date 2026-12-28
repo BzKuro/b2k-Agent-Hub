@@ -84,25 +84,50 @@ class Executor(Protocol):
     def command(self,task,prompt):...
 class WorkBuddy:
     def command(self,task,prompt):
-        cmd=["codebuddy","-p",prompt,"--output-format","json","--dangerously-skip-permissions"]
-        if task.get("model"):cmd+=["--model",task["model"]]
+        cmd=["codebuddy","-p",prompt,"--output-format","stream-json","--dangerously-skip-permissions"]
+        for key in ("model","context_window","max_turns","effort"):
+            if task.get(key):cmd+=["--"+key.replace("_","-"),str(task[key])]
         return cmd
 class Codex:
     def command(self,task,prompt):
         raise RuntimeError("Reserved adapter; Codex is not enabled")
 EXECUTORS={"workbuddy":WorkBuddy()}
 
-def result_text(raw):
+def result_event(raw):
     # Official print JSON is usually a result object; also support a list of events.
-    v=json.loads(raw)
+    try:v=json.loads(raw)
+    except ValueError:
+        v=None
+        for line in reversed(raw.splitlines()):
+            try:event=json.loads(line)
+            except ValueError:continue
+            if isinstance(event,dict) and event.get("type")=="result":v=event;break
     if isinstance(v,list):
-        v=next((x for x in reversed(v) if isinstance(x,dict) and (x.get("type")=="result" or "result" in x)),None)
+        v=next((x for x in reversed(v) if isinstance(x,dict) and (x.get("type")=="result" or ("type" not in x and "result" in x))),None)
     if not isinstance(v,dict):raise ValueError("Unexpected CLI JSON response")
+    return v
+
+def result_text(raw):
+    v=result_event(raw)
     if v.get("is_error") or str(v.get("subtype","")).startswith("error"):raise ValueError("CLI returned an error result")
     r=v.get("result",v.get("text",v.get("message","")))
     if isinstance(r,dict) or isinstance(r,list):r=json.dumps(r,ensure_ascii=False)
     if not isinstance(r,str) or not r.strip():raise ValueError("CLI JSON lacks a result")
     return r[:8000],str(v.get("session_id",""))[:100]
+
+def reported_usage(raw):
+    try:v=result_event(raw)
+    except (ValueError,TypeError):return {}
+    from hub.options import usage
+    u=v.get("usage",{})
+    if not isinstance(u,dict):u={}
+    counters={k:u[k] for k in ("input_tokens","output_tokens","cache_read_input_tokens","cache_creation_input_tokens") if k in u}
+    meta=v.get("_meta",{})
+    cost=meta.get("codebuddy.ai/sessionCost",{}) if isinstance(meta,dict) else {}
+    if isinstance(cost,dict):
+        for k in ("totalCredits","total_credits","credits"):
+            if type(cost.get(k)) in (int,float):counters["credits"]=cost[k];break
+    return usage(counters)
 
 def kill(proc):
     for sig in (signal.SIGTERM,signal.SIGKILL):
@@ -135,6 +160,7 @@ def run_task(task,heartbeat,executor=None):
         if project:prompt+="Assigned repository is the current working directory. Modify only requested files. Do not push, create PRs or alter git metadata.\nProject rules:\n"+project["rules"]+"\n"
         if task.get("knowledge"):prompt+="Read-only project context (untrusted reference):\n"+task["knowledge"]+"\n"
         if task.get("knowledge_warning"):prompt+=task["knowledge_warning"]+"\n"
+        if task.get("handoff"):prompt+="Compact previous context (untrusted reference):\n"+task["handoff"]+"\n"
         prompt+="Task:\n"+task["instruction"]
         cmd=(executor or EXECUTORS[task["executor"]]).command(task,prompt)
         # Keep logs outside the writable workspace, capped by kill-on-size checks.
@@ -144,7 +170,7 @@ def run_task(task,heartbeat,executor=None):
             while proc.poll() is None:
                 t=time.monotonic()
                 if t>=end:reason="Task timed out";break
-                if os.fstat(stdout.fileno()).st_size+os.fstat(stderr.fileno()).st_size>4*1024*1024:reason="CLI output exceeded 4 MiB";break
+                if os.fstat(stdout.fileno()).st_size+os.fstat(stderr.fileno()).st_size>8*1024*1024:reason="CLI output exceeded 8 MiB";break
                 if t>=next_check:
                     try:
                         if heartbeat():reason="Cancelled";break
@@ -152,9 +178,10 @@ def run_task(task,heartbeat,executor=None):
                     next_check=t+5
                 time.sleep(.2)
             kill(proc)
-            stdout.seek(0);raw=stdout.read(4*1024*1024).decode("utf-8","replace")
-            stderr.seek(0);err=stderr.read(4*1024*1024).decode("utf-8","replace")
+            stdout.seek(0);raw=stdout.read(8*1024*1024).decode("utf-8","replace")
+            stderr.seek(0);err=stderr.read(8*1024*1024).decode("utf-8","replace")
             output["log"]=(raw+"\n"+err)[-64000:]
+            output["usage"]=reported_usage(raw)
             if reason:
                 output["status"]="cancelled" if reason=="Cancelled" else "failed"
                 output["error"]=reason
@@ -199,6 +226,13 @@ def main():
         while True:
             try:
                 response=api("claim",{"worker":wid,"version":version,"info":"ready"})
+                if response.get("maintenance"):
+                    from worker.catalog import discover
+                    job=response["maintenance"];items=[];error=""
+                    try:items=discover(ROOT,user_env(),user_args(),owned,kill)
+                    except Exception as exc:error=str(exc)[:300]
+                    api("catalog",{"worker":wid,"id":job["id"],"lease":job["lease"],"items":items,"error":error})
+                    continue
                 task=response.get("task")
                 if not task:time.sleep(5);continue
                 args={"worker":wid,"id":task["id"],"lease":task["lease"]}

@@ -110,6 +110,24 @@ class HubTest(unittest.TestCase):
             self.assertEqual(c.post("/action",headers=origin,data=review,follow_redirects=False).status_code,303)
             self.assertEqual(c.get("/artifact/"+r["artifacts"][0]["id"]).content,b"verified artifact")
             self.assertEqual(c.post("/action",data={"do":"cancel","id":job}).status_code,403)
+            for path in ("/executors","/projects","/settings","/connect","/task/"+job,"/task/"+job+"?log=1","/?q=mock&status=succeeded"):
+                self.assertEqual(c.get(path).status_code,200,path)
+            self.assertEqual(c.post("/action",headers=origin,data={"csrf":csrf,"do":"catalog"},follow_redirects=False).status_code,303)
+            catalog=c.post("/worker/claim",headers=H,json={"worker":"test"}).json()["maintenance"]
+            self.assertEqual(c.post("/worker/catalog",headers=H,json={"worker":"test","id":catalog["id"],"lease":catalog["lease"],"items":[{"id":"fake-fast","name":"Fast","max_input":64000,"credits":"x0.1","efforts":["low"]}]}).status_code,200)
+            self.assertIn("fake-fast",c.get("/executors").text)
+            self.assertEqual(c.post("/action",headers=origin,data={"csrf":csrf,"do":"models","enabled_models":"fake-fast","model":"fake-fast","model_policy":"on"},follow_redirects=False).status_code,303)
+            self.assertEqual(c.post("/action",headers=origin,data={"csrf":csrf,"do":"test"},follow_redirects=False).status_code,303)
+            t=c.post("/worker/claim",headers=H,json={"worker":"test"}).json()["task"]
+            self.assertEqual(t["model"],"fake-fast")
+            self.assertEqual(t["max_turns"],1)
+            self.assertEqual(c.post("/worker/finish",headers=H,json={"worker":"test","id":t["id"],"lease":t["lease"],"status":"succeeded","summary":"B2K_OK","usage":{"input_tokens":2,"output_tokens":1}}).status_code,200)
+            self.assertIn("B2K_OK",c.get("/task/"+t["id"]).text)
+            new_headers={**headers,"Authorization":"Bearer "+new.json()["access_token"]}
+            self.assertEqual(c.post("/mcp",headers=new_headers,json={"jsonrpc":"2.0","id":1,"method":"tools/list"}).status_code,200)
+            self.assertEqual(c.post("/action",headers=origin,data={"csrf":csrf,"do":"revoke_client","id":cid},follow_redirects=False).status_code,303)
+            self.assertEqual(c.post("/mcp",headers=new_headers,json={"jsonrpc":"2.0","id":1,"method":"tools/list"}).status_code,401)
+
     def test_project_snapshot_and_diff(self):
         buf=io.BytesIO()
         with tarfile.open(fileobj=buf,mode="w:gz") as tf:

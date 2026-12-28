@@ -1,6 +1,6 @@
 # B2K Agent Hub
 
-**v0.1.4 · 单用户、自托管、云端 AI 任务委派。**
+**v0.2.0 · 单用户、自托管、云端 AI 任务委派。**
 
 ChatGPT / Codex 等主控通过 MCP 派发任务；WorkBuddy Code CLI 在非特权容器内执行。主控保留架构设计、风险判断与最终验收。无需本地 Codex、Redis、PostgreSQL、前端构建链或模型 API 转发。
 
@@ -83,6 +83,20 @@ docker compose up -d --no-deps hub
 
 v0.1.4 修复 OAuth 确认后回跳：授权 POST 返回单独的成功页，由正常浏览器导航返回回调地址，保留可点击链接，不受表单 CSP 跨域重定向影响。五分钟内重复确认返回同一个尚未兑换的授权码，不再消费新的授权请求；已兑换的授权码仍不可重复使用。升级后从 ChatGPT 重新发起一次连接（升级前失效的请求无法恢复）。
 
+## v0.2.0 使用指引（保留原有架构）
+
+升级前在设置中暂停领取新任务，等待执行中 / 发布中的任务结束。建议做一次私有备份。安装目录执行 `git pull --ff-only` 与 `docker compose up -d --build`；不需要重装、重设密码或删除数据。SQLite 增量迁移保留任务、成果、项目、OAuth、CLI 登录目录；旧任务的执行参数和用量没有记录时保持未知。旧版本 CLI 的容器构建层可复用。
+
+- **任务中心**：筛选状态、项目、任务名称；手动提交、取消、失败重试（项目已准备基线时须先人工确认远端状态）、审查、续接、成果下载与按需日志。页面统计当天已报告的 token / 积分，未知并不等于 0。
+- **执行器**：刷新账户模型（Worker 短时启动官方 ACP `initialize` / `session/new`，只读模型信息，不发推理，不启动常驻网关）。等待状态成功后刷新页面，勾选许可模型、设置默认模型并启用强制白名单。账号返回的倍率是参考，不代表剩余余额。Auto / Fast 等别名内部路由由 CLI 控制；若需固定模型，请勾选具体模型 ID。真实账号探测验证 CLI 2.192.0 的 ACP 接口返回 26 个模型及执行参数；模型供应以实际账户为准。点击最小调用测试将消耗积分。CLI 登录仍通过官方交互（见下），后台不会收集账号密码。
+- **设置**：可选上下文窗口 `default/auto/max/64k/128k` 等（具体模型限制由 CLI 执行）、最大回合数（默认 20）、推理强度（按模型能力）、并发、超时、每日任务数、日志保留与暂停。项目可以覆盖全局参数，任务可以覆盖项目参数；提交时锁定执行参数，领取时若模型被禁用或消失则拒绝，不自动改用其他模型。回合数、窗口不是积分硬上限。
+- **项目**：按仓库/基线分支登记，填写项目级 PAT、规则、Hindsight 库及默认执行参数；可停用和进行仓库/分支只读授权检查。读检查不保证 PR 写权限。若更换仓库或基线分支，请新增项目避免串用历史。
+- **上下文**：默认精简项目上下文，最多近 3 条同项目已验收摘要（每条 1200 字符，总手递上下文最多 6000 字符），可选项目 Hindsight 只读搜索。独立模式跳过这些自动历史和 Hindsight；项目规则仍生效。明确续接时仅带前序摘要、选择的成果和必要输入，新建 CLI 会话；不自动重放整段聊天或原生 CLI session 恢复。跨项目成果引用禁止。
+- **草稿 PR 续接**：v0.2 新创建且有已记录交付 commit 的 draft PR，可以追加同分支提交。每次准备、发布前验证 PR 仍开放、草稿、仓库及基线一致、head 未变；不强推、不自动合并。外部修改或旧 PR 缺少交付记录时拒绝续接，请人工审查后新建任务。
+- **MCP 接入**：新增 `list_models`、`get_usage`；`submit_task` 可选 model/context_window/max_turns/effort/context_mode 参数，旧调用兼容。接入页可查看并撤销已注册客户端，撤销后须重新授权。MCP Events 与 Codex 仍预留，不启用常驻服务。
+
+每次执行采用官方 CLI `stream-json`，只取最终结果的用量字段和显式积分数字；未报告的积分/用量不推算。ChatGPT 的 token 与免费积分余额无法通过本项目直接查询。建议通过官方账户页面核对实际扣费，并以任务耗时、审查成本及 ChatGPT 用量变化判断节省效果。
+
 ## WorkBuddy 登录与真实免费积分验收（必须完成一次）
 
 本项目安装腾讯官方 npm 包 `@tencent-ai/codebuddy-code`，调用官方 CLI 打印模式，不逆向私有 API、不绕过账号计费。默认使用 CLI 自己的模型配置；不自动切换付费 API 或购买积分。
@@ -122,17 +136,17 @@ docker compose exec -T --user 10001:10001 -e HOME=/home/buddy worker env -u WORK
 
 - text：短分析、整理、转换；返回摘要。
 - workspace：输入文件或已有 artifact ID，输出写入 prompt 指定的成果目录；MCP 输入用 base64，每文件 8 MiB、合计 16 MiB、最多 32 个文件。大文件使用独立授权存储或 GitHub，而非把完整内容塞进聊天。
-- project：项目 GitHub 快照、本地工作副本、差异回传；Hub 负责建独立分支和草稿 PR，默认从登记的目标分支固定基线开始，不自动合并。没有代码变化就不建 PR。v0.1 不支持向旧 PR 自动续写；审查后合并并提交新任务，或主控自行完善。
+- project：项目 GitHub 快照、本地工作副本、差异回传；Hub 负责建独立分支和草稿 PR，默认从登记的目标分支固定基线开始，不自动合并。没有代码变化就不建 PR。v0.2 可安全续接本版本生成且未改变的开放草稿 PR；v0.1 交付的旧 PR 不自动续写。
 
 ### GitHub 授权
 
 在 GitHub 创建 fine-grained PAT，**只选择一个允许委派的仓库**，权限 Contents: Read and write、Pull requests: Read and write（Metadata read 自动授予），设置到期时间。后台项目页输入 owner/repo、目标分支、Token 和项目规则。不同仓库分别授权。保护主分支，草稿 PR 的 CI 行为由仓库控制。
 
-Hub 固定源 commit、下载 GitHub 存档并交给 Worker，不把 GitHub Token 传给 CLI。Worker 返回差异，Hub 校验路径并用 Git Data API 提交到 `agent-hub/<task-id>`。禁止修改工作流、Git 配置、子模块配置、常见密钥配置；不支持 symlink/submodule/special file 快照。仓库压缩包不超过 16 MiB、解包不超过 80 MiB、每个文件不超过 8 MiB、最多 6000 条目；每任务最多 32 个变更、16 MiB。适合小型项目。发布失败可能留下独立分支，后台错误含分支 ID，先审查再手动修复；不会自动重复创建 PR。
+Hub 固定源 commit、下载 GitHub 存档并交给 Worker，不把 GitHub Token 传给 CLI。Worker 返回差异，Hub 校验路径并用 Git Data API 提交到 `agent-hub/<task-id>`。禁止修改工作流、Git 配置、子模块配置、常见密钥配置；不支持 symlink/submodule/special file 快照。仓库压缩包不超过 16 MiB、解包不超过 80 MiB、每个文件不超过 8 MiB、最多 6000 条目；每任务最多 32 个变更、16 MiB。适合小型项目。发布失败可能留下独立分支，后台错误提示检查草稿分支，先审查再手动修复；不会自动重复创建 PR。
 
 ### Hindsight 项目知识（可选）
 
-在 `.env` 配置 `HINDSIGHT_MCP_URL=https://...`（Streamable HTTP MCP 完整 endpoint）与 `HINDSIGHT_TOKEN`（如需 Bearer）。在项目页绑定知识库 ID，明确禁止 `personal`。Hub 根据任务 brief 调用 **search_knowledge_bank**，固定项目 bank_id、低预算、最多 1500 token，向 Worker 注入有限参考资料。没有写入、任意工具调用或主动访问其他库的能力。该版本为任务开始时一次只读检索，并非 Worker 持续查询 MCP；实际 Hindsight 服务联调待验证。优先使用仅具备该文档库读取权限的服务凭据。检索失败降级到仓库上下文。
+在 `.env` 配置 `HINDSIGHT_MCP_URL=https://...`（Streamable HTTP MCP 完整 endpoint）与 `HINDSIGHT_TOKEN`（如需 Bearer）。在项目页绑定知识库 ID，明确禁止 `personal`。Hub 仅在精简项目上下文模式下根据任务 brief 调用 **search_knowledge_bank**，固定项目 bank_id、低预算、最多 1500 token，向 Worker 注入有限参考资料。没有写入、任意工具调用或主动访问其他库的能力。该版本为任务开始时一次只读检索，并非 Worker 持续查询 MCP；实际 Hindsight 服务联调待验证。优先使用仅具备该文档库读取权限的服务凭据。检索失败降级到仓库上下文。
 
 ## 运维与迁移
 
@@ -158,7 +172,7 @@ bash scripts/backup.sh /root/agent-hub-backup.tar.gz
 ### 设计参考与扩展
 
 - [Model Context Protocol Python SDK](https://github.com/modelcontextprotocol/python-sdk)：直接使用 FastMCP Streamable HTTP、OAuth 注册和 PKCE，不自制协议。
-- [WorkBuddy Code CLI 官方参考](https://www.codebuddy.cn/docs/cli/cli-reference)：使用官方安装、账号登录及 print JSON。
+- [WorkBuddy Code CLI 官方参考](https://www.codebuddy.cn/docs/cli/cli-reference)：使用官方安装、账号登录、ACP 模型发现及 print stream-json。
 - [GitHub Git 数据 API](https://docs.github.com/rest/git)：固定基线、独立 branch、draft PR，类似成熟 coding-agent PR 交付流程。
 - SQLite WAL、短事务、心跳租约与可靠状态机；无需 Redis。超时和掉线停止/中断，不重复扣积分执行。
 - `Executor` 接口与 `Codex` 占位类为未来 Codex CLI；当前拒绝非 WorkBuddy executor。
@@ -171,6 +185,6 @@ python -m pip install -r requirements.txt
 python -m unittest discover -s tests -v
 ```
 
-本地使用 SDK 和真实 Python 子进程测试 OAuth、MCP、调度、取消、文件回传、Git 工作副本、模拟 GitHub PR、IP 测试后台及安装配置切换；测试替身不消耗 WorkBuddy 积分，不能替代真实账号、容器镜像构建、ChatGPT 线上连接和 Hindsight 生产联调。
+本地 14 项测试使用 SDK 和真实 Python 子进程测试 OAuth、MCP、调度、取消、文件回传、Git 工作副本、模拟 GitHub PR/续接、模型白名单、ACP 协议替身、用量解析、数据迁移、IP 测试后台及安装配置切换；测试替身不消耗 WorkBuddy 积分，不能替代真实账号、容器镜像构建、ChatGPT 线上连接和 Hindsight 生产联调。
 
 许可证：MIT。

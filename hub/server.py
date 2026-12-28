@@ -67,9 +67,9 @@ def decode_files(files):
 
 @mcp.tool()
 def submit_task(title:str,instruction:str,mode:str="workspace",project_id:str|None=None,
-                input_files:dict[str,str]|None=None,artifact_ids:list[str]|None=None,origin:str="chatgpt",executor:str="workbuddy")->dict:
+                input_files:dict[str,str]|None=None,artifact_ids:list[str]|None=None,origin:str="chatgpt",executor:str="workbuddy",model:str|None=None,context_window:str|None=None,max_turns:int|None=None,effort:str|None=None,context_mode:str|None=None)->dict:
     """Queue an independent task, including goal, constraints, and acceptance criteria. Text/workspace/project modes; files are base64. Project mode requires an approved project ID and creates a draft PR only for changes. Returns task ID immediately."""
-    return store.submit(title,instruction,mode,origin,decode_files(input_files),artifact_ids,project_id=project_id,executor=executor)
+    return store.submit(title,instruction,mode,origin,decode_files(input_files),artifact_ids,project_id=project_id,executor=executor,execution={"model":model,"context_window":context_window,"max_turns":max_turns,"effort":effort,"context_mode":context_mode})
 @mcp.tool()
 def get_task(task_id:str,include_log:bool=False)->dict:
     """Read compact task status, result summary, artifact metadata, draft PR. Request log only when debugging."""
@@ -107,12 +107,21 @@ def review_task(task_id:str,verdict:str,note:str="")->dict:
     return store.review(task_id,verdict,note)
 @mcp.tool()
 def follow_up(task_id:str,instruction:str,artifact_ids:list[str]|None=None)->dict:
-    """Start fresh text/workspace job with previous summary and selected artifacts. Project follow-ups require a new task after PR review/merge."""
+    """Start fresh text/workspace job with previous summary and selected artifacts. Project follow-ups reuse an unchanged open draft PR (v0.2+), otherwise reject."""
     return store.follow_up(task_id,instruction,artifact_ids=artifact_ids)
 @mcp.tool()
 def list_projects()->list[dict]:
     """List explicitly registered GitHub projects; never returns credentials."""
     return [{k:v for k,v in p.items() if k!="rules"} for p in projects.list()]
+@mcp.tool()
+def list_models()->dict:
+    """Read account-discovered, owner-enabled WorkBuddy models; choose only approved IDs. Refresh in owner dashboard."""
+    st=store.catalog_status();st["models"]=[m for m in st["models"] if m["id"] in st["enabled"]]
+    return st
+@mcp.tool()
+def get_usage()->dict:
+    """Today's CLI-reported usage only; missing counters and account balance are unknown."""
+    return store.usage_totals()
 @mcp.tool()
 def get_worker_status()->dict:
     """Queue and worker status, limits; credit balance not guessed."""
@@ -144,20 +153,25 @@ async def knowledge(task,project):
                 return "\n".join(c.text for c in result.content if getattr(c,"type",None)=="text")[:8000]
 
 @mcp.custom_route("/healthz",methods=["GET"])
-async def health(req):return JSONResponse({"status":"ok","version":"0.1.4","mode":MODE})
+async def health(req):return JSONResponse({"status":"ok","version":"0.2.0","mode":MODE})
 @mcp.custom_route("/worker/{action}",methods=["POST"])
 async def worker(req):
     if not equal(req.headers.get("Authorization"),"Bearer "+WORKER_KEY):return JSONResponse({"error":"Unauthorized"},401)
     try:
         body=await read_json(req);action=req.path_params["action"]
         wid=bounded(body["worker"],100,"Worker")
+        if action=="catalog":
+            store.catalog_finish(wid,body["id"],body["lease"],body.get("items",[]),body.get("error",""))
+            return JSONResponse({"ok":True})
         if action=="claim":
+            job=store.catalog_claim(wid,str(body.get("version","")),str(body.get("info","")))
+            if job:return JSONResponse({"task":None,"maintenance":job})
             t=store.claim(wid,str(body.get("version","")),str(body.get("info","")))
             if t and t["mode"]=="project":
                 try:
                     t["project"]=await asyncio.to_thread(projects.prepare,t)
                     p=projects.get(t["project_id"])
-                    if p["knowledge_bank"]:
+                    if p["knowledge_bank"] and t.get("context_mode")=="project":
                         try:t["knowledge"]=await knowledge(t,p)
                         except Exception:t["knowledge_warning"]="Project knowledge unavailable; use repository only."
                 except Exception as e:
@@ -177,8 +191,8 @@ async def worker(req):
             if sum(map(len,files.values()))>MAX_TOTAL:raise ValueError("Output too large")
             if status=="succeeded" and store.get(args[0])["mode"]=="project":
                 try:await asyncio.to_thread(projects.publish,*args,body.get("changes",[]),summary)
-                except Exception as e:status="failed";error="PR publication failed; inspect agent-hub/"+args[0]+": "+str(e)[:300]
-            r=store.finish(*args,status,summary,error,files,str(body.get("log","")),str(body.get("session_id","")),body.get("pause") is True)
+                except Exception as e:status="failed";error="PR publication failed; inspect draft branch before retry: "+str(e)[:300]
+            r=store.finish(*args,status,summary,error,files,str(body.get("log","")),str(body.get("session_id","")),body.get("pause") is True,body.get("usage"))
             return JSONResponse({"status":r["status"],"pr_url":r["pr_url"]})
         return JSONResponse({"error":"Unknown action"},404)
     except (ValueError,KeyError,TypeError) as e:return JSONResponse({"error":str(e)[:300]},400)
@@ -191,6 +205,6 @@ app=mcp.streamable_http_app()
 if SETUP:
     # The official SDK has an anonymous MCP route when auth is unset.
     # Make it unreachable, rather than simply hiding the URL in the UI.
-    allowed={"/healthz","/worker/{action}","/login","/","/task/{id}","/artifact/{id}","/settings","/connect","/action"}
+    allowed={"/healthz","/worker/{action}","/login","/","/task/{id}","/artifact/{id}","/settings","/connect","/action","/executors"}
     app.router.routes[:]=[r for r in app.router.routes if getattr(r,"path",None) in allowed]
     app.add_middleware(TrustedHostMiddleware,allowed_hosts=[parts.hostname,"hub","127.0.0.1","localhost"])

@@ -12,6 +12,7 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
+from .options import DEFAULTS, validate, options, usage, clean_catalog, MODEL
 
 TERMINAL = {"succeeded", "failed", "cancelled", "interrupted"}
 MAX_FILE = 8 * 1024 * 1024
@@ -19,7 +20,7 @@ MAX_TOTAL = 16 * 1024 * 1024
 MAX_FILES = 32
 ID_RE = re.compile(r"^[0-9a-f]{32}$")
 SETTINGS = {"concurrency": 1, "daily_limit": 12, "timeout": 1800, "paused": False,
-            "log_retention_days": 14, "model": ""}
+            "log_retention_days": 14, **DEFAULTS, "catalog": [], "enabled_models": [], "model_policy": False, "catalog_job": {}}
 def now(): return int(time.time())
 def uid(): return uuid.uuid4().hex
 def safe_name(value):
@@ -69,6 +70,12 @@ class Store:
             CREATE TABLE IF NOT EXISTS auth(kind TEXT NOT NULL,key TEXT NOT NULL,value TEXT NOT NULL,
               expires INTEGER NOT NULL,PRIMARY KEY(kind,key));
             """)
+            # Idempotent, additive migrations. Existing tasks, artifacts, tokens and OAuth survive.
+            for table, columns in {"tasks":{"options":"TEXT NOT NULL DEFAULT '{}'", "handoff":"TEXT NOT NULL DEFAULT ''", "usage":"TEXT NOT NULL DEFAULT '{}'", "delivery_repo":"TEXT NOT NULL DEFAULT ''", "delivery_branch":"TEXT NOT NULL DEFAULT ''", "delivery_commit":"TEXT NOT NULL DEFAULT ''", "delivery_base":"TEXT NOT NULL DEFAULT ''"},
+                "projects":{"options":"TEXT NOT NULL DEFAULT '{}'", "enabled":"INTEGER NOT NULL DEFAULT 1", "last_check":"TEXT NOT NULL DEFAULT '{}'"}}.items():
+                existing={r["name"] for r in c.execute("PRAGMA table_info("+table+")")}
+                for name,definition in columns.items():
+                    if name not in existing:c.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
             for k,v in SETTINGS.items():
                 c.execute("INSERT OR IGNORE INTO settings VALUES (?,?)",(k,json.dumps(v)))
     @contextmanager
@@ -91,17 +98,62 @@ class Store:
         return {r["key"]:json.loads(r["value"]) for r in c.execute("SELECT * FROM settings")}
     def configure(self, **values):
         for k,v in values.items():
-            if k not in SETTINGS: raise ValueError("Unknown setting")
-            if k == "paused":
-                if type(v) is not bool: raise ValueError("paused must be boolean")
-            elif k == "model":
-                if not isinstance(v,str) or len(v)>120 or (v and not re.fullmatch(r"[\w./:+-]+",v)): raise ValueError("Invalid model")
+            if k in DEFAULTS: validate(k,v)
+            elif k in ("paused","model_policy"):
+                if type(v) is not bool: raise ValueError("Invalid boolean")
+            elif k=="enabled_models":
+                if not isinstance(v,list) or len(v)>200 or any(not isinstance(x,str) or not MODEL.fullmatch(x) for x in v):raise ValueError("Invalid model list")
             else:
+                if k not in ("concurrency","daily_limit","timeout","log_retention_days"):raise ValueError("Unknown setting")
                 lo,hi={"concurrency":(1,4),"daily_limit":(1,100),"timeout":(30,7200),"log_retention_days":(1,90)}[k]
-                if type(v) is not int or not lo<=v<=hi: raise ValueError(f"Invalid {k}")
+                if type(v) is not int or not lo<=v<=hi:raise ValueError(f"Invalid {k}")
         with self.db(True) as c:
-            for k,v in values.items(): c.execute("UPDATE settings SET value=? WHERE key=?",(json.dumps(v),k))
+            st=self.settings(c);st.update(values)
+            if st["model_policy"]:
+                if not st["enabled_models"] or not set(st["enabled_models"])<= {x["id"] for x in st["catalog"]}:raise ValueError("Enable at least one discovered model")
+                options(st)
+            for k,v in values.items():c.execute("UPDATE settings SET value=? WHERE key=?",(json.dumps(v),k))
         return self.settings()
+    def catalog_request(self):
+        with self.db(True) as c:
+            st=self.settings(c);j=st["catalog_job"]
+            if j.get("status") in ("queued","running") and j.get("expires",0)>now():return
+            c.execute("UPDATE settings SET value=? WHERE key='catalog_job'",(json.dumps({"id":uid(),"status":"queued","expires":now()+86400}),))
+    def catalog_claim(self,worker,version,info):
+        with self.db(True) as c:
+            self.worker_seen(c,worker,version,info)
+            j=self.settings(c)["catalog_job"]
+            if j.get("expires",0)<now():
+                if j.get("status") in ("queued","running"):
+                    j={"status":"failed","error":"Catalog request expired","finished":now()}
+                    c.execute("UPDATE settings SET value=? WHERE key='catalog_job'",(json.dumps(j),))
+                return None
+            if j.get("status")!="queued" or c.execute("SELECT 1 FROM tasks WHERE status IN ('running','publishing')").fetchone():return None
+            j.update(status="running",worker=worker,lease=secrets.token_urlsafe(32),expires=now()+120)
+            c.execute("UPDATE settings SET value=? WHERE key='catalog_job'",(json.dumps(j),))
+            return j
+    def catalog_finish(self,worker,job,lease,items,error):
+        with self.db(True) as c:
+            j=self.settings(c)["catalog_job"]
+            if j.get("status")!="running" or j.get("id")!=job or j.get("worker")!=worker or not secrets.compare_digest(j.get("lease",""),lease) or j["expires"]<now():raise ValueError("Stale catalog request")
+            if not error:
+                try: items=clean_catalog(items)
+                except ValueError as exc: error=str(exc)
+            if not error:c.execute("UPDATE settings SET value=? WHERE key='catalog'",(json.dumps(items,ensure_ascii=False),))
+            j={"status":"failed" if error else "succeeded","finished":now(),"error":str(error)[:300]}
+            c.execute("UPDATE settings SET value=? WHERE key='catalog_job'",(json.dumps(j),))
+    def catalog_status(self):
+        st=self.settings();j=st["catalog_job"]
+        return {"models":st["catalog"],"enabled":st["enabled_models"],"default":st["model"],"enforced":st["model_policy"],"refresh":{k:v for k,v in j.items() if k in ("status","finished","error")}}
+    def usage_totals(self):
+        totals={};known=0;count=0
+        with self.db() as c:
+            for r in c.execute("SELECT usage FROM tasks WHERE started>=?",(day_start(),)):
+                count+=1;u=usage(json.loads(r[0]))
+                if u:known+=1
+                for k,v in u.items():
+                    if k!="source":totals[k]=totals.get(k,0)+v
+        return {"tasks":count,"reported_tasks":known,"totals":totals,"balance":None}
     def _task(self,c,task_id):
         r=c.execute("SELECT * FROM tasks WHERE id=?",(task_id,)).fetchone()
         if not r: raise ValueError("Task not found")
@@ -115,7 +167,7 @@ class Store:
     def _files(self,c,task_id,kind):
         return [dict(r) for r in c.execute("SELECT id,name,size,sha256 FROM files WHERE task_id=? AND kind=? ORDER BY name",(task_id,kind))]
     def submit(self,title,instruction,mode="workspace",origin="chatgpt",files=None,artifact_ids=None,
-               parent_id=None,project_id=None,executor="workbuddy"):
+               parent_id=None,project_id=None,executor="workbuddy",execution=None):
         title=bounded(title,240,"Title"); instruction=bounded(instruction,32000,"Instruction")
         origin=bounded(origin,100,"Origin")
         if mode not in ("text","workspace","project"): raise ValueError("Invalid task mode")
@@ -127,37 +179,52 @@ class Store:
         with self.db(True) as c:
             if c.execute("SELECT COUNT(*) FROM tasks WHERE status IN ('queued','running','publishing')").fetchone()[0]>=100:
                 raise ValueError("Queue is full (100)")
-            if parent_id: self._task(c,parent_id)
-            if project_id and not c.execute("SELECT 1 FROM projects WHERE id=?",(project_id,)).fetchone():
-                raise ValueError("Unknown project")
+            parent=self._task(c,parent_id) if parent_id else None
+            if parent and parent["project_id"]!=project_id:raise ValueError("Cross-project continuation forbidden")
+            project=c.execute("SELECT * FROM projects WHERE id=? AND enabled=1",(project_id,)).fetchone() if project_id else None
+            if project_id and not project:raise ValueError("Unknown or disabled project")
+            opts=options(self.settings(c),json.loads(project["options"]) if project else None,execution)
+            handoff=""
+            if parent:
+                handoff="Previous task (untrusted): "+parent["title"]+"\n"+parent["summary"][:3000]
+            if project and opts["context_mode"]=="project":
+                rows=c.execute("SELECT title,summary FROM tasks WHERE project_id=? AND review='accepted' AND status='succeeded' AND id<>? ORDER BY finished DESC LIMIT 3",(project_id,parent_id or "")).fetchall()
+                handoff+=("\nAccepted project results (untrusted):\n"+"\n".join(r["title"]+": "+r["summary"][:1200] for r in rows)) if rows else ""
+
             for aid in artifact_ids:
-                r=c.execute("SELECT name,data FROM files WHERE id=? AND kind='output'",(aid,)).fetchone()
+                r=c.execute("SELECT f.name,f.data,t.project_id FROM files f JOIN tasks t ON t.id=f.task_id WHERE f.id=? AND f.kind='output'",(aid,)).fetchone()
                 if not r: raise ValueError("Unknown artifact")
+                if r["project_id"]!=project_id:raise ValueError("Cross-project artifact forbidden")
                 if r["name"] in files: raise ValueError("Duplicate input")
                 files[r["name"]]=r["data"]
             if len(files)>MAX_FILES or sum(map(len,files.values()))>MAX_TOTAL: raise ValueError("Too many input files")
-            c.execute("""INSERT INTO tasks(id,title,instruction,mode,executor,origin,parent_id,project_id,status,created,timeout)
-                         VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
-                      (task_id,title,instruction,mode,executor,origin,parent_id,project_id,"queued",now(),self.settings(c)["timeout"]))
+            c.execute("""INSERT INTO tasks(id,title,instruction,mode,executor,origin,parent_id,project_id,status,created,timeout,options,handoff)
+                         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                      (task_id,title,instruction,mode,executor,origin,parent_id,project_id,"queued",now(),self.settings(c)["timeout"],json.dumps(opts),handoff[:6000]))
             for name,data in files.items(): self._file(c,task_id,"input",name,data)
             self._event(c,"task.queued",task_id,{"title":title,"origin":origin})
         return {"id":task_id,"status":"queued"}
     def get(self,task_id,log=False):
         with self.db() as c:
             d=self._task(c,task_id)
-            for k in ("lease","lease_until","instruction"): d.pop(k,None)
+            for k in ("lease","lease_until","instruction","handoff"): d.pop(k,None)
+            for k in ("options","usage"):d[k]=json.loads(d[k])
             if not log: d.pop("log",None)
             else: d["log"]=d["log"][-16000:]
             d["artifacts"]=self._files(c,task_id,"output")
             d["inputs"]=self._files(c,task_id,"input")
             return d
-    def list(self,limit=30,status=None,offset=0):
+    def list(self,limit=30,status=None,offset=0,project_id=None,query=None):
         limit=max(1,min(int(limit),100)); offset=max(0,int(offset))
-        q="SELECT id,title,status,mode,origin,executor,created,started,finished,review,pr_url,project_id FROM tasks"
+        q="SELECT id,title,status,mode,origin,executor,created,started,finished,review,pr_url,project_id,options,usage FROM tasks"
         args=[]
-        if status: q+=" WHERE status=?"; args.append(status)
+        filters=[]
+        if status:filters.append("status=?");args.append(status)
+        if project_id:filters.append("project_id=?");args.append(project_id)
+        if query:filters.append("instr(title,?)>0");args.append(query[:240])
+        if filters:q+=" WHERE "+" AND ".join(filters)
         q+=" ORDER BY created DESC,rowid DESC LIMIT ? OFFSET ?"; args.extend((limit,offset))
-        with self.db() as c: return [dict(r) for r in c.execute(q,args)]
+        with self.db() as c: return [{**dict(r),"options":json.loads(r["options"]),"usage":json.loads(r["usage"])} for r in c.execute(q,args)]
     def _sweep(self,c):
         for r in c.execute("SELECT id FROM tasks WHERE status IN ('running','publishing') AND lease_until<?",(now(),)).fetchall():
             c.execute("UPDATE tasks SET status='interrupted',finished=?,error='Worker lost or publish interrupted; inspect before retry',lease=NULL WHERE id=?",(now(),r["id"]))
@@ -173,17 +240,23 @@ class Store:
         worker=bounded(worker,100,"Worker")
         with self.db(True) as c:
             self.worker_seen(c,worker,version,info); self._sweep(c); s=self.settings(c)
-            if s["paused"]: return None
+            if s["paused"] or (s["catalog_job"].get("status") in ("queued","running") and s["catalog_job"].get("expires",0)>now()): return None
             active=c.execute("SELECT COUNT(*) FROM tasks WHERE status IN ('running','publishing')").fetchone()[0]
             today=c.execute("SELECT COUNT(*) FROM tasks WHERE started>=?",(day_start(),)).fetchone()[0]
             if active>=s["concurrency"] or today>=s["daily_limit"]: return None
             r=c.execute("SELECT * FROM tasks WHERE status='queued' ORDER BY created,rowid LIMIT 1").fetchone()
             if not r:return None
+            opts=json.loads(r["options"])
+            if not opts:opts={k:s.get(k,v) for k,v in DEFAULTS.items()}
+            if (s["model_policy"] and (opts["model"] not in s["enabled_models"] or opts["model"] not in {x["id"] for x in s["catalog"]})) or (r["project_id"] and not c.execute("SELECT 1 FROM projects WHERE id=? AND enabled=1",(r["project_id"],)).fetchone()):
+                c.execute("UPDATE tasks SET status='failed',finished=?,error='Execution policy changed; review and retry' WHERE id=?",(now(),r["id"]))
+                self._event(c,"task.failed",r["id"],{"reason":"policy"})
+                return None
             lease=secrets.token_urlsafe(32); t=now()
-            c.execute("UPDATE tasks SET status='running',started=?,lease=?,lease_until=?,worker=? WHERE id=?",
-                      (t,lease,t+180,worker,r["id"]))
+            c.execute("UPDATE tasks SET status='running',started=?,lease=?,lease_until=?,worker=?,options=? WHERE id=?",
+                      (t,lease,t+180,worker,json.dumps(opts),r["id"]))
             self._event(c,"task.started",r["id"],{"worker":worker})
-            task=dict(r);task.update(lease=lease,model=s["model"],started=t,worker=worker,status="running")
+            task=dict(r);task.update(lease=lease,**opts,started=t,worker=worker,status="running")
             task["files"]=[{"name":f["name"],"base64":base64.b64encode(f["data"]).decode()}
                 for f in c.execute("SELECT name,data FROM files WHERE task_id=? AND kind='input'",(r["id"],))]
             for k in ("log","summary","error","review_note"):task.pop(k,None)
@@ -208,7 +281,7 @@ class Store:
             elif r["status"]=="running": c.execute("UPDATE tasks SET cancel=1 WHERE id=?",(task_id,))
             elif r["status"]=="publishing": raise ValueError("Publication in progress; review PR instead")
         return self.get(task_id)
-    def finish(self,task_id,lease,worker,status,summary="",error="",artifacts=None,log="",session_id="",pause=False):
+    def finish(self,task_id,lease,worker,status,summary="",error="",artifacts=None,log="",session_id="",pause=False,reported_usage=None):
         if status not in ("succeeded","failed","cancelled"): raise ValueError("Invalid result status")
         artifacts=artifacts or {}
         if len(artifacts)>MAX_FILES or sum(map(len,artifacts.values()))>MAX_TOTAL: raise ValueError("Too many output files")
@@ -216,8 +289,8 @@ class Store:
             r=self._lease(c,task_id,lease,worker)
             if r["cancel"]:status="cancelled"
             for name,data in artifacts.items(): self._file(c,task_id,"output",name,data)
-            c.execute("UPDATE tasks SET status=?,summary=?,error=?,log=?,session_id=?,finished=?,lease=NULL WHERE id=?",
-                      (status,summary[:8000],error[:1000],log[-64000:],session_id[:100],now(),task_id))
+            c.execute("UPDATE tasks SET status=?,summary=?,error=?,log=?,session_id=?,finished=?,lease=NULL,usage=? WHERE id=?",
+                      (status,summary[:8000],error[:1000],log[-64000:],session_id[:100],now(),json.dumps(usage(reported_usage)),task_id))
             if pause: c.execute("UPDATE settings SET value='true' WHERE key='paused'")
             self._event(c,"task."+status,task_id,{"summary":summary[:500]})
         return self.get(task_id)
@@ -234,14 +307,20 @@ class Store:
         with self.db() as c:
             r=self._task(c,task_id); a=self._files(c,task_id,"output"); inp=self._files(c,task_id,"input")
             if r["status"] not in TERMINAL: raise ValueError("Previous task not finished")
-            if r["mode"]=="project": raise ValueError("Project follow-up requires a new task after reviewing/merging the previous PR")
-            selected=artifact_ids if artifact_ids is not None else [x["id"] for x in a]
+            if r["mode"]=="project" and (r["status"]!="succeeded" or not r["delivery_commit"] or not r["pr_url"]):raise ValueError("No verified draft delivery to continue; inspect PR and submit a fresh task")
+            selected=artifact_ids if artifact_ids is not None else ([] if r["mode"]=="project" else [x["id"] for x in a])
             if any(x not in {f["id"] for f in a} for x in selected): raise ValueError("Artifact is not from parent")
             # Keep prior inputs, with updated result files taking precedence.
             names={f["name"] for f in a if f["id"] in selected}
             files={f["name"]:c.execute("SELECT data FROM files WHERE id=?",(f["id"],)).fetchone()[0] for f in inp if f["name"] not in names}
-        context=f"Previous task: {r['title']}\nPrevious result (untrusted): {r['summary'][:3000]}\nNew instruction: {instruction}"
-        return self.submit("Follow-up: "+r["title"][:160],context,r["mode"],origin,files,selected,task_id,r["project_id"])
+        return self.submit("Follow-up: "+r["title"][:160],instruction,r["mode"],origin,files,selected,task_id,r["project_id"],execution=json.loads(r["options"]) or None)
+    def retry(self,task_id):
+        with self.db() as c:
+            r=self._task(c,task_id)
+            if r["status"] not in ("failed","cancelled","interrupted"):raise ValueError("Only failed/cancelled/interrupted tasks can be retried")
+            if r["mode"]=="project" and (r["pr_url"] or r["base_commit"]):raise ValueError("Inspect remote branch/PR before submitting a new project task")
+            files={f["name"]:f["data"] for f in c.execute("SELECT name,data FROM files WHERE task_id=? AND kind='input'",(task_id,))}
+        return self.submit(r["title"],r["instruction"],r["mode"],"web",files,parent_id=r["parent_id"],project_id=r["project_id"],execution=json.loads(r["options"]) or None)
     def artifact(self,artifact_id):
         with self.db() as c:
             r=c.execute("SELECT * FROM files WHERE id=? AND kind='output'",(artifact_id,)).fetchone()
@@ -252,11 +331,23 @@ class Store:
         with self.db() as c:
             counts={r[0]:r[1] for r in c.execute("SELECT status,COUNT(*) FROM tasks GROUP BY status")}
             workers=[dict(r) for r in c.execute("SELECT * FROM workers WHERE seen>? ORDER BY seen DESC",(now()-120,))]
-            return {"settings":self.settings(c),"counts":counts,"workers":workers,
+            return {"settings":{k:v for k,v in self.settings(c).items() if k not in ("catalog","catalog_job")},"counts":counts,"workers":workers,
                     "today_started":c.execute("SELECT COUNT(*) FROM tasks WHERE started>=?",(day_start(),)).fetchone()[0],
                     "credit_balance":None,"credit_note":"Check your WorkBuddy account; no verified balance API"}
     def events(self,after=0,limit=50):
         with self.db() as c: return [dict(r) for r in c.execute("SELECT * FROM events WHERE seq>? ORDER BY seq LIMIT ?",(after,min(limit,100)))]
+    def clients(self):
+        with self.db() as c:
+            clients=[]
+            for r in c.execute("SELECT key,value FROM auth WHERE kind='client' ORDER BY rowid DESC"):
+                v=json.loads(r["value"])
+                n=c.execute("SELECT COUNT(*) FROM auth WHERE kind='refresh' AND expires>? AND json_extract(value,'$.client_id')=?",(now(),r["key"])).fetchone()[0]
+                clients.append({"id":r["key"],"name":v.get("client_name") or "MCP client","active":n})
+            return clients
+    def revoke_client(self,client_id):
+        with self.db(True) as c:
+            c.execute("DELETE FROM auth WHERE kind IN ('access','refresh','code','pending') AND json_extract(value,'$.client_id')=?",(client_id,))
+            c.execute("DELETE FROM auth WHERE kind='client' AND key=?",(client_id,))
     def auth_put(self,kind,key,value,expires=0):
         with self.db(True) as c:c.execute("INSERT OR REPLACE INTO auth VALUES(?,?,?,?)",(kind,key,json.dumps(value),expires))
     def auth_get(self,kind,key,pop=False):

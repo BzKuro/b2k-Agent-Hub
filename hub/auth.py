@@ -59,7 +59,7 @@ class OAuth:
             if receipt:
                 return receipt["redirect"] if get("code",receipt["code_key"]) else None
             d=get("pending",key)
-            if not d:return None
+            if not d or not db.execute("SELECT 1 FROM auth WHERE kind='client' AND key=?",(d["client_id"],)).fetchone():return None
             p=AuthorizationParams.model_validate(d["params"])
             if not self.allowed(p.redirect_uri):return None
             c=AuthorizationCode(code=rand(),client_id=d["client_id"],scopes=p.scopes or ["jobs","offline_access"],
@@ -80,10 +80,13 @@ class OAuth:
         access,refresh=rand(),rand()
         # Persist token digests, not bearer strings. Pair keys allow revocation.
         akey,rkey=hash_key(access),hash_key(refresh)
-        self.store.auth_put("access",akey,dict(client_id=client_id,scopes=scopes,expires_at=now()+3600,
-            resource=self.resource,subject="owner",paired=rkey),now()+3600)
-        self.store.auth_put("refresh",rkey,dict(client_id=client_id,scopes=scopes,expires_at=now()+30*86400,
-            subject="owner",paired=akey),now()+30*86400)
+        with self.store.db(True) as c:
+            if not c.execute("SELECT 1 FROM auth WHERE kind='client' AND key=?",(client_id,)).fetchone():raise TokenError("invalid_grant")
+            t=now()
+            for kind,key,value,expires in (
+                ("access",akey,dict(client_id=client_id,scopes=scopes,expires_at=t+3600,resource=self.resource,subject="owner",paired=rkey),t+3600),
+                ("refresh",rkey,dict(client_id=client_id,scopes=scopes,expires_at=t+30*86400,subject="owner",paired=akey),t+30*86400)):
+                c.execute("INSERT INTO auth VALUES(?,?,?,?)",(kind,key,json.dumps(value),expires))
         return OAuthToken(access_token=access,refresh_token=refresh,expires_in=3600,scope=" ".join(scopes))
     async def exchange_authorization_code(self,client,authorization_code):
         d=self.store.auth_get("code",hash_key(authorization_code.code),pop=True)
@@ -99,7 +102,7 @@ class OAuth:
         return self.issue(client.client_id,scopes)
     async def load_access_token(self,token):
         d=self.store.auth_get("access",hash_key(token))
-        if not d or d["resource"]!=self.resource:return None
+        if not d or d["resource"]!=self.resource or not self.store.auth_get("client",d["client_id"]):return None
         return AccessToken(token=token,**{k:v for k,v in d.items() if k!="paired"})
     async def revoke_token(self,token):
         kind="access" if isinstance(token,AccessToken) else "refresh"

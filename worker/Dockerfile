@@ -4,9 +4,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 git ca-
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 WORKDIR /app
 COPY worker ./worker
-RUN mkdir -p /work && chmod 755 /work /app && chmod -R a=rX,u+w /app/worker
+COPY hub/options.py ./hub/options.py
+RUN mkdir -p /work && chmod 755 /work /app && chmod -R a=rX,u+w /app/worker /app/hub
 # Collection and CLI subprocesses run as buddy, not the supervisor.
 USER 10001:10001
-RUN python3 -c "import worker.runner"
+RUN python3 -c "import worker.runner, worker.catalog, hub.options"
 USER root
 CMD ["python3","-m","worker.runner"]
