@@ -1,6 +1,6 @@
 # B2K Agent Hub
 
-**v0.1.1 · 单用户、自托管、云端 AI 任务委派。**
+**v0.1.2 · 单用户、自托管、云端 AI 任务委派。**
 
 ChatGPT / Codex 等主控通过 MCP 派发任务；WorkBuddy Code CLI 在非特权容器内执行。主控保留架构设计、风险判断与最终验收。无需本地 Codex、Redis、PostgreSQL、前端构建链或模型 API 转发。
 
@@ -57,6 +57,18 @@ bash install.sh --https
   从测试模式切换时也可以执行 `ENABLE_CADDY=1 bash install.sh --https`。
 
 打开域名并使用安装器输出的随机密码登录后台。健康检查：`curl -fsS https://你的域名/healthz`。
+
+**从 v0.1.1 修复容器启动权限错误**（`PermissionError: /app/hub/__init__.py`）：
+
+```bash
+cd /opt/b2k-agent-hub
+git pull --ff-only
+docker compose build hub worker
+docker compose up -d
+docker compose ps
+```
+
+无需重新安装或删除数据；不要使用 `--no-cache`。v0.1.2 镜像在构建阶段规范化源码权限，并使用实际非 root UID 测试导入，保留 .env、SQLite 和 WorkBuddy 登录目录的私有权限。
 
 ## WorkBuddy 登录与真实免费积分验收（必须完成一次）
 
