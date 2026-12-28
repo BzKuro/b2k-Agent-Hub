@@ -1,5 +1,6 @@
 import base64,hashlib,io,json,os,pathlib,tempfile,tarfile,time,unittest,sys,re
 from urllib.parse import urlsplit,parse_qs
+from html import unescape
 from starlette.testclient import TestClient
 
 TEMP=tempfile.TemporaryDirectory()
@@ -27,7 +28,7 @@ class HubTest(unittest.TestCase):
             self.assertEqual(c.post("/mcp",json={"jsonrpc":"2.0","id":1,"method":"tools/list"}).status_code,401)
             self.assertEqual(c.post("/worker/claim",json={"worker":"w"}).status_code,401)
             self.assertEqual(c.get("/.well-known/oauth-protected-resource/mcp").status_code,200)
-            body={"client_name":"test","redirect_uris":["http://localhost:9999/callback"],"grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"none","scope":"jobs offline_access"}
+            body={"client_name":"test","redirect_uris":["https://chatgpt.com/connector_platform_oauth_redirect"],"grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"none","scope":"jobs offline_access"}
             bad=c.post("/register",json={**body,"redirect_uris":["https://untrusted.example/callback"]})
             self.assertGreaterEqual(bad.status_code,400)
             reg=c.post("/register",json=body);self.assertIn(reg.status_code,(200,201),reg.text)
@@ -42,11 +43,35 @@ class HubTest(unittest.TestCase):
             self.assertEqual(c.get("/oauth/approve",params={"request":rid}).headers["referrer-policy"],"strict-origin")
             self.assertEqual(c.post("/oauth/approve",headers={"Origin":"null"},data={"request":rid,"password":"a"*24},follow_redirects=False).status_code,403)
             approved=c.post("/oauth/approve",headers=origin,data={"request":rid,"password":"a"*24},follow_redirects=False)
-            self.assertEqual(approved.status_code,303,approved.text)
-            code=parse_qs(urlsplit(approved.headers["location"]).query)["code"][0]
+            # A browser must receive a NEW document, not a cross-origin 303
+            # in a form-action 'self' navigation. The link is the fallback.
+            self.assertEqual(approved.status_code,200,approved.text)
+            self.assertNotIn("location",approved.headers)
+            self.assertIn("授权已确认",approved.text)
+            callback=unescape(re.search(r'id="oauth-return" href="([^"]+)"',approved.text)[1])
+            nonce=re.search(r'<script nonce="([^"]+)"',approved.text)[1]
+            self.assertIn("script-src 'nonce-"+nonce+"'",approved.headers["content-security-policy"])
+            self.assertIn("form-action 'self'",approved.headers["content-security-policy"])
+            self.assertIn("window.location.replace",approved.text)
+            query=parse_qs(urlsplit(callback).query)
+            self.assertTrue(callback.startswith(body["redirect_uris"][0]+"?"))
+            self.assertEqual(query["state"],["xyz"])
+            code=query["code"][0]
+            pending_page=c.get("/oauth/approve",params={"request":rid})
+            self.assertIn("此前已确认授权",pending_page.text)
+            wrong_password=c.post("/oauth/approve",headers=origin,data={"request":rid,"password":"wrong"})
+            self.assertEqual(wrong_password.status_code,401)
+            self.assertNotIn(code,wrong_password.text)
+            repeat=c.post("/oauth/approve",headers=origin,data={"request":rid,"password":"a"*24},follow_redirects=False)
+            self.assertEqual(repeat.status_code,200)
+            self.assertEqual(unescape(re.search(r'id="oauth-return" href="([^"]+)"',repeat.text)[1]),callback)
             payload={"client_id":cid,"grant_type":"authorization_code","code":code,"redirect_uri":body["redirect_uris"][0],"code_verifier":verifier}
             wrong=c.post("/token",data={**payload,"code_verifier":"x"*64});self.assertGreaterEqual(wrong.status_code,400)
             tok=c.post("/token",data=payload);self.assertEqual(tok.status_code,200,tok.text)
+            self.assertGreaterEqual(c.post("/token",data=payload).status_code,400)
+            finished=c.get("/oauth/approve",params={"request":rid})
+            self.assertIn("授权码已被客户端使用",finished.text)
+            self.assertNotIn(code,finished.text)
             headers={"Authorization":"Bearer "+tok.json()["access_token"],"Accept":"application/json, text/event-stream"}
             def rpc(method,params=None):
                 res=c.post("/mcp",headers=headers,json={"jsonrpc":"2.0","id":1,"method":method,"params":params or {}})

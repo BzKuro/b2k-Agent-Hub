@@ -17,7 +17,19 @@ def page(title,body,nav=True,httpcode=200,setup=False):
     # In browser form POSTs, no-referrer can turn Origin into "null".
     # strict-origin preserves same-origin CSRF protection and omits paths/query data.
     header='<header><strong>B2K Agent Hub</strong>'+(('<a href="/">任务</a>'+('' if setup else '<a href="/projects">项目</a>')+'<a href="/settings">设置</a><a href="/connect">接入</a>') if nav else '')+'</header>'
-    return HTMLResponse('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+e(title)+' · B2K Agent Hub</title><style>'+CSS+'</style>'+header+'<main>'+('<div class="error">临时 HTTP 测试模式：仅用于 WorkBuddy 测试，不要输入项目令牌或敏感数据。MCP 未启用。</div>' if setup else '')+body+'<footer>Agent Hub v0.1.3</footer></main></html>',httpcode,headers={"Cache-Control":"no-store","X-Content-Type-Options":"nosniff","X-Frame-Options":"DENY","Content-Security-Policy":"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'","Referrer-Policy":"strict-origin"})
+    return HTMLResponse('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+e(title)+' · B2K Agent Hub</title><style>'+CSS+'</style>'+header+'<main>'+('<div class="error">临时 HTTP 测试模式：仅用于 WorkBuddy 测试，不要输入项目令牌或敏感数据。MCP 未启用。</div>' if setup else '')+body+'<footer>Agent Hub v0.1.4</footer></main></html>',httpcode,headers={"Cache-Control":"no-store","X-Content-Type-Options":"nosniff","X-Frame-Options":"DENY","Content-Security-Policy":"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'","Referrer-Policy":"strict-origin"})
+def approval_complete(redirect):
+    # A form POST must NOT redirect cross-origin: some browsers apply form-action
+    # to redirect targets, blocking the valid OAuth callback after consuming the
+    # approval. Render a separate document with a normal navigation + fallback.
+    nonce=secrets.token_urlsafe(24)
+    body='<div class="login"><section><h1>授权已确认</h1><p>正在返回客户端完成连接。如果没有自动跳转，请点击下方链接。</p><p><a id="oauth-return" href="'+e(redirect)+'" rel="noreferrer">返回客户端完成授权</a></p><p class="muted">请勿关闭此页面，授权码有效期为 5 分钟。</p></section></div>'
+    body+='<script nonce="'+nonce+'">setTimeout(function(){window.location.replace(document.getElementById("oauth-return").href);},350);</script>'
+    response=page("授权已确认",body,False)
+    response.headers["Content-Security-Policy"]+="; script-src 'nonce-"+nonce+"'"
+    response.headers["Referrer-Policy"]="no-referrer"
+    return response
+
 def field(name,label,value="",kind="text",required=False):
     return f'<label for="{e(name)}">{e(label)}</label><input id="{e(name)}" name="{e(name)}" type="{kind}" value="{e(value)}" {"required" if required else ""}>'
 def area(name,label,value="",required=False):
@@ -59,10 +71,13 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False):
             elif not allowed():message="授权尝试过多，请等待 60 秒后重试。";httpcode=429
             else:
                 redirect=await oauth.approve(request_id,f.get("password"))
-                if redirect:return RedirectResponse(redirect,303)
+                if redirect:return approval_complete(redirect)
                 message="管理员密码不正确或授权请求失效。";httpcode=401
-        if not s.auth_get("pending",hash_key(request_id)):return render("授权","<section>授权请求已失效，请重新连接。</section>",False,400)
+        state=oauth.approval_status(request_id)
+        if state=="expired":return render("授权","<section><h1>授权请求已过期</h1><p>请返回 ChatGPT 重新发起连接。</p></section>",False,400)
+        if state=="completed":return render("授权","<section><h1>授权码已被客户端使用</h1><p>请返回 ChatGPT 完成工具扫描，若连接仍失败，请重新发起连接。</p></section>",False)
         notice='<div class="error">'+e(message)+'</div>' if message else ''
+        if state=="approved":notice+='<p>此前已确认授权。如果返回客户端失败，可再输入密码重试回跳。</p>'
         return render("授权",'<div class="login"><section><h1>授权 MCP 客户端</h1>'+notice+'<p>授权后，该客户端可提交任务、读取成果及操作已登记的项目。不会获得宿主机权限。</p><form method="post" action="/oauth/approve"><input type="hidden" name="request" value="'+e(request_id)+'">'+field("password","管理员密码",kind="password",required=True)+'<button>确认授权</button></form></section></div>',False,httpcode)
     @mcp.custom_route("/",methods=["GET"])
     async def dashboard(req):

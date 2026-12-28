@@ -3,6 +3,7 @@ Opaque rotating credentials; SDK handles DCR, redirect validation, and PKCE.
 """
 import hashlib
 import hmac
+import json
 import secrets
 from urllib.parse import urlsplit, urlencode, urlunsplit, parse_qsl
 from mcp.server.auth.provider import AuthorizationCode, AuthorizationParams, AccessToken, RefreshToken, TokenError, RegistrationError, AuthorizeError
@@ -19,7 +20,7 @@ class OAuth:
         self.password=password;self.extra=set(extra_redirects)
     def allowed(self,uri):
         s=str(uri); u=urlsplit(s)
-        if s in self.extra:return True
+        if s in self.extra:return not u.username and not u.fragment and (u.scheme=="https" or (u.scheme=="http" and u.hostname in ("localhost","127.0.0.1","::1")))
         return (u.scheme=="https" and u.netloc in ("chatgpt.com","chat.openai.com")
                 and (u.path.startswith("/connector/oauth/") or u.path=="/connector_platform_oauth_redirect")
                 and not u.query and not u.fragment)
@@ -38,18 +39,40 @@ class OAuth:
         self.store.auth_put("pending",hash_key(request_id),
             {"client_id":client.client_id,"params":params.model_dump(mode="json")},now()+300)
         return self.base+"/oauth/approve?request="+request_id
+    def approval_status(self,request_id):
+        key=hash_key(request_id)
+        receipt=self.store.auth_get("approved",key)
+        if receipt:
+            return "approved" if self.store.auth_get("code",receipt["code_key"]) else "completed"
+        return "pending" if self.store.auth_get("pending",key) else "expired"
     async def approve(self,request_id,password):
-        if not equal(password,self.password): return None
-        d=self.store.auth_get("pending",hash_key(request_id),pop=True)
-        if not d:return None
-        p=AuthorizationParams.model_validate(d["params"])
-        c=AuthorizationCode(code=rand(),client_id=d["client_id"],scopes=p.scopes or ["jobs","offline_access"],
-            expires_at=now()+120,code_challenge=p.code_challenge,redirect_uri=p.redirect_uri,
-            redirect_uri_provided_explicitly=p.redirect_uri_provided_explicitly,resource=self.resource,subject="owner")
-        self.store.auth_put("code",hash_key(c.code),c.model_dump(mode="json",exclude={"code"}),int(c.expires_at))
-        u=urlsplit(str(p.redirect_uri));q=parse_qsl(u.query,keep_blank_values=True)+[("code",c.code)]
-        if p.state is not None:q.append(("state",p.state))
-        return urlunsplit((u.scheme,u.netloc,u.path,urlencode(q),""))
+        if not equal(password,self.password):return None
+        key=hash_key(request_id)
+        # Atomically create the code and short-lived receipt, making double clicks
+        # idempotent without issuing an extra authorization code.
+        with self.store.db(True) as db:
+            t=now()
+            def get(kind,k):
+                r=db.execute("SELECT value,expires FROM auth WHERE kind=? AND key=?",(kind,k)).fetchone()
+                return json.loads(r["value"]) if r and r["expires"]>t else None
+            receipt=get("approved",key)
+            if receipt:
+                return receipt["redirect"] if get("code",receipt["code_key"]) else None
+            d=get("pending",key)
+            if not d:return None
+            p=AuthorizationParams.model_validate(d["params"])
+            if not self.allowed(p.redirect_uri):return None
+            c=AuthorizationCode(code=rand(),client_id=d["client_id"],scopes=p.scopes or ["jobs","offline_access"],
+                expires_at=t+300,code_challenge=p.code_challenge,redirect_uri=p.redirect_uri,
+                redirect_uri_provided_explicitly=p.redirect_uri_provided_explicitly,resource=self.resource,subject="owner")
+            code_key=hash_key(c.code)
+            u=urlsplit(str(p.redirect_uri));q=parse_qsl(u.query,keep_blank_values=True)+[("code",c.code)]
+            if p.state is not None:q.append(("state",p.state))
+            redirect=urlunsplit((u.scheme,u.netloc,u.path,urlencode(q),""))
+            db.execute("INSERT INTO auth VALUES(?,?,?,?)",("code",code_key,json.dumps(c.model_dump(mode="json",exclude={"code"})),int(c.expires_at)))
+            db.execute("INSERT INTO auth VALUES(?,?,?,?)",("approved",key,json.dumps({"redirect":redirect,"code_key":code_key}),int(c.expires_at)))
+            db.execute("DELETE FROM auth WHERE kind='pending' AND key=?",(key,))
+            return redirect
     async def load_authorization_code(self,client,authorization_code):
         d=self.store.auth_get("code",hash_key(authorization_code))
         return AuthorizationCode(code=authorization_code,**d) if d and d["client_id"]==client.client_id else None

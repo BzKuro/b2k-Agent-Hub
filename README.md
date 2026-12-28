@@ -1,6 +1,6 @@
 # B2K Agent Hub
 
-**v0.1.3 · 单用户、自托管、云端 AI 任务委派。**
+**v0.1.4 · 单用户、自托管、云端 AI 任务委派。**
 
 ChatGPT / Codex 等主控通过 MCP 派发任务；WorkBuddy Code CLI 在非特权容器内执行。主控保留架构设计、风险判断与最终验收。无需本地 Codex、Redis、PostgreSQL、前端构建链或模型 API 转发。
 
@@ -80,6 +80,8 @@ docker compose up -d --no-deps hub
 ```
 
 无需重新安装 Worker 或重新登录 WorkBuddy。
+
+v0.1.4 修复 OAuth 确认后回跳：授权 POST 返回单独的成功页，由正常浏览器导航返回回调地址，保留可点击链接，不受表单 CSP 跨域重定向影响。五分钟内重复确认返回同一个尚未兑换的授权码，不再消费新的授权请求；已兑换的授权码仍不可重复使用。升级后从 ChatGPT 重新发起一次连接（升级前失效的请求无法恢复）。
 
 ## WorkBuddy 登录与真实免费积分验收（必须完成一次）
 

@@ -144,7 +144,7 @@ async def knowledge(task,project):
                 return "\n".join(c.text for c in result.content if getattr(c,"type",None)=="text")[:8000]
 
 @mcp.custom_route("/healthz",methods=["GET"])
-async def health(req):return JSONResponse({"status":"ok","version":"0.1.3","mode":MODE})
+async def health(req):return JSONResponse({"status":"ok","version":"0.1.4","mode":MODE})
 @mcp.custom_route("/worker/{action}",methods=["POST"])
 async def worker(req):
     if not equal(req.headers.get("Authorization"),"Bearer "+WORKER_KEY):return JSONResponse({"error":"Unauthorized"},401)
