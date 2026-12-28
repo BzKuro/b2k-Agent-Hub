@@ -1,6 +1,6 @@
 # B2K Agent Hub
 
-**v0.1.2 · 单用户、自托管、云端 AI 任务委派。**
+**v0.1.3 · 单用户、自托管、云端 AI 任务委派。**
 
 ChatGPT / Codex 等主控通过 MCP 派发任务；WorkBuddy Code CLI 在非特权容器内执行。主控保留架构设计、风险判断与最终验收。无需本地 Codex、Redis、PostgreSQL、前端构建链或模型 API 转发。
 
@@ -69,6 +69,17 @@ docker compose ps
 ```
 
 无需重新安装或删除数据；不要使用 `--no-cache`。v0.1.2 镜像在构建阶段规范化源码权限，并使用实际非 root UID 测试导入，保留 .env、SQLite 和 WorkBuddy 登录目录的私有权限。
+
+**v0.1.3 浏览器登录 / MCP 授权修复**：安全响应头使用 `strict-origin`，避免浏览器表单 POST 把 Origin 变成 null，同时保留严格同源校验。已有安装只须更新并重建 Hub：
+
+```bash
+cd /opt/b2k-agent-hub
+git pull --ff-only
+docker compose build hub
+docker compose up -d --no-deps hub
+```
+
+无需重新安装 Worker 或重新登录 WorkBuddy。
 
 ## WorkBuddy 登录与真实免费积分验收（必须完成一次）
 

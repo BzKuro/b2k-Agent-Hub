@@ -14,8 +14,10 @@ def e(v):return escape(str(v or ""),quote=True)
 def dt(t):return datetime.fromtimestamp(t,ZoneInfo("Asia/Shanghai")).strftime("%m-%d %H:%M:%S") if t else "—"
 def status(v):return '<span class="pill '+e(v)+'">'+e(LABEL.get(v,v))+'</span>'
 def page(title,body,nav=True,httpcode=200,setup=False):
+    # In browser form POSTs, no-referrer can turn Origin into "null".
+    # strict-origin preserves same-origin CSRF protection and omits paths/query data.
     header='<header><strong>B2K Agent Hub</strong>'+(('<a href="/">任务</a>'+('' if setup else '<a href="/projects">项目</a>')+'<a href="/settings">设置</a><a href="/connect">接入</a>') if nav else '')+'</header>'
-    return HTMLResponse('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+e(title)+' · B2K Agent Hub</title><style>'+CSS+'</style>'+header+'<main>'+('<div class="error">临时 HTTP 测试模式：仅用于 WorkBuddy 测试，不要输入项目令牌或敏感数据。MCP 未启用。</div>' if setup else '')+body+'<footer>Agent Hub v0.1.2</footer></main></html>',httpcode,headers={"Cache-Control":"no-store","X-Content-Type-Options":"nosniff","X-Frame-Options":"DENY","Content-Security-Policy":"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'","Referrer-Policy":"no-referrer"})
+    return HTMLResponse('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+e(title)+' · B2K Agent Hub</title><style>'+CSS+'</style>'+header+'<main>'+('<div class="error">临时 HTTP 测试模式：仅用于 WorkBuddy 测试，不要输入项目令牌或敏感数据。MCP 未启用。</div>' if setup else '')+body+'<footer>Agent Hub v0.1.3</footer></main></html>',httpcode,headers={"Cache-Control":"no-store","X-Content-Type-Options":"nosniff","X-Frame-Options":"DENY","Content-Security-Policy":"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'","Referrer-Policy":"strict-origin"})
 def field(name,label,value="",kind="text",required=False):
     return f'<label for="{e(name)}">{e(label)}</label><input id="{e(name)}" name="{e(name)}" type="{kind}" value="{e(value)}" {"required" if required else ""}>'
 def area(name,label,value="",required=False):
@@ -36,25 +38,32 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False):
         return a if a and a.get("origin")==base else None
     def csrf(req,fields,auth):
         return auth and equal(fields.get("csrf"),auth["csrf"]) and req.headers.get("origin",base)==base
-    def login_page(message=""):
-        return render("登录",'<div class="login"><section><h1>管理控制台</h1>'+('<div class="error">'+e(message)+'</div>' if message else '')+'<form method="post" action="/login">'+field("password","管理员密码",kind="password",required=True)+'<button>登录</button></form></section></div>',False)
+    def login_page(message="",httpcode=200):
+        return render("登录",'<div class="login"><section><h1>管理控制台</h1>'+('<div class="error">'+e(message)+'</div>' if message else '')+'<form method="post" action="/login">'+field("password","管理员密码",kind="password",required=True)+'<button>登录</button></form></section></div>',False,httpcode)
     @mcp.custom_route("/login",methods=["GET","POST"])
     async def login(req):
         if req.method=="GET":return login_page()
         f=await req.form()
-        if req.headers.get("origin",base)!=base or not allowed() or not equal(f.get("password"),oauth.password):return login_page("登录失败或尝试过多，请稍后重试。")
+        if req.headers.get("origin",base)!=base:return login_page("请求来源与配置地址不一致，请使用正确域名并刷新页面后重试。",403)
+        if not allowed():return login_page("登录尝试过多，请等待 60 秒后重试。",429)
+        if not equal(f.get("password"),oauth.password):return login_page("管理员密码不正确。",401)
         token=secrets.token_urlsafe(32);s.auth_put("admin",hash_key(token),{"csrf":secrets.token_urlsafe(32),"origin":base},now()+86400)
         r=RedirectResponse("/",303);r.set_cookie("b2k_session",token,max_age=86400,httponly=True,secure=not dev,samesite="strict");return r
     @mcp.custom_route("/oauth/approve",methods=["GET","POST"])
     async def approve(req):
         request_id=req.query_params.get("request","")
+        message="";httpcode=200
         if req.method=="POST":
             f=await req.form();request_id=str(f.get("request",""))
-            if req.headers.get("origin",base)==base and allowed():
+            if req.headers.get("origin",base)!=base:message="请求来源不一致，请刷新授权页后重试。";httpcode=403
+            elif not allowed():message="授权尝试过多，请等待 60 秒后重试。";httpcode=429
+            else:
                 redirect=await oauth.approve(request_id,f.get("password"))
                 if redirect:return RedirectResponse(redirect,303)
+                message="管理员密码不正确或授权请求失效。";httpcode=401
         if not s.auth_get("pending",hash_key(request_id)):return render("授权","<section>授权请求已失效，请重新连接。</section>",False,400)
-        return render("授权",'<div class="login"><section><h1>授权 MCP 客户端</h1><p>授权后，该客户端可提交任务、读取成果及操作已登记的项目。不会获得宿主机权限。</p><form method="post" action="/oauth/approve"><input type="hidden" name="request" value="'+e(request_id)+'">'+field("password","管理员密码",kind="password",required=True)+'<button>确认授权</button></form></section></div>',False)
+        notice='<div class="error">'+e(message)+'</div>' if message else ''
+        return render("授权",'<div class="login"><section><h1>授权 MCP 客户端</h1>'+notice+'<p>授权后，该客户端可提交任务、读取成果及操作已登记的项目。不会获得宿主机权限。</p><form method="post" action="/oauth/approve"><input type="hidden" name="request" value="'+e(request_id)+'">'+field("password","管理员密码",kind="password",required=True)+'<button>确认授权</button></form></section></div>',False,httpcode)
     @mcp.custom_route("/",methods=["GET"])
     async def dashboard(req):
         a=session(req)

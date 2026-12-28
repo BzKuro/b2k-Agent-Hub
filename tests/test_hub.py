@@ -1,4 +1,4 @@
-import base64,hashlib,io,json,os,pathlib,tempfile,tarfile,time,unittest,sys
+import base64,hashlib,io,json,os,pathlib,tempfile,tarfile,time,unittest,sys,re
 from urllib.parse import urlsplit,parse_qs
 from starlette.testclient import TestClient
 
@@ -35,7 +35,13 @@ class HubTest(unittest.TestCase):
             res=c.get("/authorize",params={"client_id":cid,"redirect_uri":body["redirect_uris"][0],"response_type":"code","scope":"jobs offline_access","state":"xyz","code_challenge":challenge,"code_challenge_method":"S256","resource":"http://localhost:8080/mcp"},follow_redirects=False)
             self.assertIn(res.status_code,(302,303,307),res.text)
             rid=parse_qs(urlsplit(res.headers["location"]).query)["request"][0]
-            approved=c.post("/oauth/approve",data={"request":rid,"password":"a"*24},follow_redirects=False)
+            # Same-origin browser form POSTs retain Origin under strict-origin;
+            # null or cross-origin requests must still fail closed.
+            origin={"Origin":"http://localhost:8080"}
+            self.assertEqual(c.get("/login").headers["referrer-policy"],"strict-origin")
+            self.assertEqual(c.get("/oauth/approve",params={"request":rid}).headers["referrer-policy"],"strict-origin")
+            self.assertEqual(c.post("/oauth/approve",headers={"Origin":"null"},data={"request":rid,"password":"a"*24},follow_redirects=False).status_code,403)
+            approved=c.post("/oauth/approve",headers=origin,data={"request":rid,"password":"a"*24},follow_redirects=False)
             self.assertEqual(approved.status_code,303,approved.text)
             code=parse_qs(urlsplit(approved.headers["location"]).query)["code"][0]
             payload={"client_id":cid,"grant_type":"authorization_code","code":code,"redirect_uri":body["redirect_uris"][0],"code_verifier":verifier}
@@ -66,8 +72,17 @@ class HubTest(unittest.TestCase):
             self.assertEqual(c.post("/mcp",headers=headers,json={"jsonrpc":"2.0","id":1,"method":"tools/list"}).status_code,401)
             # Admin login/authenticated artifact download and CSRF protection.
             self.assertEqual(c.get("/",follow_redirects=False).status_code,303)
-            self.assertEqual(c.post("/login",data={"password":"a"*24},follow_redirects=False).status_code,303)
-            self.assertIn("mock job",c.get("/").text)
+            self.assertEqual(c.post("/login",headers={"Origin":"null"},data={"password":"a"*24},follow_redirects=False).status_code,403)
+            self.assertEqual(c.post("/login",headers={"Origin":"https://untrusted.example"},data={"password":"a"*24},follow_redirects=False).status_code,403)
+            self.assertEqual(c.post("/login",headers=origin,data={"password":"wrong"},follow_redirects=False).status_code,401)
+            self.assertEqual(c.post("/login",headers=origin,data={"password":"a"*24},follow_redirects=False).status_code,303)
+            dash=c.get("/")
+            self.assertIn("mock job",dash.text)
+            self.assertEqual(dash.headers["referrer-policy"],"strict-origin")
+            csrf=re.search(r'name="csrf" value="([^"]+)"',dash.text)[1]
+            review={"csrf":csrf,"do":"review","id":job,"verdict":"accepted","note":"OK"}
+            self.assertEqual(c.post("/action",headers={"Origin":"null"},data=review,follow_redirects=False).status_code,403)
+            self.assertEqual(c.post("/action",headers=origin,data=review,follow_redirects=False).status_code,303)
             self.assertEqual(c.get("/artifact/"+r["artifacts"][0]["id"]).content,b"verified artifact")
             self.assertEqual(c.post("/action",data={"do":"cancel","id":job}).status_code,403)
     def test_project_snapshot_and_diff(self):
