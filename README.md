@@ -1,6 +1,6 @@
 # B2K Agent Hub
 
-**v0.1.0 · 单用户、自托管、云端 AI 任务委派。**
+**v0.1.1 · 单用户、自托管、云端 AI 任务委派。**
 
 ChatGPT / Codex 等主控通过 MCP 派发任务；WorkBuddy Code CLI 在非特权容器内执行。主控保留架构设计、风险判断与最终验收。无需本地 Codex、Redis、PostgreSQL、前端构建链或模型 API 转发。
 
@@ -17,20 +17,44 @@ Hub (Python + official MCP SDK + SQLite)
 
 ## 一键部署（Debian / Ubuntu + Docker Compose v2）
 
-准备 Docker、Compose v2、Git、OpenSSL，以及一个域名指向 VPS。推荐 1 核 2 GiB、30 GB；默认并发 1。
+准备 Docker、Compose v2、Git、OpenSSL。推荐 1 核 2 GiB、30 GB；默认并发 1。初次测试无需域名。
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/BzKuro/b2k-Agent-Hub/main/install.sh)
 ```
 
-安装器询问 HTTPS 域名、生成随机密码并启动 Hub / Worker，默认目录 `/opt/b2k-agent-hub`。源码不含账号、令牌或用户配置。需要 root 或可管理 Docker 及目录权限的用户。不要把输出中的管理员密码发给模型。
+安装器提供两个模式，生成随机密码并启动 Hub / Worker，默认目录 `/opt/b2k-agent-hub`。源码不含账号、令牌或用户配置。需要 root 或可管理 Docker 及目录权限的用户。不要把输出中的管理员密码发给模型。
 
-- **已有 1Panel / Nginx**：在面板建站，反代 `http://127.0.0.1:8765`，保留原始 Host 头、启用 HTTPS、禁止外部访问 `/worker/*`，请求体上限建议 48 MiB、超时至少 60 秒。不需要另起反代。
+### 1. IP + 端口（临时测试，默认）
+
+安装时选 **1**，输入 VPS IPv4 和后台端口（默认 8765），完成后直接访问 `http://VPS_IP:8765`。无需配置 1Panel 反代、域名或 TLS。可正常在后台新建文本/工作区任务、验证 CLI 登录和免费积分、查看结果及下载成果。此模式不注册 MCP/OAuth 端点，也禁用 GitHub 项目及凭据配置。
+
+**HTTP 不加密**：建议先在云防火墙或宿主机防火墙限制该 TCP 端口仅允许自己的来源 IP（Docker 发布端口要结合其防火墙规则），仅处理测试数据。若能使用 SSH 隧道，可直接测试 `127.0.0.1` 并自行将 `HUB_BIND` 改为 loopback。不要在公网 HTTP 模式中提交秘密、个人资料或生产任务；测试结束后及时切换 HTTPS。HTTP 后台的密码不会继续作为 HTTPS 管理员密码。
+
+非交互安装示例（将示例地址替换为实际 VPS IPv4）：
+
+```bash
+HUB_BASE_URL=http://203.0.113.10:8765 bash <(curl -fsSL https://raw.githubusercontent.com/BzKuro/b2k-Agent-Hub/main/install.sh) --setup
+```
+
+### 2. HTTPS 域名（正式 MCP 接入）
+
+安装时选 **2**，输入 HTTPS 域名。已有 IP 测试部署可无损切换：先在后台暂停队列、确保没有正在执行的任务，准备域名与 HTTPS 反代，然后执行：
+
+```bash
+cd /opt/b2k-agent-hub
+git pull --ff-only
+bash install.sh --https
+```
+
+保留原有 SQLite、任务成果、WorkBuddy 登录目录和 Worker Token；自动重新生成管理员密码，正式模式只绑定本机端口，原 HTTP 会话失效。用新密码登录并接入 MCP，确认无误后在后台恢复队列。出于安全考虑，不允许将已有 HTTPS 安装通过安装器降级为 HTTP 测试模式。
+
+- **已有 1Panel / Nginx**：在面板建站，反代 `http://127.0.0.1:8765`（如果安装时修改了端口，使用该端口），保留原始 Host 头、启用 HTTPS、禁止外部访问 `/worker/*`，请求体上限建议 48 MiB、超时至少 60 秒。不需要另起反代。
 - **空白 VPS**：80/443 无占用且 DNS 已生效，可使用内置 Caddy 自动 TLS。安装时：
   ```bash
-  ENABLE_CADDY=1 bash <(curl -fsSL https://raw.githubusercontent.com/BzKuro/b2k-Agent-Hub/main/install.sh)
+  ENABLE_CADDY=1 bash <(curl -fsSL https://raw.githubusercontent.com/BzKuro/b2k-Agent-Hub/main/install.sh) --https
   ```
-  也可进入安装目录运行 `docker compose --profile tls up -d`。
+  从测试模式切换时也可以执行 `ENABLE_CADDY=1 bash install.sh --https`。
 
 打开域名并使用安装器输出的随机密码登录后台。健康检查：`curl -fsS https://你的域名/healthz`。
 
@@ -122,6 +146,6 @@ python -m pip install -r requirements.txt
 python -m unittest discover -s tests -v
 ```
 
-本地使用 SDK 和真实 Python 子进程测试 OAuth、MCP、调度、取消、文件回传、Git 工作副本及模拟 GitHub PR；测试替身不消耗 WorkBuddy 积分，不能替代真实账号、容器镜像构建、ChatGPT 线上连接和 Hindsight 生产联调。
+本地使用 SDK 和真实 Python 子进程测试 OAuth、MCP、调度、取消、文件回传、Git 工作副本、模拟 GitHub PR、IP 测试后台及安装配置切换；测试替身不消耗 WorkBuddy 积分，不能替代真实账号、容器镜像构建、ChatGPT 线上连接和 Hindsight 生产联调。
 
 许可证：MIT。

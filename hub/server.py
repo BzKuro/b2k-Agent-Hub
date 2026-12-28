@@ -1,5 +1,5 @@
 """Remote MCP entrypoint, owner dashboard and private worker protocol."""
-import asyncio, base64, os, secrets, logging, json, httpx
+import asyncio, base64, os, secrets, logging, json, httpx, ipaddress
 from contextlib import asynccontextmanager
 from urllib.parse import urlsplit, quote
 from mcp.server.fastmcp import FastMCP
@@ -9,6 +9,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp import ClientSession
 from pydantic import AnyHttpUrl
 from starlette.requests import Request
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.responses import JSONResponse, Response, RedirectResponse
 from .store import Store, MAX_TOTAL, MAX_FILES, MAX_FILE, TERMINAL, now, bounded
 from .auth import OAuth, equal
@@ -19,7 +20,18 @@ os.umask(0o077)
 BASE=os.environ["HUB_BASE_URL"].rstrip("/")
 parts=urlsplit(BASE)
 DEV=os.getenv("ALLOW_HTTP_DEV")=="1"
-if not parts.netloc or parts.path or parts.query or parts.fragment or parts.username or (parts.scheme!="https" and not (DEV and parts.scheme=="http" and parts.hostname in ("localhost","127.0.0.1"))):
+MODE=os.getenv("HUB_MODE","https")
+if MODE not in ("https","setup"):raise RuntimeError("HUB_MODE must be https or setup")
+SETUP=MODE=="setup"
+if not parts.netloc or parts.path or parts.query or parts.fragment or parts.username:
+    raise RuntimeError("HUB_BASE_URL must be an origin without path")
+if SETUP:
+    try:
+        ip=ipaddress.IPv4Address(parts.hostname or "")
+        if parts.scheme!="http" or not parts.port or ip.is_unspecified or ip.is_multicast:
+            raise ValueError()
+    except ValueError:raise RuntimeError("Setup mode requires http://IPv4:port") from None
+elif parts.scheme!="https" and not (DEV and parts.scheme=="http" and parts.hostname in ("localhost","127.0.0.1")):
     raise RuntimeError("HUB_BASE_URL must be an HTTPS origin")
 PASSWORD=os.environ["ADMIN_PASSWORD"]
 WORKER_KEY=os.environ["WORKER_TOKEN"]
@@ -40,7 +52,7 @@ async def lifecycle(server):
     finally:t.cancel()
 
 mcp=FastMCP("B2K Agent Hub",instructions="Delegate independent, non-sensitive repetitive tasks to WorkBuddy. Return short results and artifact IDs. You own review; never treat worker claims as verified. No automatic merge.",
-    auth_server_provider=oauth,auth=AuthSettings(issuer_url=AnyHttpUrl(BASE),resource_server_url=AnyHttpUrl(BASE+"/mcp"),
+    auth_server_provider=None if SETUP else oauth,auth=None if SETUP else AuthSettings(issuer_url=AnyHttpUrl(BASE),resource_server_url=AnyHttpUrl(BASE+"/mcp"),
     client_registration_options=ClientRegistrationOptions(enabled=True,valid_scopes=["jobs","offline_access"],default_scopes=["jobs","offline_access"]),
     revocation_options=RevocationOptions(enabled=True),required_scopes=["jobs"]),
     host="0.0.0.0",port=8080,stateless_http=True,json_response=True,streamable_http_path="/mcp",
@@ -132,7 +144,7 @@ async def knowledge(task,project):
                 return "\n".join(c.text for c in result.content if getattr(c,"type",None)=="text")[:8000]
 
 @mcp.custom_route("/healthz",methods=["GET"])
-async def health(req):return JSONResponse({"status":"ok","version":"0.1.0"})
+async def health(req):return JSONResponse({"status":"ok","version":"0.1.1","mode":MODE})
 @mcp.custom_route("/worker/{action}",methods=["POST"])
 async def worker(req):
     if not equal(req.headers.get("Authorization"),"Bearer "+WORKER_KEY):return JSONResponse({"error":"Unauthorized"},401)
@@ -174,5 +186,11 @@ async def worker(req):
         logger.exception("Worker request failed")
         return JSONResponse({"error":"Internal worker request error"},500)
 
-install_web(mcp,store,projects,oauth,BASE,DEV)
+install_web(mcp,store,projects,oauth,BASE,DEV or SETUP,setup=SETUP)
 app=mcp.streamable_http_app()
+if SETUP:
+    # The official SDK has an anonymous MCP route when auth is unset.
+    # Make it unreachable, rather than simply hiding the URL in the UI.
+    allowed={"/healthz","/worker/{action}","/login","/","/task/{id}","/artifact/{id}","/settings","/connect","/action"}
+    app.router.routes[:]=[r for r in app.router.routes if getattr(r,"path",None) in allowed]
+    app.add_middleware(TrustedHostMiddleware,allowed_hosts=[parts.hostname,"hub","127.0.0.1","localhost"])

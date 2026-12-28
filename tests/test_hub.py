@@ -3,7 +3,7 @@ from urllib.parse import urlsplit,parse_qs
 from starlette.testclient import TestClient
 
 TEMP=tempfile.TemporaryDirectory()
-os.environ.update(HUB_BASE_URL="http://localhost:8080",ALLOW_HTTP_DEV="1",ADMIN_PASSWORD="a"*24,WORKER_TOKEN="b"*40,
+os.environ.update(HUB_MODE="https",HUB_BASE_URL="http://localhost:8080",ALLOW_HTTP_DEV="1",ADMIN_PASSWORD="a"*24,WORKER_TOKEN="b"*40,
                   HUB_DB=TEMP.name+"/test.sqlite3",OAUTH_REDIRECT_ALLOWLIST="http://localhost:9999/callback")
 from hub.server import app,store,projects
 from hub.projects import protected_path

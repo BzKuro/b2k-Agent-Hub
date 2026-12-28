@@ -13,16 +13,17 @@ LABEL={"queued":"排队中","running":"执行中","publishing":"发布中","succ
 def e(v):return escape(str(v or ""),quote=True)
 def dt(t):return datetime.fromtimestamp(t,ZoneInfo("Asia/Shanghai")).strftime("%m-%d %H:%M:%S") if t else "—"
 def status(v):return '<span class="pill '+e(v)+'">'+e(LABEL.get(v,v))+'</span>'
-def page(title,body,nav=True,httpcode=200):
-    header='<header><strong>B2K Agent Hub</strong>'+('<a href="/">任务</a><a href="/projects">项目</a><a href="/settings">设置</a><a href="/connect">接入</a>' if nav else '')+'</header>'
-    return HTMLResponse('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+e(title)+' · B2K Agent Hub</title><style>'+CSS+'</style>'+header+'<main>'+body+'<footer>Agent Hub v0.1.0</footer></main></html>',httpcode,headers={"Cache-Control":"no-store","X-Content-Type-Options":"nosniff","X-Frame-Options":"DENY","Content-Security-Policy":"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'","Referrer-Policy":"no-referrer"})
+def page(title,body,nav=True,httpcode=200,setup=False):
+    header='<header><strong>B2K Agent Hub</strong>'+(('<a href="/">任务</a>'+('' if setup else '<a href="/projects">项目</a>')+'<a href="/settings">设置</a><a href="/connect">接入</a>') if nav else '')+'</header>'
+    return HTMLResponse('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+e(title)+' · B2K Agent Hub</title><style>'+CSS+'</style>'+header+'<main>'+('<div class="error">临时 HTTP 测试模式：仅用于 WorkBuddy 测试，不要输入项目令牌或敏感数据。MCP 未启用。</div>' if setup else '')+body+'<footer>Agent Hub v0.1.1</footer></main></html>',httpcode,headers={"Cache-Control":"no-store","X-Content-Type-Options":"nosniff","X-Frame-Options":"DENY","Content-Security-Policy":"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'","Referrer-Policy":"no-referrer"})
 def field(name,label,value="",kind="text",required=False):
     return f'<label for="{e(name)}">{e(label)}</label><input id="{e(name)}" name="{e(name)}" type="{kind}" value="{e(value)}" {"required" if required else ""}>'
 def area(name,label,value="",required=False):
     return f'<label for="{e(name)}">{e(label)}</label><textarea id="{e(name)}" name="{e(name)}" {"required" if required else ""}>{e(value)}</textarea>'
 def form(csrf,action,content,button):
     return '<form method="post" action="'+e(action)+'"><input type="hidden" name="csrf" value="'+e(csrf)+'">'+content+'<button>'+e(button)+'</button></form>'
-def install_web(mcp,s,p,oauth,base,dev):
+def install_web(mcp,s,p,oauth,base,dev,setup=False):
+    def render(title,body,nav=True,httpcode=200):return page(title,body,nav,httpcode,setup)
     # Global bounded password attempts. No account names or password in logs.
     attempts=[]
     def allowed():
@@ -31,17 +32,18 @@ def install_web(mcp,s,p,oauth,base,dev):
         attempts.append(time.monotonic());return True
     def session(req):
         token=req.cookies.get("b2k_session","")
-        return s.auth_get("admin",hash_key(token)) if token else None
+        a=s.auth_get("admin",hash_key(token)) if token else None
+        return a if a and a.get("origin")==base else None
     def csrf(req,fields,auth):
         return auth and equal(fields.get("csrf"),auth["csrf"]) and req.headers.get("origin",base)==base
     def login_page(message=""):
-        return page("登录",'<div class="login"><section><h1>管理控制台</h1>'+('<div class="error">'+e(message)+'</div>' if message else '')+'<form method="post" action="/login">'+field("password","管理员密码",kind="password",required=True)+'<button>登录</button></form></section></div>',False)
+        return render("登录",'<div class="login"><section><h1>管理控制台</h1>'+('<div class="error">'+e(message)+'</div>' if message else '')+'<form method="post" action="/login">'+field("password","管理员密码",kind="password",required=True)+'<button>登录</button></form></section></div>',False)
     @mcp.custom_route("/login",methods=["GET","POST"])
     async def login(req):
         if req.method=="GET":return login_page()
         f=await req.form()
         if req.headers.get("origin",base)!=base or not allowed() or not equal(f.get("password"),oauth.password):return login_page("登录失败或尝试过多，请稍后重试。")
-        token=secrets.token_urlsafe(32);s.auth_put("admin",hash_key(token),{"csrf":secrets.token_urlsafe(32)},now()+86400)
+        token=secrets.token_urlsafe(32);s.auth_put("admin",hash_key(token),{"csrf":secrets.token_urlsafe(32),"origin":base},now()+86400)
         r=RedirectResponse("/",303);r.set_cookie("b2k_session",token,max_age=86400,httponly=True,secure=not dev,samesite="strict");return r
     @mcp.custom_route("/oauth/approve",methods=["GET","POST"])
     async def approve(req):
@@ -51,8 +53,8 @@ def install_web(mcp,s,p,oauth,base,dev):
             if req.headers.get("origin",base)==base and allowed():
                 redirect=await oauth.approve(request_id,f.get("password"))
                 if redirect:return RedirectResponse(redirect,303)
-        if not s.auth_get("pending",hash_key(request_id)):return page("授权","<section>授权请求已失效，请重新连接。</section>",False,400)
-        return page("授权",'<div class="login"><section><h1>授权 MCP 客户端</h1><p>授权后，该客户端可提交任务、读取成果及操作已登记的项目。不会获得宿主机权限。</p><form method="post" action="/oauth/approve"><input type="hidden" name="request" value="'+e(request_id)+'">'+field("password","管理员密码",kind="password",required=True)+'<button>确认授权</button></form></section></div>',False)
+        if not s.auth_get("pending",hash_key(request_id)):return render("授权","<section>授权请求已失效，请重新连接。</section>",False,400)
+        return render("授权",'<div class="login"><section><h1>授权 MCP 客户端</h1><p>授权后，该客户端可提交任务、读取成果及操作已登记的项目。不会获得宿主机权限。</p><form method="post" action="/oauth/approve"><input type="hidden" name="request" value="'+e(request_id)+'">'+field("password","管理员密码",kind="password",required=True)+'<button>确认授权</button></form></section></div>',False)
     @mcp.custom_route("/",methods=["GET"])
     async def dashboard(req):
         a=session(req)
@@ -60,21 +62,23 @@ def install_web(mcp,s,p,oauth,base,dev):
         r=s.status();c=r["counts"];settings=r["settings"]
         metrics=f'<div class="metrics"><div class="metric">执行中<b>{c.get("running",0)+c.get("publishing",0)}</b></div><div class="metric">排队<b>{c.get("queued",0)}</b></div><div class="metric">今日任务<b>{r["today_started"]} / {settings["daily_limit"]}</b></div><div class="metric">Worker<b>{"在线" if r["workers"] else "离线"}</b></div></div>'
         options='<option value="">无项目</option>'+''.join('<option value="'+e(x["id"])+'">'+e(x["name"])+'</option>' for x in p.list())
-        submit=form(a["csrf"],"/action",'<input type="hidden" name="do" value="submit">'+field("title","任务名称",required=True)+area("instruction","执行要求",required=True)+'<label>任务类型</label><select name="mode"><option value="workspace">文件 / 工作区</option><option value="text">文本</option><option value="project">GitHub 项目</option></select><label>关联项目</label><select name="project_id">'+options+'</select>',"提交任务")
+        project_mode='' if setup else '<option value="project">GitHub 项目</option>'
+        project_select='' if setup else '<label>关联项目</label><select name="project_id">'+options+'</select>'
+        submit=form(a["csrf"],"/action",'<input type="hidden" name="do" value="submit">'+field("title","任务名称",required=True)+area("instruction","执行要求",required=True)+'<label>任务类型</label><select name="mode"><option value="workspace">文件 / 工作区</option><option value="text">文本</option>'+project_mode+'</select>'+project_select,"提交任务")
         rows=''.join('<tr><td><a href="/task/'+e(x["id"])+'">'+e(x["title"])+'</a></td><td>'+status(x["status"])+'</td><td>'+e(x["mode"])+'</td><td>'+e(x["origin"])+'</td><td>'+dt(x["created"])+'</td></tr>' for x in s.list(50))
-        return page("任务",'<div class="align"><h1>任务</h1><a href="/">刷新</a></div>'+metrics+('<div class="error">队列已暂停。可在设置中恢复。</div>' if settings["paused"] else '')+'<section><details><summary>新建任务</summary>'+submit+'</details></section><section><h2>最近任务</h2><div class="scroll"><table><thead><tr><th>任务</th><th>状态</th><th>类型</th><th>来源</th><th>创建时间</th></tr></thead><tbody>'+ (rows or '<tr><td colspan="5" class="muted">暂无任务</td></tr>')+'</tbody></table></div></section>')
+        return render("任务",'<div class="align"><h1>任务</h1><a href="/">刷新</a></div>'+metrics+('<div class="error">队列已暂停。可在设置中恢复。</div>' if settings["paused"] else '')+'<section><details><summary>新建任务</summary>'+submit+'</details></section><section><h2>最近任务</h2><div class="scroll"><table><thead><tr><th>任务</th><th>状态</th><th>类型</th><th>来源</th><th>创建时间</th></tr></thead><tbody>'+ (rows or '<tr><td colspan="5" class="muted">暂无任务</td></tr>')+'</tbody></table></div></section>')
     @mcp.custom_route("/task/{id}",methods=["GET"])
     async def detail(req):
         a=session(req)
         if not a:return RedirectResponse("/login",303)
         try:t=s.get(req.path_params["id"],True)
-        except ValueError:return page("未找到","<section>任务不存在。</section>",True,404)
+        except ValueError:return render("未找到","<section>任务不存在。</section>",True,404)
         fs=''.join('<li><a href="/artifact/'+e(f["id"])+'">'+e(f["name"])+'</a> · '+str(f["size"])+' B</li>' for f in t["artifacts"])
         actions=""
         if t["status"] in ("queued","running"):actions=form(a["csrf"],"/action",'<input type="hidden" name="do" value="cancel"><input type="hidden" name="id" value="'+e(t["id"])+'">',"取消任务")
         if t["status"]=="succeeded":actions=form(a["csrf"],"/action",'<input type="hidden" name="do" value="review"><input type="hidden" name="id" value="'+e(t["id"])+'"><label>验收结果</label><select name="verdict"><option value="accepted">通过</option><option value="changes_requested">需修改</option></select>'+area("note","审查备注",t["review_note"]),"保存审查")
         pr='<p><a href="'+e(t["pr_url"])+'">打开 GitHub 草稿 PR</a></p>' if t["pr_url"].startswith("https://github.com/") else ""
-        return page(t["title"],'<p><a href="/">返回任务</a></p><h1>'+e(t["title"])+'</h1><section>'+status(t["status"])+' <span class="muted">'+dt(t["created"])+'</span>'+pr+'<h2>执行结果</h2><pre>'+e(t["summary"] or "暂无结果")+'</pre>'+('<div class="error">'+e(t["error"])+'</div>' if t["error"] else '')+'<h2>成果文件</h2><ul>'+fs+'</ul>'+actions+'<details><summary>执行日志</summary><pre>'+e(t["log"])+'</pre></details></section>')
+        return render(t["title"],'<p><a href="/">返回任务</a></p><h1>'+e(t["title"])+'</h1><section>'+status(t["status"])+' <span class="muted">'+dt(t["created"])+'</span>'+pr+'<h2>执行结果</h2><pre>'+e(t["summary"] or "暂无结果")+'</pre>'+('<div class="error">'+e(t["error"])+'</div>' if t["error"] else '')+'<h2>成果文件</h2><ul>'+fs+'</ul>'+actions+'<details><summary>执行日志</summary><pre>'+e(t["log"])+'</pre></details></section>')
     @mcp.custom_route("/artifact/{id}",methods=["GET"])
     async def download(req):
         if not session(req):return RedirectResponse("/login",303)
@@ -88,26 +92,29 @@ def install_web(mcp,s,p,oauth,base,dev):
         def edit(x):
             b='<input type="hidden" name="do" value="project"><input type="hidden" name="id" value="'+e(x.get("id"))+'">'+field("name","项目名称",x.get("name"),required=True)+field("repo","仓库 owner/repo",x.get("repo"),required=True)+field("branch","目标分支",x.get("branch","main"),required=True)+field("token","细粒度 GitHub Token（编辑时留空保留）",kind="password",required=not x.get("id"))+field("knowledge_bank","Hindsight 文档库 ID（可选）",x.get("knowledge_bank"))+area("rules","项目约束",x.get("rules"))
             return form(a["csrf"],"/action",b,"保存项目")
-        return page("项目",'<h1>授权项目</h1><section><h2>添加项目</h2>'+edit({})+'</section>'+''.join('<section><details><summary>'+e(x["name"])+' · '+e(x["repo"])+'</summary>'+edit(x)+'</details></section>' for x in p.list()))
+        return render("项目",'<h1>授权项目</h1><section><h2>添加项目</h2>'+edit({})+'</section>'+''.join('<section><details><summary>'+e(x["name"])+' · '+e(x["repo"])+'</summary>'+edit(x)+'</details></section>' for x in p.list()))
     @mcp.custom_route("/settings",methods=["GET"])
     async def settings(req):
         a=session(req)
         if not a:return RedirectResponse("/login",303)
         st=s.settings()
         body='<input type="hidden" name="do" value="settings">'+''.join(field(k,l,st[k],"number",True) for k,l in [("concurrency","并发上限（1–4）"),("daily_limit","每日任务数上限"),("timeout","单任务超时（秒）"),("log_retention_days","日志保留天数")])+field("model","CLI 模型（空白使用 CLI 默认）",st["model"])+'<label><input type="checkbox" name="paused" '+('checked' if st["paused"] else '')+'> 暂停领取新任务</label>'
-        return page("设置",'<h1>运行设置</h1><section>'+form(a["csrf"],"/action",body,"保存设置")+'</section><section><h2>会话</h2>'+form(a["csrf"],"/action",'<input type="hidden" name="do" value="logout">',"退出登录")+'</section>')
+        return render("设置",'<h1>运行设置</h1><section>'+form(a["csrf"],"/action",body,"保存设置")+'</section><section><h2>会话</h2>'+form(a["csrf"],"/action",'<input type="hidden" name="do" value="logout">',"退出登录")+'</section>')
     @mcp.custom_route("/connect",methods=["GET"])
     async def connect(req):
         if not session(req):return RedirectResponse("/login",303)
-        return page("连接",'<h1>MCP 接入</h1><section><h2>Streamable HTTP</h2><pre>'+e(base+'/mcp')+'</pre><p>在支持自定义 MCP 的客户端添加此地址，按 OAuth 提示输入管理员密码授权。</p><p>Worker 登录与真实积分验收见 GitHub README。积分余额不由本服务估算。</p></section>')
+        if setup:return render("连接",'<h1>MCP 接入</h1><section><h2>暂未启用</h2><p>当前可以正常测试 WorkBuddy。准备好 HTTPS 域名后，在安装目录执行：</p><pre>bash install.sh --https</pre><p>任务和 WorkBuddy 登录目录保留；管理员密码将重新生成。</p></section>')
+        return render("连接",'<h1>MCP 接入</h1><section><h2>Streamable HTTP</h2><pre>'+e(base+'/mcp')+'</pre><p>在支持自定义 MCP 的客户端添加此地址，按 OAuth 提示输入管理员密码授权。</p><p>Worker 登录与真实积分验收见 GitHub README。积分余额不由本服务估算。</p></section>')
     @mcp.custom_route("/action",methods=["POST"])
     async def action(req):
         a=session(req)
         if not a:return RedirectResponse("/login",303)
         f=await req.form()
-        if not csrf(req,f,a):return page("拒绝","<section>无效请求。</section>",True,403)
+        if not csrf(req,f,a):return render("拒绝","<section>无效请求。</section>",True,403)
         try:
             op=f.get("do")
+            if setup and (op=="project" or (op=="submit" and (f.get("mode")=="project" or f.get("project_id")))):
+                raise ValueError("HTTPS mode required for GitHub projects")
             if op=="submit":
                 t=s.submit(f["title"],f["instruction"],f["mode"],"web",project_id=f.get("project_id") or None)
                 return RedirectResponse("/task/"+t["id"],303)
@@ -123,4 +130,4 @@ def install_web(mcp,s,p,oauth,base,dev):
                 s.auth_del("admin",hash_key(req.cookies.get("b2k_session","")))
                 r=RedirectResponse("/login",303);r.delete_cookie("b2k_session");return r
             raise ValueError("Unknown action")
-        except (ValueError,KeyError,TypeError) as exc:return page("操作失败",'<section class="error">'+e(exc)+'</section><a href="/">返回</a>',True,400)
+        except (ValueError,KeyError,TypeError) as exc:return render("操作失败",'<section class="error">'+e(exc)+'</section><a href="/">返回</a>',True,400)
