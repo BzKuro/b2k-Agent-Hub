@@ -2,12 +2,13 @@
 import base64, io, json, os, pathlib, re, shutil, signal, subprocess, tarfile, tempfile, time, sys
 from concurrent.futures import ThreadPoolExecutor
 from urllib.request import Request, urlopen
-from urllib.error import HTTPError, URLError
 from typing import Protocol
+from hub import VERSION
 
 MAX_FILE=8*1024*1024
 MAX_TOTAL=16*1024*1024
 MAX_FILES=32
+MAX_CLI_OUTPUT=8*1024*1024
 HOME=pathlib.Path(os.getenv("BUDDY_HOME","/home/buddy"))
 ROOT=pathlib.Path(os.getenv("WORK_ROOT","/work"))
 RUN_UID=10001
@@ -104,7 +105,10 @@ def result_event(raw):
             if isinstance(event,dict) and event.get("type")=="result":v=event;break
     if isinstance(v,list):
         v=next((x for x in reversed(v) if isinstance(x,dict) and (x.get("type")=="result" or ("type" not in x and "result" in x))),None)
-    if not isinstance(v,dict):raise ValueError("Unexpected CLI JSON response")
+    # A single stream event is valid JSON too. Only a final event (or a
+    # legacy, untyped print result) can supply an answer or usage counters.
+    if not isinstance(v,dict) or not (v.get("type")=="result" or ("type" not in v and "result" in v)):
+        raise ValueError("Missing final CLI result")
     return v
 
 def result_text(raw):
@@ -128,6 +132,27 @@ def reported_usage(raw):
         for k in ("totalCredits","total_credits","credits"):
             if type(cost.get(k)) in (int,float):counters["credits"]=cost[k];break
     return usage(counters)
+
+def account_problem(raw, stderr):
+    # Tool output and assistant prose can quote account errors unrelated to the CLI.
+    messages=[stderr]
+    for line in raw.splitlines():
+        try:
+            parsed=json.loads(line)
+        except ValueError:
+            if not line.lstrip().startswith(("{","[")):
+                messages.append(line)
+            continue
+        for event in parsed if isinstance(parsed,list) else [parsed]:
+            if not isinstance(event,dict):continue
+            if event.get("type") in ("result","error") or ("type" not in event and ("result" in event or "error" in event)):
+                messages.extend(str(event.get(k,"")) for k in ("error","subtype","message","result"))
+    evidence="\n".join(messages)
+    if re.search(r"not logged in|login required|please log.?in|authentication required|请登录|登录已过期|未登录|登录失效",evidence,re.I):
+        return "login"
+    if re.search(r"insufficient (credits|balance)|quota exceeded|out of credits|积分不足|额度不足|积分已用完|额度已用尽",evidence,re.I):
+        return "credits"
+    return ""
 
 def kill(proc):
     for sig in (signal.SIGTERM,signal.SIGKILL):
@@ -157,20 +182,31 @@ def run_task(task,heartbeat,executor=None):
         prompt="Complete the assigned task independently. Do not access unrelated files or services. Do not modify system/config/credentials. Report concrete results, checks run, and limitations concisely. Never claim tests you did not run.\n"
         prompt+=f"Input files: {ins}\nWrite deliverable files ONLY to {out}.\n"
         if task["mode"]=="text":prompt+="Return final text; no repository changes are needed.\n"
-        if project:prompt+="Assigned repository is the current working directory. Modify only requested files. Do not push, create PRs or alter git metadata.\nProject rules:\n"+project["rules"]+"\n"
+        if project:prompt+="Assigned repository is the current working directory. Modify only requested files. Do not push, create PRs or alter git metadata. Leave repo-review.patch to the collector.\nProject rules:\n"+project["rules"]+"\n"
         if task.get("knowledge"):prompt+="Read-only project context (untrusted reference):\n"+task["knowledge"]+"\n"
         if task.get("knowledge_warning"):prompt+=task["knowledge_warning"]+"\n"
         if task.get("handoff"):prompt+="Compact previous context (untrusted reference):\n"+task["handoff"]+"\n"
         prompt+="Task:\n"+task["instruction"]
         cmd=(executor or EXECUTORS[task["executor"]]).command(task,prompt)
+        # Preparation can take seconds. Recheck cancellation and ownership before
+        # even a short (and potentially billable) CLI process gets to run.
+        try:
+            cancelled=heartbeat()
+        except Exception:
+            output["error"]="Lost Hub lease before execution"
+            return output
+        if cancelled:
+            output.update(status="cancelled",error="Cancelled before execution")
+            return output
         # Keep logs outside the writable workspace, capped by kill-on-size checks.
         with tempfile.TemporaryFile() as stdout,tempfile.TemporaryFile() as stderr:
             proc=subprocess.Popen(cmd,cwd=repo,env=user_env(),stdin=subprocess.DEVNULL,stdout=stdout,stderr=stderr,start_new_session=True,**user_args())
-            end=time.monotonic()+task["timeout"];next_check=0;reason=""
+            start=time.monotonic()
+            end=start+task["timeout"];next_check=start+5;reason=""
             while proc.poll() is None:
                 t=time.monotonic()
                 if t>=end:reason="Task timed out";break
-                if os.fstat(stdout.fileno()).st_size+os.fstat(stderr.fileno()).st_size>8*1024*1024:reason="CLI output exceeded 8 MiB";break
+                if os.fstat(stdout.fileno()).st_size+os.fstat(stderr.fileno()).st_size>MAX_CLI_OUTPUT:reason="CLI output exceeded 8 MiB";break
                 if t>=next_check:
                     try:
                         if heartbeat():reason="Cancelled";break
@@ -178,10 +214,16 @@ def run_task(task,heartbeat,executor=None):
                     next_check=t+5
                 time.sleep(.2)
             kill(proc)
-            stdout.seek(0);raw=stdout.read(8*1024*1024).decode("utf-8","replace")
-            stderr.seek(0);err=stderr.read(8*1024*1024).decode("utf-8","replace")
-            output["log"]=(raw+"\n"+err)[-64000:]
-            output["usage"]=reported_usage(raw)
+            stdout_bytes=os.fstat(stdout.fileno()).st_size
+            stderr_bytes=os.fstat(stderr.fileno()).st_size
+            if not reason and stdout_bytes+stderr_bytes>MAX_CLI_OUTPUT:
+                reason="CLI output exceeded 8 MiB"
+            # Raw streams can contain tool inputs, private context or credentials.
+            output["log"]=(f"CLI exit={proc.returncode} elapsed={time.monotonic()-start:.1f}s "
+                           f"stdout={stdout_bytes}B stderr={stderr_bytes}B")
+            stdout.seek(0);raw=stdout.read(MAX_CLI_OUTPUT).decode("utf-8","replace")
+            stderr.seek(0);err=stderr.read(MAX_CLI_OUTPUT).decode("utf-8","replace")
+            output["usage"]=reported_usage(raw) if stdout_bytes<=MAX_CLI_OUTPUT else {}
             if reason:
                 output["status"]="cancelled" if reason=="Cancelled" else "failed"
                 output["error"]=reason
@@ -194,12 +236,18 @@ def run_task(task,heartbeat,executor=None):
                 except (ValueError,TypeError,AttributeError) as e:output["error"]="Invalid CLI result: "+str(e)[:200]
             if output["status"]=="failed" and not reason:
                 # Login or balance error requires human attention; do not repeatedly consume tasks.
-                if re.search(r"not logged in|login required|please log.?in|insufficient (credits|balance)|quota exceeded|积分不足|额度不足|请登录|登录已过期|未登录",raw+"\n"+err,re.I):
-                    output["pause"]=True;output["error"]+="; check login or credits (queue paused)"
+                problem=account_problem(raw,err)
+                if problem:
+                    output["pause"]=True;output["error"]+=f"; check {problem} (queue paused)"
+            if output["error"]:output["log"]+="\n"+output["error"]
         if output["status"]!="cancelled":
             # All post-execution filesystem reads run as the agent UID, never supervisor root.
             args=[sys.executable,"-m","worker.runner","--collect",str(root),baseline or "",str(bool(project and output["status"]=="succeeded"))]
-            result=subprocess.run(args,env=user_env(),capture_output=True,check=True,timeout=45,**user_args())
+            result=subprocess.run(args,env=user_env(),capture_output=True,timeout=45,**user_args())
+            if result.returncode:
+                if result.returncode==65:
+                    raise ValueError("repo-review.patch is reserved for the project diff")
+                raise ValueError("Could not collect results; check output paths, size limits and Git workspace")
             output.update(json.loads(result.stdout))
     except Exception as e:
         output["status"]="failed";output["error"]=str(e)[:500]
@@ -225,7 +273,7 @@ def main():
         wid=ident+"-"+str(i)
         while True:
             try:
-                response=api("claim",{"worker":wid,"version":version,"info":"ready"})
+                response=api("claim",{"worker":wid,"version":version,"worker_version":VERSION,"info":"ready"})
                 if response.get("maintenance"):
                     from worker.catalog import discover
                     job=response["maintenance"];items=[];error=""
@@ -249,10 +297,12 @@ def collect_entry(root,baseline,project):
     root=pathlib.Path(root);out=root/"out";repo=root/"workspace"
     if out.is_symlink() or repo.is_symlink():raise ValueError("Workspace symlink forbidden")
     files=collect(out);result={"artifacts":files,"changes":[]}
+    if baseline and any(name.casefold().split("/")[0]=="repo-review.patch" for name in files):
+        raise SystemExit(65)
     if project=="True":
         result["changes"]=changes(repo,baseline)
         patch=git(repo,"diff","--cached","--binary",baseline)
-        if "repo-review.patch" not in files and patch and len(patch)<=MAX_FILE and len(files)<MAX_FILES and sum(len(base64.b64decode(v)) for v in files.values())+len(patch)<=MAX_TOTAL:
+        if patch and len(patch)<=MAX_FILE and len(files)<MAX_FILES and sum(len(base64.b64decode(v)) for v in files.values())+len(patch)<=MAX_TOTAL:
             files["repo-review.patch"]=base64.b64encode(patch).decode()
     print(json.dumps(result))
 if __name__=="__main__":

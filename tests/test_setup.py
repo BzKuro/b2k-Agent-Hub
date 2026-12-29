@@ -13,7 +13,11 @@ class SetupModeTests(unittest.TestCase):
 import re
 from starlette.testclient import TestClient
 from hub.server import app,store
+lost=store.submit("old","offline")
+store.claim("offline")
+with store.db(True) as db:db.execute("UPDATE tasks SET lease_until=1")
 with TestClient(app,base_url="http://203.0.113.10:8765") as c:
+    assert store.get(lost["id"])["status"]=="interrupted"
     assert c.get('/healthz').json()['mode']=='setup'
     for path in ('/mcp','/mcp/','/register','/authorize','/token','/revoke','/oauth/approve','/.well-known/oauth-protected-resource/mcp','/.well-known/oauth-authorization-server','/projects'):
         assert c.get(path,follow_redirects=False).status_code==404,path
@@ -56,6 +60,13 @@ with TestClient(app,base_url="http://203.0.113.10:8765") as c:
             def invoke(flag,url):
                 return subprocess.run(["bash",str(ROOT/"install.sh"),flag],cwd=home,env=dict(env,HUB_BASE_URL=url),capture_output=True,text=True,timeout=15)
             def values():return dict(x.split("=",1) for x in (home/".env").read_text().splitlines() if "=" in x)
+            r=invoke("--setup","http://127.0.0.1:18888")
+            self.assertEqual(r.returncode,0,r.stderr)
+            self.assertEqual(values()["HUB_BIND"],"127.0.0.1")
+            (home/".env").write_text((home/".env").read_text().replace("HUB_BIND=127.0.0.1","HUB_BIND=0.0.0.0"))
+            r=subprocess.run(["bash",str(ROOT/"install.sh")],cwd=home,env=dict(env,HUB_BASE_URL=""),capture_output=True,text=True,timeout=15)
+            self.assertEqual(r.returncode,0,r.stderr)
+            self.assertEqual(values()["HUB_BIND"],"127.0.0.1")
             r=invoke("--setup","http://203.0.113.10:18888")
             self.assertEqual(r.returncode,0,r.stderr+r.stdout)
             old=values();self.assertEqual(old["HUB_BIND"],"0.0.0.0");self.assertEqual(old["HUB_PORT"],"18888");self.assertEqual(old["HUB_MODE"],"setup")

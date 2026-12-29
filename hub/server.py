@@ -1,19 +1,19 @@
 """Remote MCP entrypoint, owner dashboard and private worker protocol."""
-import asyncio, base64, os, secrets, logging, json, httpx, ipaddress
-from contextlib import asynccontextmanager
-from urllib.parse import urlsplit, quote
+import asyncio, base64, os, logging, json, httpx, ipaddress, sqlite3
+from contextlib import asynccontextmanager, suppress
+from urllib.parse import urlsplit
 from mcp.server.fastmcp import FastMCP
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.client.streamable_http import streamable_http_client
 from mcp import ClientSession
 from pydantic import AnyHttpUrl
-from starlette.requests import Request
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-from starlette.responses import JSONResponse, Response, RedirectResponse
-from .store import Store, MAX_TOTAL, MAX_FILES, MAX_FILE, TERMINAL, now, bounded
+from starlette.responses import JSONResponse
+from . import VERSION
+from .store import Store, MAX_TOTAL, MAX_FILES, MAX_FILE, TERMINAL, bounded
 from .auth import OAuth, equal
-from .projects import Projects
+from .projects import Projects, project_error
 from .web import install_web
 
 os.umask(0o077)
@@ -40,16 +40,29 @@ store=Store(os.getenv("HUB_DB","/data/hub.sqlite3"))
 projects=Projects(store)
 oauth=OAuth(store,BASE,PASSWORD,os.getenv("OAUTH_REDIRECT_ALLOWLIST","").split())
 logger=logging.getLogger("hub")
+# A private archive URL may carry a short-lived signature in its query.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 @asynccontextmanager
-async def lifecycle(server):
+async def lifecycle(application):
     async def reap():
         while True:
-            await asyncio.to_thread(store.reap)
             await asyncio.sleep(20)
-    t=asyncio.create_task(reap())
-    try:yield {}
-    finally:t.cancel()
+            try:
+                await asyncio.to_thread(store.reap)
+            except sqlite3.Error:
+                logger.exception("Could not reap stale leases; retrying next cycle")
+    # FastMCP's own server lifespan is per request in stateless mode.
+    # Run one sweeper per ASGI app, even in setup mode with no MCP requests.
+    async with sdk_lifespan(application) as state:
+        await asyncio.to_thread(store.reap)
+        t=asyncio.create_task(reap())
+        try:
+            yield state
+        finally:
+            t.cancel()
+            with suppress(asyncio.CancelledError):
+                await t
 
 mcp=FastMCP("B2K Agent Hub",instructions="Delegate independent, non-sensitive repetitive tasks to WorkBuddy. Return short results and artifact IDs. You own review; never treat worker claims as verified. No automatic merge.",
     auth_server_provider=None if SETUP else oauth,auth=None if SETUP else AuthSettings(issuer_url=AnyHttpUrl(BASE),resource_server_url=AnyHttpUrl(BASE+"/mcp"),
@@ -57,11 +70,11 @@ mcp=FastMCP("B2K Agent Hub",instructions="Delegate independent, non-sensitive re
     revocation_options=RevocationOptions(enabled=True),required_scopes=["jobs"]),
     host="0.0.0.0",port=8080,stateless_http=True,json_response=True,streamable_http_path="/mcp",
     max_request_body_size=24*1024*1024,
-    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True,allowed_hosts=[parts.netloc,"hub:8080","127.0.0.1:8080","localhost:8080"],allowed_origins=[BASE]),
-    lifespan=lifecycle)
+    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True,allowed_hosts=[parts.netloc,"hub:8080","127.0.0.1:8080","localhost:8080"],allowed_origins=[BASE]))
 def decode_files(files):
     files=files or {}
     if not isinstance(files,dict) or len(files)>MAX_FILES:raise ValueError("Invalid files")
+    if any(not isinstance(x,str) or len(x)>4*((MAX_FILE+2)//3) for x in files.values()):raise ValueError("Invalid file or file exceeds 8 MiB")
     if sum(len(x) for x in files.values())>MAX_TOTAL*4//3+MAX_FILES*4:raise ValueError("Input exceeds size limit")
     return {k:base64.b64decode(v,validate=True) for k,v in files.items()}
 
@@ -153,7 +166,7 @@ async def knowledge(task,project):
                 return "\n".join(c.text for c in result.content if getattr(c,"type",None)=="text")[:8000]
 
 @mcp.custom_route("/healthz",methods=["GET"])
-async def health(req):return JSONResponse({"status":"ok","version":"0.2.0","mode":MODE})
+async def health(req):return JSONResponse({"status":"ok","version":VERSION,"mode":MODE})
 @mcp.custom_route("/worker/{action}",methods=["POST"])
 async def worker(req):
     if not equal(req.headers.get("Authorization"),"Bearer "+WORKER_KEY):return JSONResponse({"error":"Unauthorized"},401)
@@ -164,9 +177,10 @@ async def worker(req):
             store.catalog_finish(wid,body["id"],body["lease"],body.get("items",[]),body.get("error",""))
             return JSONResponse({"ok":True})
         if action=="claim":
-            job=store.catalog_claim(wid,str(body.get("version","")),str(body.get("info","")))
+            identity=(wid,str(body.get("version","")),str(body.get("info","")),str(body.get("worker_version","")))
+            job=store.catalog_claim(*identity)
             if job:return JSONResponse({"task":None,"maintenance":job})
-            t=store.claim(wid,str(body.get("version","")),str(body.get("info","")))
+            t=store.claim(*identity)
             if t and t["mode"]=="project":
                 try:
                     t["project"]=await asyncio.to_thread(projects.prepare,t)
@@ -175,7 +189,7 @@ async def worker(req):
                         try:t["knowledge"]=await knowledge(t,p)
                         except Exception:t["knowledge_warning"]="Project knowledge unavailable; use repository only."
                 except Exception as e:
-                    store.finish(t["id"],t["lease"],wid,"failed",error=str(e)[:500])
+                    store.finish(t["id"],t["lease"],wid,"failed",error=project_error(e))
                     return JSONResponse({"task":None})
             return JSONResponse({"task":t})
         args=(body["id"],body["lease"],wid)
@@ -183,16 +197,13 @@ async def worker(req):
         if action=="finish":
             status=body["status"];summary=str(body.get("summary",""));error=str(body.get("error",""))
             files=decode_files(body.get("artifacts"))
-            # Validate output before potentially publishing.
-            from .store import safe_name
-            for name,data in files.items():
-                safe_name(name)
-                if len(data)>MAX_FILE:raise ValueError("Output file too large")
-            if sum(map(len,files.values()))>MAX_TOTAL:raise ValueError("Output too large")
+            result=dict(summary=summary,error=error,artifacts=files,log=str(body.get("log","")),
+                        session_id=str(body.get("session_id","")),pause=body.get("pause") is True,
+                        reported_usage=body.get("usage"))
             if status=="succeeded" and store.get(args[0])["mode"]=="project":
-                try:await asyncio.to_thread(projects.publish,*args,body.get("changes",[]),summary)
-                except Exception as e:status="failed";error="PR publication failed; inspect draft branch before retry: "+str(e)[:300]
-            r=store.finish(*args,status,summary,error,files,str(body.get("log","")),str(body.get("session_id","")),body.get("pause") is True,body.get("usage"))
+                r=await asyncio.to_thread(projects.finish,*args,body.get("changes",[]),**result)
+            else:
+                r=await asyncio.to_thread(store.finish,*args,status,**result)
             return JSONResponse({"status":r["status"],"pr_url":r["pr_url"]})
         return JSONResponse({"error":"Unknown action"},404)
     except (ValueError,KeyError,TypeError) as e:return JSONResponse({"error":str(e)[:300]},400)
@@ -202,6 +213,8 @@ async def worker(req):
 
 install_web(mcp,store,projects,oauth,BASE,DEV or SETUP,setup=SETUP)
 app=mcp.streamable_http_app()
+sdk_lifespan=app.router.lifespan_context
+app.router.lifespan_context=lifecycle
 if SETUP:
     # The official SDK has an anonymous MCP route when auth is unset.
     # Make it unreachable, rather than simply hiding the URL in the UI.

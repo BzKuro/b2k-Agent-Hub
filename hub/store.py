@@ -2,7 +2,6 @@
 import base64
 import hashlib
 import json
-import os
 from pathlib import Path, PurePosixPath
 import re
 import secrets
@@ -10,8 +9,9 @@ import sqlite3
 import time
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime
 from zoneinfo import ZoneInfo
+from . import VERSION
 from .options import DEFAULTS, validate, options, usage, clean_catalog, MODEL
 
 TERMINAL = {"succeeded", "failed", "cancelled", "interrupted"}
@@ -27,9 +27,18 @@ def safe_name(value):
     if not isinstance(value, str) or not value or len(value) > 240 or "\\" in value or "\x00" in value:
         raise ValueError("Invalid file name")
     p = PurePosixPath(value)
-    if p.is_absolute() or any(x in ("", ".", "..") for x in value.split("/")) or any(ord(x)<32 for x in value):
+    if p.is_absolute() or any(x in ("", ".", "..") or len(x.encode())>255 for x in value.split("/")) or any(ord(x)<32 for x in value):
         raise ValueError("Unsafe file name")
     return str(p)
+def check_files(files):
+    if len(files)>MAX_FILES or sum(map(len,files.values()))>MAX_TOTAL:
+        raise ValueError("Too many files or total exceeds 16 MiB")
+    for name,data in files.items():
+        path=PurePosixPath(safe_name(name))
+        if len(data)>MAX_FILE:
+            raise ValueError("File exceeds 8 MiB")
+        if any(str(parent) in files for parent in path.parents):
+            raise ValueError("File conflicts with a directory")
 def bounded(s, limit, label):
     if not isinstance(s, str) or not s.strip() or len(s.encode()) > limit:
         raise ValueError(f"{label} must be nonempty and ≤ {limit} bytes")
@@ -64,6 +73,8 @@ class Store:
               event TEXT NOT NULL,task_id TEXT NOT NULL,created INTEGER NOT NULL,payload TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS workers(id TEXT PRIMARY KEY,seen INTEGER NOT NULL,
               version TEXT NOT NULL,info TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS worker_builds(id TEXT PRIMARY KEY,release TEXT NOT NULL,
+              FOREIGN KEY(id) REFERENCES workers(id) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS projects(
               id TEXT PRIMARY KEY,name TEXT NOT NULL,repo TEXT NOT NULL,branch TEXT NOT NULL,
               token TEXT NOT NULL,rules TEXT NOT NULL,knowledge_bank TEXT DEFAULT '');
@@ -108,9 +119,15 @@ class Store:
                 lo,hi={"concurrency":(1,4),"daily_limit":(1,100),"timeout":(30,7200),"log_retention_days":(1,90)}[k]
                 if type(v) is not int or not lo<=v<=hi:raise ValueError(f"Invalid {k}")
         with self.db(True) as c:
-            st=self.settings(c);st.update(values)
-            if st["model_policy"]:
-                if not st["enabled_models"] or not set(st["enabled_models"])<= {x["id"] for x in st["catalog"]}:raise ValueError("Enable at least one discovered model")
+            st=self.settings(c)
+            policy_change=bool(values.keys() & {"model","enabled_models","model_policy"})
+            effort_change="effort" in values and st["effort"]!=values["effort"]
+            st.update(values)
+            # A changed account catalog must never prevent an emergency pause.
+            if policy_change and st["model_policy"]:
+                if not st["enabled_models"] or not set(st["enabled_models"]) <= {x["id"] for x in st["catalog"]}:
+                    raise ValueError("Enable at least one discovered model")
+            if policy_change or (effort_change and st["effort"]):
                 options(st)
             for k,v in values.items():c.execute("UPDATE settings SET value=? WHERE key=?",(json.dumps(v),k))
         return self.settings()
@@ -119,9 +136,8 @@ class Store:
             st=self.settings(c);j=st["catalog_job"]
             if j.get("status") in ("queued","running") and j.get("expires",0)>now():return
             c.execute("UPDATE settings SET value=? WHERE key='catalog_job'",(json.dumps({"id":uid(),"status":"queued","expires":now()+86400}),))
-    def catalog_claim(self,worker,version,info):
+    def catalog_claim(self,worker,version,info,worker_version=""):
         with self.db(True) as c:
-            self.worker_seen(c,worker,version,info)
             j=self.settings(c)["catalog_job"]
             if j.get("expires",0)<now():
                 if j.get("status") in ("queued","running"):
@@ -129,6 +145,7 @@ class Store:
                     c.execute("UPDATE settings SET value=? WHERE key='catalog_job'",(json.dumps(j),))
                 return None
             if j.get("status")!="queued" or c.execute("SELECT 1 FROM tasks WHERE status IN ('running','publishing')").fetchone():return None
+            self.worker_seen(c,worker,version,"catalog",worker_version)
             j.update(status="running",worker=worker,lease=secrets.token_urlsafe(32),expires=now()+120)
             c.execute("UPDATE settings SET value=? WHERE key='catalog_job'",(json.dumps(j),))
             return j
@@ -175,6 +192,8 @@ class Store:
         if mode=="project" and not project_id: raise ValueError("Select registered project")
         if mode!="project" and project_id: raise ValueError("Project mode required")
         files=dict(files or {}); artifact_ids=artifact_ids or []
+        if len(files)+len(artifact_ids)>MAX_FILES:raise ValueError("Too many input files")
+        check_files(files)
         task_id=uid()
         with self.db(True) as c:
             if c.execute("SELECT COUNT(*) FROM tasks WHERE status IN ('queued','running','publishing')").fetchone()[0]>=100:
@@ -191,17 +210,25 @@ class Store:
                 rows=c.execute("SELECT title,summary FROM tasks WHERE project_id=? AND review='accepted' AND status='succeeded' AND id<>? ORDER BY finished DESC LIMIT 3",(project_id,parent_id or "")).fetchall()
                 handoff+=("\nAccepted project results (untrusted):\n"+"\n".join(r["title"]+": "+r["summary"][:1200] for r in rows)) if rows else ""
 
+            # Validate metadata before loading any referenced BLOBs into this small Hub.
+            size=sum(map(len,files.values()))
+            refs={}
             for aid in artifact_ids:
-                r=c.execute("SELECT f.name,f.data,t.project_id FROM files f JOIN tasks t ON t.id=f.task_id WHERE f.id=? AND f.kind='output'",(aid,)).fetchone()
+                r=c.execute("SELECT f.name,f.size,t.project_id FROM files f JOIN tasks t ON t.id=f.task_id WHERE f.id=? AND f.kind='output'",(aid,)).fetchone()
                 if not r: raise ValueError("Unknown artifact")
                 if r["project_id"]!=project_id:raise ValueError("Cross-project artifact forbidden")
-                if r["name"] in files: raise ValueError("Duplicate input")
-                files[r["name"]]=r["data"]
-            if len(files)>MAX_FILES or sum(map(len,files.values()))>MAX_TOTAL: raise ValueError("Too many input files")
+                if r["name"] in files or r["name"] in refs: raise ValueError("Duplicate input")
+                size+=r["size"]
+                if size>MAX_TOTAL:raise ValueError("Input exceeds 16 MiB")
+                refs[r["name"]]=aid
+            check_files({**files, **dict.fromkeys(refs,b"")})
             c.execute("""INSERT INTO tasks(id,title,instruction,mode,executor,origin,parent_id,project_id,status,created,timeout,options,handoff)
                          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                       (task_id,title,instruction,mode,executor,origin,parent_id,project_id,"queued",now(),self.settings(c)["timeout"],json.dumps(opts),handoff[:6000]))
             for name,data in files.items(): self._file(c,task_id,"input",name,data)
+            for aid in refs.values():
+                c.execute("""INSERT INTO files(id,task_id,kind,name,data,size,sha256)
+                             SELECT ?,?,'input',name,data,size,sha256 FROM files WHERE id=?""",(uid(),task_id,aid))
             self._event(c,"task.queued",task_id,{"title":title,"origin":origin})
         return {"id":task_id,"status":"queued"}
     def get(self,task_id,log=False):
@@ -234,12 +261,18 @@ class Store:
         c.execute("DELETE FROM auth WHERE expires>0 AND expires<?",(now(),))
     def reap(self):
         with self.db(True) as c: self._sweep(c)
-    def worker_seen(self,c,worker,version,info):
-        c.execute("INSERT OR REPLACE INTO workers VALUES(?,?,?,?)",(worker,now(),version[:120],info[:200]))
-    def claim(self,worker,version="",info=""):
+    def worker_seen(self,c,worker,version,info,worker_version):
+        # Keep the four-column workers table compatible with a v0.2.0 rollback.
+        c.execute("""INSERT INTO workers(id,seen,version,info) VALUES(?,?,?,?)
+                     ON CONFLICT(id) DO UPDATE SET seen=excluded.seen,
+                     version=excluded.version,info=excluded.info""",(worker,now(),version[:120],info[:200]))
+        c.execute("""INSERT INTO worker_builds(id,release) VALUES(?,?)
+                     ON CONFLICT(id) DO UPDATE SET release=excluded.release
+                     WHERE release<>excluded.release""",(worker,worker_version[:32]))
+    def claim(self,worker,version="",info="",worker_version=""):
         worker=bounded(worker,100,"Worker")
         with self.db(True) as c:
-            self.worker_seen(c,worker,version,info); self._sweep(c); s=self.settings(c)
+            self.worker_seen(c,worker,version,info,worker_version); self._sweep(c); s=self.settings(c)
             if s["paused"] or (s["catalog_job"].get("status") in ("queued","running") and s["catalog_job"].get("expires",0)>now()): return None
             active=c.execute("SELECT COUNT(*) FROM tasks WHERE status IN ('running','publishing')").fetchone()[0]
             today=c.execute("SELECT COUNT(*) FROM tasks WHERE started>=?",(day_start(),)).fetchone()[0]
@@ -248,8 +281,12 @@ class Store:
             if not r:return None
             opts=json.loads(r["options"])
             if not opts:opts={k:s.get(k,v) for k,v in DEFAULTS.items()}
-            if (s["model_policy"] and (opts["model"] not in s["enabled_models"] or opts["model"] not in {x["id"] for x in s["catalog"]})) or (r["project_id"] and not c.execute("SELECT 1 FROM projects WHERE id=? AND enabled=1",(r["project_id"],)).fetchone()):
-                c.execute("UPDATE tasks SET status='failed',finished=?,error='Execution policy changed; review and retry' WHERE id=?",(now(),r["id"]))
+            try:
+                opts=options(s,override=opts)
+                if r["project_id"] and not c.execute("SELECT 1 FROM projects WHERE id=? AND enabled=1",(r["project_id"],)).fetchone():
+                    raise ValueError("Project disabled")
+            except ValueError as exc:
+                c.execute("UPDATE tasks SET status='failed',finished=?,error=? WHERE id=?",(now(),"Execution policy changed: "+str(exc),r["id"]))
                 self._event(c,"task.failed",r["id"],{"reason":"policy"})
                 return None
             lease=secrets.token_urlsafe(32); t=now()
@@ -281,13 +318,19 @@ class Store:
             elif r["status"]=="running": c.execute("UPDATE tasks SET cancel=1 WHERE id=?",(task_id,))
             elif r["status"]=="publishing": raise ValueError("Publication in progress; review PR instead")
         return self.get(task_id)
-    def finish(self,task_id,lease,worker,status,summary="",error="",artifacts=None,log="",session_id="",pause=False,reported_usage=None):
+    def finish(self,task_id,lease,worker,status,summary="",error="",artifacts=None,log="",session_id="",pause=False,reported_usage=None,*,publication=None):
         if status not in ("succeeded","failed","cancelled"): raise ValueError("Invalid result status")
         artifacts=artifacts or {}
-        if len(artifacts)>MAX_FILES or sum(map(len,artifacts.values()))>MAX_TOTAL: raise ValueError("Too many output files")
+        check_files(artifacts)
         with self.db(True) as c:
-            r=self._lease(c,task_id,lease,worker)
+            expected=("publishing",) if publication is not None else ("running",)
+            r=self._lease(c,task_id,lease,worker,expected)
             if r["cancel"]:status="cancelled"
+            if publication:
+                c.execute("""UPDATE tasks SET pr_url=?,delivery_repo=?,delivery_branch=?,
+                             delivery_commit=?,delivery_base=? WHERE id=?""",
+                          (publication["pr_url"],publication["repo"],publication["branch"],
+                           publication["commit"],publication["base"],task_id))
             for name,data in artifacts.items(): self._file(c,task_id,"output",name,data)
             c.execute("UPDATE tasks SET status=?,summary=?,error=?,log=?,session_id=?,finished=?,lease=NULL,usage=? WHERE id=?",
                       (status,summary[:8000],error[:1000],log[-64000:],session_id[:100],now(),json.dumps(usage(reported_usage)),task_id))
@@ -313,7 +356,8 @@ class Store:
             # Keep prior inputs, with updated result files taking precedence.
             names={f["name"] for f in a if f["id"] in selected}
             files={f["name"]:c.execute("SELECT data FROM files WHERE id=?",(f["id"],)).fetchone()[0] for f in inp if f["name"] not in names}
-        return self.submit("Follow-up: "+r["title"][:160],instruction,r["mode"],origin,files,selected,task_id,r["project_id"],execution=json.loads(r["options"]) or None)
+        title=("Follow-up: "+r["title"].removeprefix("Follow-up: ")).encode()[:240].decode("utf-8","ignore")
+        return self.submit(title,instruction,r["mode"],origin,files,selected,task_id,r["project_id"],execution=json.loads(r["options"]) or None)
     def retry(self,task_id):
         with self.db() as c:
             r=self._task(c,task_id)
@@ -330,8 +374,10 @@ class Store:
         self.reap()
         with self.db() as c:
             counts={r[0]:r[1] for r in c.execute("SELECT status,COUNT(*) FROM tasks GROUP BY status")}
-            workers=[dict(r) for r in c.execute("SELECT * FROM workers WHERE seen>? ORDER BY seen DESC",(now()-120,))]
-            return {"settings":{k:v for k,v in self.settings(c).items() if k not in ("catalog","catalog_job")},"counts":counts,"workers":workers,
+            workers=[dict(r) for r in c.execute("""SELECT w.*,coalesce(b.release,'') AS worker_version
+                    FROM workers w LEFT JOIN worker_builds b USING(id)
+                    WHERE seen>? ORDER BY seen DESC""",(now()-120,))]
+            return {"hub_version":VERSION,"settings":{k:v for k,v in self.settings(c).items() if k not in ("catalog","catalog_job")},"counts":counts,"workers":workers,
                     "today_started":c.execute("SELECT COUNT(*) FROM tasks WHERE started>=?",(day_start(),)).fetchone()[0],
                     "credit_balance":None,"credit_note":"Check your WorkBuddy account; no verified balance API"}
     def events(self,after=0,limit=50):

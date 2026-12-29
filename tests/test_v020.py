@@ -110,8 +110,15 @@ for line in sys.stdin:
         child=self.s.follow_up(a["id"],"fix",artifact_ids=[]);t=self.s.claim("w")
         with self.s.db(True) as c:c.execute("UPDATE tasks SET base_commit='old' WHERE id=?",(t["id"],))
         p.draft=False
-        with self.assertRaises(ValueError):p.publish(t["id"],t["lease"],"w",[{"path":"README.md","base64":"YQ=="}],"fix")
+        rejected=p.finish(t["id"],t["lease"],"w",[{"path":"README.md","base64":"YQ=="}],summary="fix")
+        self.assertEqual(rejected["status"],"failed")
+        self.assertIn("Draft PR changed",rejected["error"])
+        self.assertEqual(p.head,"old")
         p.draft=True
-        self.assertEqual(p.publish(t["id"],t["lease"],"w",[{"path":"README.md","base64":"YQ=="}],"fix"),"https://github.com/o/r/pull/1")
+        self.s.follow_up(a["id"],"fix",artifact_ids=[]);t=self.s.claim("w")
+        with self.s.db(True) as c:c.execute("UPDATE tasks SET base_commit='old' WHERE id=?",(t["id"],))
+        done=p.finish(t["id"],t["lease"],"w",[{"path":"README.md","base64":"YQ=="}],summary="fix")
+        self.assertEqual(done["status"],"succeeded")
+        self.assertEqual(done["pr_url"],"https://github.com/o/r/pull/1")
         self.assertEqual(p.head,"new")
-        self.assertEqual(self.s.finish(t["id"],t["lease"],"w","succeeded")["delivery_commit"],"new")
+        self.assertEqual(self.s.get(t["id"])["delivery_commit"],"new")

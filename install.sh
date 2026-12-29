@@ -76,6 +76,10 @@ if [[ "$MODE" == setup ]]; then
   PORT=$((10#$PORT)); URL="http://$IP:$PORT"
   BIND=0.0.0.0
   EXTRA="警告：HTTP 不加密。建议在 VPS/云防火墙只允许你的 IP 访问该端口，仅测试非敏感任务。"
+  if [[ "$IP" == 127.* ]]; then
+    BIND=$IP
+    EXTRA="临时测试模式仅监听 $IP，请使用本机浏览器或 SSH 隧道访问。"
+  fi
 elif [[ "$MODE" == https ]]; then
   if [[ -z "$URL" && "$OLD_MODE" == https ]]; then URL=$OLD_URL; fi
   if [[ -z "$URL" ]]; then ask "HTTPS 域名（如 https://hub.example.com）: " URL; fi
@@ -102,9 +106,10 @@ CODEBUDDY_VERSION=latest
 HINDSIGHT_MCP_URL=
 HINDSIGHT_TOKEN=
 ENV
-elif [[ "$MODE" != "$OLD_MODE" || "$URL" != "$OLD_URL" || -n "$REQUEST" || -z "$(get_env HUB_MODE)" ]]; then
+elif [[ "$MODE" != "$OLD_MODE" || "$URL" != "$OLD_URL" || -n "$REQUEST" || -z "$(get_env HUB_MODE)" || ( "$MODE" == setup && "$BIND" == 127.* && "$(get_env HUB_BIND)" != "$BIND" ) ]]; then
   # Preserve the worker auth, SQLite data, project settings and all other env values.
   newenv=$(mktemp .env.XXXXXX)
+  trap 'rm -f -- "$newenv"' EXIT
   awk -F= '$1 !~ /^(HUB_BASE_URL|HUB_MODE|HUB_BIND|HUB_PORT)$/' .env > "$newenv"
   if [[ "$OLD_MODE" == setup && "$MODE" == https ]]; then
     # Credentials used over temporary HTTP should not be reused for HTTPS.
@@ -114,6 +119,7 @@ elif [[ "$MODE" != "$OLD_MODE" || "$URL" != "$OLD_URL" || -n "$REQUEST" || -z "$
   fi
   printf 'HUB_BASE_URL=%s\nHUB_MODE=%s\nHUB_BIND=%s\nHUB_PORT=%s\n' "$URL" "$MODE" "$BIND" "$PORT" >> "$newenv"
   mv "$newenv" .env
+  trap - EXIT
 fi
 chmod 600 .env
 mkdir -p data/{hub,worker}

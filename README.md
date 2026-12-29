@@ -1,6 +1,6 @@
 # B2K Agent Hub
 
-**v0.2.0 · 单用户、自托管、云端 AI 任务委派。**
+**v0.2.1 · 单用户、自托管、云端 AI 任务委派。**
 
 ChatGPT / Codex 等主控通过 MCP 派发任务；WorkBuddy Code CLI 在非特权容器内执行。主控保留架构设计、风险判断与最终验收。无需本地 Codex、Redis、PostgreSQL、前端构建链或模型 API 转发。
 
@@ -14,6 +14,8 @@ Hub (Python + official MCP SDK + SQLite)
         ├─ Hindsight 项目文档库（可选，只读检索）
         └─ Worker 私有协议 → WorkBuddy Code CLI → Shell / 文件
 ```
+
+[项目需求、验收标准与本轮实测记录](docs/acceptance.md)
 
 ## 一键部署（Debian / Ubuntu + Docker Compose v2）
 
@@ -29,7 +31,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/BzKuro/b2k-Agent-Hub/main/in
 
 安装时选 **1**，输入 VPS IPv4 和后台端口（默认 8765），完成后直接访问 `http://VPS_IP:8765`。无需配置 1Panel 反代、域名或 TLS。可正常在后台新建文本/工作区任务、验证 CLI 登录和免费积分、查看结果及下载成果。此模式不注册 MCP/OAuth 端点，也禁用 GitHub 项目及凭据配置。
 
-**HTTP 不加密**：建议先在云防火墙或宿主机防火墙限制该 TCP 端口仅允许自己的来源 IP（Docker 发布端口要结合其防火墙规则），仅处理测试数据。若能使用 SSH 隧道，可直接测试 `127.0.0.1` 并自行将 `HUB_BIND` 改为 loopback。不要在公网 HTTP 模式中提交秘密、个人资料或生产任务；测试结束后及时切换 HTTPS。HTTP 后台的密码不会继续作为 HTTPS 管理员密码。
+**HTTP 不加密**：建议先在云防火墙或宿主机防火墙限制该 TCP 端口仅允许自己的来源 IP（Docker 发布端口要结合其防火墙规则），仅处理测试数据。若能使用 SSH 隧道，安装时填写 `127.0.0.1`，v0.2.1 会自动绑定回环地址。已有回环安装若仍绑定 `0.0.0.0`，请重新运行 `bash install.sh --setup` 并核对端口映射。不要在公网 HTTP 模式中提交秘密、个人资料或生产任务；测试结束后及时切换 HTTPS。HTTP 后台的密码不会继续作为 HTTPS 管理员密码。
 
 非交互安装示例（将示例地址替换为实际 VPS IPv4）：
 
@@ -83,7 +85,14 @@ docker compose up -d --no-deps hub
 
 v0.1.4 修复 OAuth 确认后回跳：授权 POST 返回单独的成功页，由正常浏览器导航返回回调地址，保留可点击链接，不受表单 CSP 跨域重定向影响。五分钟内重复确认返回同一个尚未兑换的授权码，不再消费新的授权请求；已兑换的授权码仍不可重复使用。升级后从 ChatGPT 重新发起一次连接（升级前失效的请求无法恢复）。
 
-## v0.2.0 使用指引（保留原有架构）
+## v0.2.1 修复
+
+- 领取前复核模型策略，执行前检查取消和租约。模型目录发生变化时仍可暂停队列。Hub 启动时和运行期间独立清理失联任务。
+- 只从最终事件取结果与计量。新任务日志只保留运行诊断，历史日志按原保留期限处理。修复长中文标题续接、文件路径冲突及审查选项回显。
+- 发布草稿期间禁止取消或重复完成。发布结果、文件和任务状态一起落库。项目任务的 `repo-review.patch` 留给自动差异收集器，实际变更以 GitHub diff 为准。
+- 同时更新 Hub 与 Worker，执行器页分别显示两个服务和 CLI 版本。备份会先检查归档，再生成目标文件，只恢复原本运行的服务。
+
+## v0.2 使用指引
 
 升级前在设置中暂停领取新任务，等待执行中 / 发布中的任务结束。建议做一次私有备份。安装目录执行 `git pull --ff-only` 与 `docker compose up -d --build`；不需要重装、重设密码或删除数据。SQLite 增量迁移保留任务、成果、项目、OAuth、CLI 登录目录；旧任务的执行参数和用量没有记录时保持未知。旧版本 CLI 的容器构建层可复用。
 
@@ -128,9 +137,10 @@ docker compose exec -T --user 10001:10001 -e HOME=/home/buddy worker env -u WORK
 | get_task / wait_task / list_tasks | 紧凑状态与摘要；短等待最多 20 秒 |
 | get_artifact | 按字符/字节分页读取成果（不自动返回全部源代码） |
 | cancel_task | 取消排队或执行中任务 |
-| review_task / follow_up | 审查记录、工作区后续任务（非同一会话） |
+| review_task / follow_up | 审查记录、新会话续接及符合条件的草稿 PR 续接 |
 | list_projects | 已授权项目列表（不含令牌） |
-| get_worker_status | 队列、运行上限、Worker 状态 |
+| get_worker_status | Hub 版本、队列、运行上限、Worker 与 CLI 版本 |
+| list_models / get_usage | 已勾选模型及默认策略、当日已报告的用量 |
 
 ### 任务模式
 
@@ -185,6 +195,6 @@ python -m pip install -r requirements.txt
 python -m unittest discover -s tests -v
 ```
 
-本地 14 项测试使用 SDK 和真实 Python 子进程测试 OAuth、MCP、调度、取消、文件回传、Git 工作副本、模拟 GitHub PR/续接、模型白名单、ACP 协议替身、用量解析、数据迁移、IP 测试后台及安装配置切换；测试替身不消耗 WorkBuddy 积分，不能替代真实账号、容器镜像构建、ChatGPT 线上连接和 Hindsight 生产联调。
+本地测试覆盖 OAuth、MCP、调度、取消、成果校验、模型策略、用量解析、Git 工作副本、模拟草稿 PR 与续接、数据迁移、备份恢复和部署模式切换。使用替身的测试不消耗 WorkBuddy 积分。实际部署核对项目见[验收记录](docs/acceptance.md)。
 
 许可证：MIT。

@@ -1,6 +1,6 @@
 """Validated execution policy; only explicit, account-discovered model IDs."""
 import re, math
-MODEL = re.compile(r"[\w./:+-]{1,120}", re.ASCII)
+MODEL = re.compile(r"(?!-)[\w./:+-]{1,120}", re.ASCII)
 EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
 DEFAULTS = {"model": "", "context_window": "default", "max_turns": 20, "effort": "", "context_mode": "project"}
 def validate(key, value):
@@ -44,10 +44,13 @@ def clean_catalog(items):
     for x in items:
         if not isinstance(x,dict) or not isinstance(x.get("id"),str) or not MODEL.fullmatch(x["id"]):continue
         if any(y["id"]==x["id"] for y in out):continue
-        v={"id":x["id"],"name":str(x.get("name") or x["id"])[:100],"efforts":[a for a in EFFORTS if a in (x.get("efforts") or [])]}
+        efforts, windows = x.get("efforts"), x.get("windows")
+        if any(v is not None and not isinstance(v, list) for v in (efforts, windows)):
+            raise ValueError("Invalid model capabilities")
+        v={"id":x["id"],"name":str(x.get("name") or x["id"])[:100],"efforts":[a for a in EFFORTS if a in (efforts or [])]}
         if numeric(x.get("max_input")):v["max_input"]=int(x["max_input"])
         v["credits"]=str(x.get("credits") or "")[:60]
-        v["windows"]=[str(w)[:20] for w in (x.get("windows") or [])[:20]]
+        v["windows"]=[str(w)[:20] for w in (windows or [])[:20]]
         out.append(v)
     if not out:raise ValueError("No models returned")
     return out

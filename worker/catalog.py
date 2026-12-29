@@ -1,5 +1,6 @@
 """One-shot ACP account capability discovery, without inference."""
 import json, subprocess, select, os, time, tempfile, pathlib
+from hub import VERSION
 def discover(root, env, user_args, owned, kill):
     with tempfile.TemporaryDirectory(prefix="catalog-",dir=root) as dirname, tempfile.TemporaryFile() as err:
         path=pathlib.Path(dirname);owned(path)
@@ -22,7 +23,7 @@ def discover(root, env, user_args, owned, kill):
                 if len(buf)>2*1024*1024 or os.fstat(err.fileno()).st_size>2*1024*1024:raise ValueError("ACP output too large")
             raise ValueError("ACP discovery timed out or exited; check CLI login")
         try:
-            rpc(1,"initialize",{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"b2k-agent-hub","version":"0.2.0"}})
+            rpc(1,"initialize",{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"b2k-agent-hub","version":VERSION}})
             session=rpc(2,"session/new",{"cwd":dirname,"mcpServers":[]})
             models=session.get("models",{}).get("availableModels",[])
             if not models:raise ValueError("No account models returned")

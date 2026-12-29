@@ -7,6 +7,7 @@ TEMP=tempfile.TemporaryDirectory()
 os.environ.update(HUB_MODE="https",HUB_BASE_URL="http://localhost:8080",ALLOW_HTTP_DEV="1",ADMIN_PASSWORD="a"*24,WORKER_TOKEN="b"*40,
                   HUB_DB=TEMP.name+"/test.sqlite3",OAUTH_REDIRECT_ALLOWLIST="http://localhost:9999/callback")
 from hub.server import app,store,projects
+from hub import VERSION
 from hub.projects import protected_path
 from hub.store import Store
 from worker import runner
@@ -23,7 +24,13 @@ class FakeProjectBuddy:
         return [sys.executable,"-c","from pathlib import Path;import json;Path('README.md').write_text('new version');print(json.dumps({'result':'changed README'}))"]
 class HubTest(unittest.TestCase):
     def test_oauth_and_mcp_worker_roundtrip(self):
+        # A restart must reconcile a lost Worker even before the first MCP or Web request.
+        lost=store.submit("lost worker","offline")
+        store.claim("offline")
+        with store.db(True) as conn:
+            conn.execute("UPDATE tasks SET lease_until=1 WHERE id=?",(lost["id"],))
         with TestClient(app,base_url="http://localhost:8080") as c:
+            self.assertEqual(store.get(lost["id"])["status"],"interrupted")
             self.assertEqual(c.get("/healthz").status_code,200)
             self.assertEqual(c.post("/mcp",json={"jsonrpc":"2.0","id":1,"method":"tools/list"}).status_code,401)
             self.assertEqual(c.post("/worker/claim",json={"worker":"w"}).status_code,401)
@@ -82,7 +89,7 @@ class HubTest(unittest.TestCase):
             result=rpc("tools/call",{"name":"submit_task","arguments":{"title":"mock job","instruction":"generate file","mode":"workspace"}})
             self.assertFalse(result.get("isError",False),result)
             job=(result.get("structuredContent") or json.loads(result["content"][0]["text"]))["id"]
-            claim=c.post("/worker/claim",headers=H,json={"worker":"test"}).json()["task"]
+            claim=c.post("/worker/claim",headers=H,json={"worker":"test","worker_version":VERSION,"version":"fixture-cli"}).json()["task"]
             self.assertEqual(claim["id"],job)
             args={"worker":"test","id":job,"lease":claim["lease"]}
             self.assertFalse(c.post("/worker/heartbeat",headers=H,json=args).json()["cancel"])
@@ -92,9 +99,26 @@ class HubTest(unittest.TestCase):
             r=store.get(job);self.assertEqual(r["status"],"succeeded");self.assertEqual(store.artifact(r["artifacts"][0]["id"])["data"],b"verified artifact")
             get=rpc("tools/call",{"name":"get_task","arguments":{"task_id":job}})
             self.assertFalse(get.get("isError",False),get)
+            def call(name,**arguments):
+                result=rpc("tools/call",{"name":name,"arguments":arguments})
+                self.assertFalse(result.get("isError",False),result)
+                return result.get("structuredContent") or json.loads(result["content"][0]["text"])
+            report=call("get_worker_status")
+            self.assertEqual(report["hub_version"],VERSION)
+            current=next(x for x in report["workers"] if x["id"]=="test")
+            self.assertEqual((current["worker_version"],current["version"]),(VERSION,"fixture-cli"))
+            artifact=r["artifacts"][0]["id"]
+            part=call("get_artifact",artifact_id=artifact,length=8)
+            self.assertEqual((part["data"],part["next_offset"]),("verified",8))
+            tail=call("get_artifact",artifact_id=artifact,offset=part["next_offset"],encoding="base64")
+            data=part["data"].encode()+base64.b64decode(tail["data"])
+            self.assertEqual(hashlib.sha256(data).hexdigest(),part["sha256"])
+            self.assertIsNone(tail["next_offset"])
             self.assertTrue(store.events())
             new=c.post("/token",data={"grant_type":"refresh_token","client_id":cid,"refresh_token":tok.json()["refresh_token"]});self.assertEqual(new.status_code,200,new.text)
             self.assertEqual(c.post("/mcp",headers=headers,json={"jsonrpc":"2.0","id":1,"method":"tools/list"}).status_code,401)
+            new_headers={**headers,"Authorization":"Bearer "+new.json()["access_token"]}
+            headers=new_headers
             # Admin login/authenticated artifact download and CSRF protection.
             self.assertEqual(c.get("/",follow_redirects=False).status_code,303)
             self.assertEqual(c.post("/login",headers={"Origin":"null"},data={"password":"a"*24},follow_redirects=False).status_code,403)
@@ -108,6 +132,9 @@ class HubTest(unittest.TestCase):
             review={"csrf":csrf,"do":"review","id":job,"verdict":"accepted","note":"OK"}
             self.assertEqual(c.post("/action",headers={"Origin":"null"},data=review,follow_redirects=False).status_code,403)
             self.assertEqual(c.post("/action",headers=origin,data=review,follow_redirects=False).status_code,303)
+            self.assertIn('value="accepted" selected',c.get("/task/"+job).text)
+            self.assertEqual(c.post("/action",headers=origin,data={**review,"verdict":"changes_requested"},follow_redirects=False).status_code,303)
+            self.assertIn('value="changes_requested" selected',c.get("/task/"+job).text)
             self.assertEqual(c.get("/artifact/"+r["artifacts"][0]["id"]).content,b"verified artifact")
             self.assertEqual(c.post("/action",data={"do":"cancel","id":job}).status_code,403)
             for path in ("/executors","/projects","/settings","/connect","/task/"+job,"/task/"+job+"?log=1","/?q=mock&status=succeeded"):
@@ -123,7 +150,9 @@ class HubTest(unittest.TestCase):
             self.assertEqual(t["max_turns"],1)
             self.assertEqual(c.post("/worker/finish",headers=H,json={"worker":"test","id":t["id"],"lease":t["lease"],"status":"succeeded","summary":"B2K_OK","usage":{"input_tokens":2,"output_tokens":1}}).status_code,200)
             self.assertIn("B2K_OK",c.get("/task/"+t["id"]).text)
-            new_headers={**headers,"Authorization":"Bearer "+new.json()["access_token"]}
+            self.assertIn('value="pending" selected',c.get("/task/"+t["id"]).text)
+            self.assertIn("fake-fast",str(call("list_models")))
+            self.assertEqual(call("get_usage")["totals"]["input_tokens"],2)
             self.assertEqual(c.post("/mcp",headers=new_headers,json={"jsonrpc":"2.0","id":1,"method":"tools/list"}).status_code,200)
             self.assertEqual(c.post("/action",headers=origin,data={"csrf":csrf,"do":"revoke_client","id":cid},follow_redirects=False).status_code,303)
             self.assertEqual(c.post("/mcp",headers=new_headers,json={"jsonrpc":"2.0","id":1,"method":"tools/list"}).status_code,401)
