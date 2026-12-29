@@ -89,3 +89,17 @@ git diff --check
 | 内存 | 本地单个 Uvicorn 进程经 HTTP 领取两个 8 MiB 输入和约 15.9 MiB 模拟仓库压缩包，中文标题带 Emoji。Linux VmHWM 从约 332 MiB 降至 141 MiB，按字节核对输入和压缩包。该数据仅针对 Hub 领取路径。 |
 
 发布后仍需在目标 VPS 上核对反代、账户登录、实际容器内存和备份恢复。真实积分、GitHub 草稿发布和 1 GiB 整机能力均未在本轮验证。自动化构建不使用用户的 WorkBuddy 账户。
+
+## v0.3.2 离线验收记录
+
+基线 [v0.3.1 · bdadf8f](https://github.com/BzKuro/b2k-Agent-Hub/commit/bdadf8fd5c6f48cb373aac85f9915d8803b84d12)。保留 Hub / Worker 双容器、12 个 MCP 工具、数据格式及动态账户模型策略；不增加 Codex、模型调用或常驻服务。
+
+| 范围 | 验收依据 |
+| --- | --- |
+| MCP | 在原 OAuth/PKCE HTTP 集成测试检查真实 `tools/list` 的 12 个名称、7 个只读和 5 个非只读标记、UTF-8 编码及别名、默认值和模型选择参数；验证账户允许的模型及拒绝未启用模型。分页 SHA-256 正常。 |
+| 领取与已有交付 | 旧版本或未报版本的 Worker 无法领取任务或模型刷新，保持可见。已有合法租约的 receipt、heartbeat、finish 和重复终态回执继续有效；匹配版本正常领取。 |
+| 工作区及回传故障 | 注入根目录 ENOSPC、子目录 EIO/ENOENT/ENOTDIR，均不启动 CLI，可靠失败回执后停止领取；第二槽在途认领及 CLI 启动前健康标记变化也不启动。若同时不能落盘，未确认任务待租约过期、不伪造回执。新结果持久 guard 保证 pending fsync 和隔离 rename 双失败时，并发扫描及重启均不回传未确认记录，正常确认后移除标记。 |
+| Web 表单 | 测试实际分块 ASGI 请求提前截断、超限和错误 Content-Length、畸形编码、重复长度、截断及带附加数据的 multipart 和非法 UTF-8，以及合法中文长任务及完整无文件 multipart 表单。 |
+| 短等待 | 用确定性时钟复核不同请求时长、20 秒上限及终态立即返回。 |
+
+本轮本地 106 项离线回归（原 87 项 + 19 项），全部通过，0 失败、0 跳过；Shell 语法和 Git 差异检查通过。实际镜像构建、镜像内假 CLI、自检及 Compose 私有备份由 GitHub Actions 验证；隔离容器恢复、1 GiB 整机峰值、真实模型扣费和目标端 MCP 工具缓存属于独立验收，不为此次源码修改重复发起真实模型任务。

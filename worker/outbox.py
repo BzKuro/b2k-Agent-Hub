@@ -43,13 +43,30 @@ class Outbox:
         try:os.fsync(fd)
         finally:os.close(fd)
 
+    def _guard(self,path):
+        return self.root/(path.stem+".guard")
+
+    def _guarded(self,path):
+        # Explicit lstat: only absence permits sending. An I/O or permission
+        # error cannot be mistaken for a missing guard.
+        try:self._guard(path).lstat()
+        except FileNotFoundError:return False
+        return True
+
+    def _sendable(self):
+        return [p for p in self.root.glob("*.pending") if not self._guarded(p)]
+
     def _records(self):
-        return list(self.root.glob("*.pending"))+list(self.root.glob("*.unresolved"))
+        records=list(self.root.glob("*.pending"))+list(self.root.glob("*.unresolved"))
+        ids={p.stem for p in records}
+        # Count an orphan guard as a retained unresolved record too, but do not
+        # double-count a pending/quarantined payload and its own marker.
+        return records+[p for p in self.root.glob("*.guard") if p.stem not in ids]
 
     def info(self):
         with self.lock:
             records=self._records()
-            pending=sum(p.suffix==".pending" for p in records)
+            pending=sum(p.suffix==".pending" and not self._guarded(p) for p in records)
             size=sum(p.stat().st_size for p in records)
             summary=(f"待回传 {pending} · 待核对 {len(records)-pending} · "
                      f"占用 {size:,} B / {self.max_bytes//1048576} MiB")
@@ -100,9 +117,10 @@ class Outbox:
         if not isinstance(task_id,str) or len(task_id)!=32 or any(x not in "0123456789abcdef" for x in task_id):
             raise ValueError("Invalid result ID")
         target=self.root/(task_id+".pending")
+        guard=self._guard(target)
         with self.lock:
-            if target.exists() or (self.root/(task_id+".unresolved")).exists():
-                raise RuntimeError("Result already exists")
+            if target.exists() or (self.root/(task_id+".unresolved")).exists() or self._guarded(target):
+                raise RuntimeError("Result already exists or requires reconciliation")
             fd, name=tempfile.mkstemp(prefix=".write-",dir=self.root)
             tmp=Path(name)
             try:
@@ -118,24 +136,45 @@ class Outbox:
                 if (sum(p.stat().st_size for p in self._records())+length>self.max_bytes or
                     len(self._records())>=self.max_records):
                     raise RuntimeError("Result outbox full")
+                # Persist an exclusive guard BEFORE making a pending record
+                # visible to other slots or a later process. No failure before
+                # confirmation can leave a sendable, unguarded pending record.
+                guard_fd=os.open(guard,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+                try:os.fsync(guard_fd)
+                finally:os.close(guard_fd)
+                self._sync_dir()
                 tmp.rename(target)
+                self._sync_dir()
+                # The payload is now durable. Guard removal is the atomic
+                # sendability transition. A crash that restores the marker
+                # merely conservatively retains an already-confirmed result.
+                guard.unlink()
                 self._sync_dir()
                 return target
             except BaseException:
-                # Preserve bounded but incomplete data for explicit diagnosis.
-                if tmp.exists():
-                    tmp.rename(tmp.with_name(tmp.name+".unresolved"))
-                    self._sync_dir()
+                # Preserve incomplete or unconfirmed data for inspection, even
+                # when rename succeeded but the directory fsync failed. Never
+                # leave a known unconfirmed record eligible for automatic send.
+                try:
+                    uncertain=tmp if tmp.exists() else target
+                    if uncertain.exists():
+                        isolated=uncertain.with_suffix(".unresolved") if uncertain==target else uncertain.with_name(uncertain.name+".unresolved")
+                        uncertain.rename(isolated)
+                        self._sync_dir()
+                except OSError:
+                    # A broken filesystem must not mask the original save
+                    # failure. The supervisor hard-stops; retain either path.
+                    pass
                 raise
 
     def reconcile(self, api, preferred=None):
         """Try independent pending records without blocking another slot's lease."""
         with self.lock:
-            paths=sorted(self.root.glob("*.pending"),key=lambda p:(p.stem!=preferred,p.name))
+            paths=sorted(self._sendable(),key=lambda p:(p.stem!=preferred,p.name))
         failure=None
         for path in paths:
             with self.lock:
-                if path in self.inflight or not path.exists():continue
+                if path in self.inflight or not path.exists() or self._guarded(path):continue
                 self.inflight.add(path)
                 if path in self.attempted:
                     self.last_retry=time.time()
@@ -187,4 +226,4 @@ class Outbox:
                     if not path.exists():
                         self.attempted.discard(path)
         if failure is not None:raise failure
-        with self.lock:return not any(self.root.glob("*.pending"))
+        with self.lock:return not self._sendable()

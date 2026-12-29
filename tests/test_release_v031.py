@@ -233,7 +233,7 @@ class ReleaseTests(unittest.TestCase):
         self.enterContext(patch.object(server, "store", self.s))
         client = TestClient(server.app, base_url="http://localhost:8080")
         self.addCleanup(client.close)
-        response = client.post("/worker/claim", headers=H, json={"worker":"test"})
+        response = client.post("/worker/claim", headers=H, json={"worker":"test","worker_version":VERSION})
         self.assertEqual(response.status_code, 200)
         self.assertNotIn("content-length", response.headers)
         obj = response.json()["task"]

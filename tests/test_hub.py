@@ -85,7 +85,28 @@ class HubTest(unittest.TestCase):
                 self.assertEqual(res.status_code,200,res.text);return res.json()["result"]
             init=rpc("initialize",{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}})
             self.assertIn("serverInfo",init)
-            self.assertIn("submit_task",[x["name"] for x in rpc("tools/list")["tools"]])
+            # Real OAuth + MCP wire contract. Verify the schema actually sent to
+            # clients, rather than relying on Python signatures or a local cache.
+            tools={x["name"]:x for x in rpc("tools/list")["tools"]}
+            reads={"get_task","list_tasks","wait_task","get_artifact","list_projects","list_models","get_usage"}
+            writes={"submit_task","follow_up","cancel_task","review_task","get_worker_status"}
+            self.assertEqual(set(tools),reads|writes)
+            self.assertEqual(len(tools),12)
+            for name in reads:
+                self.assertIs(tools[name]["annotations"]["readOnlyHint"],True,name)
+            for name in writes:
+                self.assertIs(tools[name]["annotations"]["readOnlyHint"],False,name)
+            artifact_schema=tools["get_artifact"]["inputSchema"]["properties"]["encoding"]
+            self.assertEqual(set(artifact_schema["enum"]),{"text","base64","utf8","utf-8"})
+            self.assertEqual(artifact_schema["default"],"text")
+            submit_schema=tools["submit_task"]["inputSchema"]
+            self.assertEqual(set(submit_schema["required"]),{"title","instruction"})
+            props=submit_schema["properties"]
+            self.assertTrue({"model","context_window","max_turns","effort","context_mode","request_id"}<=set(props))
+            self.assertNotIn("enum",json.dumps(props["model"]))
+            self.assertEqual(props["mode"]["default"],"workspace")
+            self.assertEqual(props["executor"]["default"],"workbuddy")
+            self.assertEqual(props["origin"]["default"],"chatgpt")
             result=rpc("tools/call",{"name":"submit_task","arguments":{"title":"mock job","instruction":"generate file","mode":"workspace","request_id":"mcp-replay-fixture"}})
             self.assertFalse(result.get("isError",False),result)
             job=(result.get("structuredContent") or json.loads(result["content"][0]["text"]))["id"]
@@ -113,6 +134,8 @@ class HubTest(unittest.TestCase):
             artifact=r["artifacts"][0]["id"]
             part=call("get_artifact",artifact_id=artifact,length=8)
             self.assertEqual((part["data"],part["next_offset"]),("verified",8))
+            for alias in ("text","utf8","utf-8"):
+                self.assertEqual(call("get_artifact",artifact_id=artifact,length=8,encoding=alias),part)
             tail=call("get_artifact",artifact_id=artifact,offset=part["next_offset"],encoding="base64")
             data=part["data"].encode()+base64.b64decode(tail["data"])
             self.assertEqual(hashlib.sha256(data).hexdigest(),part["sha256"])
@@ -143,18 +166,27 @@ class HubTest(unittest.TestCase):
             for path in ("/executors","/projects","/settings","/connect","/task/"+job,"/task/"+job+"?log=1","/?q=mock&status=succeeded"):
                 self.assertEqual(c.get(path).status_code,200,path)
             self.assertEqual(c.post("/action",headers=origin,data={"csrf":csrf,"do":"catalog"},follow_redirects=False).status_code,303)
-            catalog=c.post("/worker/claim",headers=H,json={"worker":"test"}).json()["maintenance"]
+            catalog=c.post("/worker/claim",headers=H,json={"worker":"test","worker_version":VERSION,"version":"fixture-cli"}).json()["maintenance"]
             self.assertEqual(c.post("/worker/catalog",headers=H,json={"worker":"test","id":catalog["id"],"lease":catalog["lease"],"items":[{"id":"fake-fast","name":"Fast","max_input":64000,"credits":"x0.1","efforts":["low"]}]}).status_code,200)
             self.assertIn("fake-fast",c.get("/executors").text)
             self.assertEqual(c.post("/action",headers=origin,data={"csrf":csrf,"do":"models","enabled_models":"fake-fast","model":"fake-fast","model_policy":"on"},follow_redirects=False).status_code,303)
             self.assertEqual(c.post("/action",headers=origin,data={"csrf":csrf,"do":"test"},follow_redirects=False).status_code,303)
-            t=c.post("/worker/claim",headers=H,json={"worker":"test"}).json()["task"]
+            t=c.post("/worker/claim",headers=H,json={"worker":"test","worker_version":VERSION,"version":"fixture-cli"}).json()["task"]
             self.assertEqual(t["model"],"fake-fast")
             self.assertEqual(t["max_turns"],1)
             self.assertEqual(c.post("/worker/finish",headers=H,json={"worker":"test","id":t["id"],"lease":t["lease"],"status":"succeeded","summary":"B2K_OK","usage":{"input_tokens":2,"output_tokens":1}}).status_code,200)
             self.assertIn("B2K_OK",c.get("/task/"+t["id"]).text)
             self.assertIn('value="pending" selected',c.get("/task/"+t["id"]).text)
-            self.assertIn("fake-fast",str(call("list_models")))
+            models=call("list_models")
+            self.assertEqual(models["enabled"],["fake-fast"])
+            self.assertEqual(models["default"],"fake-fast")
+            self.assertTrue(models["enforced"])
+            self.assertEqual([m["id"] for m in models["models"]],["fake-fast"])
+            before=len(store.list(100))
+            denied=rpc("tools/call",{"name":"submit_task","arguments":{
+                "title":"unapproved","instruction":"offline","model":"not-enabled"}})
+            self.assertTrue(denied.get("isError"),denied)
+            self.assertEqual(len(store.list(100)),before)
             self.assertEqual(call("get_usage")["totals"]["input_tokens"],2)
             self.assertEqual(c.post("/mcp",headers=new_headers,json={"jsonrpc":"2.0","id":1,"method":"tools/list"}).status_code,200)
             self.assertEqual(c.post("/action",headers=origin,data={"csrf":csrf,"do":"revoke_client","id":cid},follow_redirects=False).status_code,303)

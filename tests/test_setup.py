@@ -13,6 +13,7 @@ class SetupModeTests(unittest.TestCase):
 import re
 from starlette.testclient import TestClient
 from hub.server import app,store
+from hub import VERSION
 lost=store.submit("old","offline")
 store.claim("offline")
 with store.db(True) as db:db.execute("UPDATE tasks SET lease_until=1")
@@ -36,7 +37,7 @@ with TestClient(app,base_url="http://203.0.113.10:8765") as c:
     resp=c.post('/action',data={'csrf':token,'do':'submit','title':'test','instruction':'OK','mode':'text'},follow_redirects=False)
     assert resp.status_code==303,resp.text
     headers={'Authorization':'Bearer '+'b'*40}
-    task=c.post('/worker/claim',headers=headers,json={'worker':'w'}).json()['task']
+    task=c.post('/worker/claim',headers=headers,json={'worker':'w','worker_version':VERSION}).json()['task']
     assert task['title']=='test'
     done=c.post('/worker/finish',headers=headers,json={'worker':'w','id':task['id'],'lease':task['lease'],'status':'succeeded','summary':'OK'})
     assert done.status_code==200,done.text
