@@ -1,5 +1,5 @@
 FROM node:22-bookworm-slim
-ARG CODEBUDDY_VERSION=latest
+ARG CODEBUDDY_VERSION=2.192.0
 RUN apt-get update && apt-get install -y --no-install-recommends python3 git ca-certificates curl bash && rm -rf /var/lib/apt/lists/* && npm install -g "@tencent-ai/codebuddy-code@${CODEBUDDY_VERSION}" && npm cache clean --force && groupadd -g 10001 buddy && useradd -m -u 10001 -g 10001 -s /bin/bash buddy
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 WORKDIR /app

@@ -11,7 +11,7 @@ from pydantic import AnyHttpUrl
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.responses import JSONResponse
 from . import VERSION
-from .store import Store, MAX_TOTAL, MAX_FILES, MAX_FILE, TERMINAL, bounded
+from .store import Store, MAX_TOTAL, MAX_FILES, MAX_FILE, TERMINAL, bounded, json_digest
 from .auth import OAuth, equal
 from .projects import Projects, project_error
 from .web import install_web
@@ -80,9 +80,9 @@ def decode_files(files):
 
 @mcp.tool()
 def submit_task(title:str,instruction:str,mode:str="workspace",project_id:str|None=None,
-                input_files:dict[str,str]|None=None,artifact_ids:list[str]|None=None,origin:str="chatgpt",executor:str="workbuddy",model:str|None=None,context_window:str|None=None,max_turns:int|None=None,effort:str|None=None,context_mode:str|None=None)->dict:
-    """Queue an independent task, including goal, constraints, and acceptance criteria. Text/workspace/project modes; files are base64. Project mode requires an approved project ID and creates a draft PR only for changes. Returns task ID immediately."""
-    return store.submit(title,instruction,mode,origin,decode_files(input_files),artifact_ids,project_id=project_id,executor=executor,execution={"model":model,"context_window":context_window,"max_turns":max_turns,"effort":effort,"context_mode":context_mode})
+                input_files:dict[str,str]|None=None,artifact_ids:list[str]|None=None,origin:str="chatgpt",executor:str="workbuddy",model:str|None=None,context_window:str|None=None,max_turns:int|None=None,effort:str|None=None,context_mode:str|None=None,request_id:str|None=None)->dict:
+    """Queue an independent task, including goal, constraints, and acceptance criteria. Text/workspace/project modes; files are base64. Project mode requires an approved project ID and creates a draft PR only for changes. Returns task ID immediately. For retrying a lost response, reuse the same request_id and content; use a new ID for intentional repetition."""
+    return store.submit(title,instruction,mode,origin,decode_files(input_files),artifact_ids,project_id=project_id,executor=executor,execution={"model":model,"context_window":context_window,"max_turns":max_turns,"effort":effort,"context_mode":context_mode},request_id=request_id)
 @mcp.tool()
 def get_task(task_id:str,include_log:bool=False)->dict:
     """Read compact task status, result summary, artifact metadata, draft PR. Request log only when debugging."""
@@ -102,14 +102,8 @@ async def wait_task(task_id:str,seconds:int=18)->dict:
 @mcp.tool()
 def get_artifact(artifact_id:str,offset:int=0,length:int=6000,encoding:str="text")->dict:
     """Read a requested artifact slice only. offset is characters for UTF-8 text, bytes for base64."""
-    r=store.artifact(artifact_id); data=r["data"];offset=max(0,offset);length=max(1,min(length,12000))
-    if encoding=="text":
-        try:data=data.decode("utf-8")
-        except UnicodeDecodeError:raise ValueError("Binary artifact: use base64 or download through dashboard")
-        value=data[offset:offset+length]
-    elif encoding=="base64":value=base64.b64encode(data[offset:offset+length]).decode()
-    else:raise ValueError("Invalid encoding")
-    return {"name":r["name"],"size":r["size"],"sha256":r["sha256"],"offset":offset,"next_offset":offset+length if offset+length<len(data) else None,"data":value}
+    from .artifacts import artifact_slice
+    return artifact_slice(store,artifact_id,offset,length,encoding)
 @mcp.tool()
 def cancel_task(task_id:str)->dict:
     """Cancel queued/running job. Does not roll back published PR."""
@@ -119,9 +113,9 @@ def review_task(task_id:str,verdict:str,note:str="")->dict:
     """Record supervisor review: accepted or changes_requested. No merge."""
     return store.review(task_id,verdict,note)
 @mcp.tool()
-def follow_up(task_id:str,instruction:str,artifact_ids:list[str]|None=None)->dict:
-    """Start fresh text/workspace job with previous summary and selected artifacts. Project follow-ups reuse an unchanged open draft PR (v0.2+), otherwise reject."""
-    return store.follow_up(task_id,instruction,artifact_ids=artifact_ids)
+def follow_up(task_id:str,instruction:str,artifact_ids:list[str]|None=None,request_id:str|None=None)->dict:
+    """Start a fresh job with previous summary and selected parent outputs. Pass [] for no parent outputs; omitted selects all for non-project jobs. Prior inputs remain. Project follow-ups reuse an unchanged open draft PR. Reuse request_id with identical content to retry a lost response."""
+    return store.follow_up(task_id,instruction,artifact_ids=artifact_ids,request_id=request_id)
 @mcp.tool()
 def list_projects()->list[dict]:
     """List explicitly registered GitHub projects; never returns credentials."""
@@ -133,7 +127,7 @@ def list_models()->dict:
     return st
 @mcp.tool()
 def get_usage()->dict:
-    """Today's CLI-reported usage only; missing counters and account balance are unknown."""
+    """Today's CLI-reported usage only. Per-counter coverage and credit completeness are explicit; account balance is unknown. Actual model fields are reported facts, not requested IDs."""
     return store.usage_totals()
 @mcp.tool()
 def get_worker_status()->dict:
@@ -176,6 +170,9 @@ async def worker(req):
         if action=="catalog":
             store.catalog_finish(wid,body["id"],body["lease"],body.get("items",[]),body.get("error",""))
             return JSONResponse({"ok":True})
+        if action=="observe":
+            store.observe_worker(wid,str(body.get("version","")),str(body.get("info","")),str(body.get("worker_version","")))
+            return JSONResponse({"ok":True})
         if action=="claim":
             identity=(wid,str(body.get("version","")),str(body.get("info","")),str(body.get("worker_version","")))
             job=store.catalog_claim(*identity)
@@ -194,17 +191,26 @@ async def worker(req):
             return JSONResponse({"task":t})
         args=(body["id"],body["lease"],wid)
         if action=="heartbeat":return JSONResponse(store.heartbeat(*args))
+        if action=="receipt":
+            return JSONResponse(await asyncio.to_thread(store.result_receipt,*args,body["payload_hash"]))
         if action=="finish":
+            # Compute from the exact canonical JSON body; the worker is authenticated
+            # but may retry after an ambiguous HTTP acknowledgement.
+            payload_hash=json_digest(body)
+            receipt=await asyncio.to_thread(store.result_receipt,*args,payload_hash)
+            if receipt["state"]=="acknowledged":return JSONResponse(receipt)
+            if receipt["state"]!="pending":
+                return JSONResponse(receipt,409)
             status=body["status"];summary=str(body.get("summary",""));error=str(body.get("error",""))
             files=decode_files(body.get("artifacts"))
             result=dict(summary=summary,error=error,artifacts=files,log=str(body.get("log","")),
                         session_id=str(body.get("session_id","")),pause=body.get("pause") is True,
-                        reported_usage=body.get("usage"))
+                        reported_usage=body.get("usage"),receipt_digest=payload_hash)
             if status=="succeeded" and store.get(args[0])["mode"]=="project":
                 r=await asyncio.to_thread(projects.finish,*args,body.get("changes",[]),**result)
             else:
                 r=await asyncio.to_thread(store.finish,*args,status,**result)
-            return JSONResponse({"status":r["status"],"pr_url":r["pr_url"]})
+            return JSONResponse({"state":"acknowledged","status":r["status"],"pr_url":r["pr_url"]})
         return JSONResponse({"error":"Unknown action"},404)
     except (ValueError,KeyError,TypeError) as e:return JSONResponse({"error":str(e)[:300]},400)
     except Exception:

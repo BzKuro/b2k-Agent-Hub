@@ -34,7 +34,7 @@ services:
       context: .
       dockerfile: worker/Dockerfile
       args:
-        CODEBUDDY_VERSION: ${CODEBUDDY_VERSION:-latest}
+        CODEBUDDY_VERSION: ${CODEBUDDY_VERSION:-2.192.0}
     restart: unless-stopped
     init: true
     depends_on:
@@ -48,6 +48,7 @@ services:
       TZ: Asia/Shanghai
     volumes:
       - ./data/worker:/home/buddy
+      - ./data/outbox:/outbox
     cap_drop: [ALL]
     cap_add: [SETUID, SETGID, CHOWN, KILL, DAC_OVERRIDE]
     security_opt: [no-new-privileges:true]

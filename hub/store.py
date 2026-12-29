@@ -44,6 +44,13 @@ def bounded(s, limit, label):
         raise ValueError(f"{label} must be nonempty and ≤ {limit} bytes")
     return s.strip()
 def digest(data): return hashlib.sha256(data).hexdigest()
+def json_digest(value):
+    h=hashlib.sha256()
+    for chunk in json.JSONEncoder(sort_keys=True,ensure_ascii=True,separators=(",",":"),allow_nan=False).iterencode(value):
+        h.update(chunk.encode("ascii"))
+    return h.hexdigest()
+REQUEST_ID=re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+DIGEST_RE=re.compile(r"^[0-9a-f]{64}$")
 def day_start(tz="Asia/Shanghai"):
     d = datetime.now(ZoneInfo(tz)).replace(hour=0, minute=0, second=0, microsecond=0)
     return int(d.timestamp())
@@ -78,6 +85,12 @@ class Store:
             CREATE TABLE IF NOT EXISTS projects(
               id TEXT PRIMARY KEY,name TEXT NOT NULL,repo TEXT NOT NULL,branch TEXT NOT NULL,
               token TEXT NOT NULL,rules TEXT NOT NULL,knowledge_bank TEXT DEFAULT '');
+            CREATE TABLE IF NOT EXISTS submission_keys(
+              request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, task_id TEXT NOT NULL,
+              FOREIGN KEY(task_id) REFERENCES tasks(id));
+            CREATE TABLE IF NOT EXISTS result_receipts(
+              task_id TEXT PRIMARY KEY, worker TEXT NOT NULL, lease_hash TEXT NOT NULL, payload_hash TEXT NOT NULL,
+              FOREIGN KEY(task_id) REFERENCES tasks(id));
             CREATE TABLE IF NOT EXISTS auth(kind TEXT NOT NULL,key TEXT NOT NULL,value TEXT NOT NULL,
               expires INTEGER NOT NULL,PRIMARY KEY(kind,key));
             """)
@@ -122,12 +135,13 @@ class Store:
             st=self.settings(c)
             policy_change=bool(values.keys() & {"model","enabled_models","model_policy"})
             effort_change="effort" in values and st["effort"]!=values["effort"]
+            window_change="context_window" in values and st["context_window"]!=values["context_window"]
             st.update(values)
             # A changed account catalog must never prevent an emergency pause.
             if policy_change and st["model_policy"]:
                 if not st["enabled_models"] or not set(st["enabled_models"]) <= {x["id"] for x in st["catalog"]}:
                     raise ValueError("Enable at least one discovered model")
-            if policy_change or (effort_change and st["effort"]):
+            if policy_change or window_change or (effort_change and st["effort"]):
                 options(st)
             for k,v in values.items():c.execute("UPDATE settings SET value=? WHERE key=?",(json.dumps(v),k))
         return self.settings()
@@ -138,7 +152,8 @@ class Store:
             c.execute("UPDATE settings SET value=? WHERE key='catalog_job'",(json.dumps({"id":uid(),"status":"queued","expires":now()+86400}),))
     def catalog_claim(self,worker,version,info,worker_version=""):
         with self.db(True) as c:
-            j=self.settings(c)["catalog_job"]
+            st=self.settings(c);j=st["catalog_job"]
+            if st.get("backup_lock"):return None
             if j.get("expires",0)<now():
                 if j.get("status") in ("queued","running"):
                     j={"status":"failed","error":"Catalog request expired","finished":now()}
@@ -163,14 +178,9 @@ class Store:
         st=self.settings();j=st["catalog_job"]
         return {"models":st["catalog"],"enabled":st["enabled_models"],"default":st["model"],"enforced":st["model_policy"],"refresh":{k:v for k,v in j.items() if k in ("status","finished","error")}}
     def usage_totals(self):
-        totals={};known=0;count=0
+        from .usage import aggregate_usage
         with self.db() as c:
-            for r in c.execute("SELECT usage FROM tasks WHERE started>=?",(day_start(),)):
-                count+=1;u=usage(json.loads(r[0]))
-                if u:known+=1
-                for k,v in u.items():
-                    if k!="source":totals[k]=totals.get(k,0)+v
-        return {"tasks":count,"reported_tasks":known,"totals":totals,"balance":None}
+            return aggregate_usage(json.loads(r[0]) for r in c.execute("SELECT usage FROM tasks WHERE started>=?",(day_start(),)))
     def _task(self,c,task_id):
         r=c.execute("SELECT * FROM tasks WHERE id=?",(task_id,)).fetchone()
         if not r: raise ValueError("Task not found")
@@ -184,7 +194,7 @@ class Store:
     def _files(self,c,task_id,kind):
         return [dict(r) for r in c.execute("SELECT id,name,size,sha256 FROM files WHERE task_id=? AND kind=? ORDER BY name",(task_id,kind))]
     def submit(self,title,instruction,mode="workspace",origin="chatgpt",files=None,artifact_ids=None,
-               parent_id=None,project_id=None,executor="workbuddy",execution=None):
+               parent_id=None,project_id=None,executor="workbuddy",execution=None,request_id=None,operation="submit"):
         title=bounded(title,240,"Title"); instruction=bounded(instruction,32000,"Instruction")
         origin=bounded(origin,100,"Origin")
         if mode not in ("text","workspace","project"): raise ValueError("Invalid task mode")
@@ -194,8 +204,23 @@ class Store:
         files=dict(files or {}); artifact_ids=artifact_ids or []
         if len(files)+len(artifact_ids)>MAX_FILES:raise ValueError("Too many input files")
         check_files(files)
+        if not isinstance(artifact_ids,list) or any(not isinstance(x,str) for x in artifact_ids):
+            raise ValueError("Invalid artifact IDs")
+        fingerprint=None
+        if request_id is not None:
+            if not isinstance(request_id,str) or not REQUEST_ID.fullmatch(request_id):raise ValueError("Invalid request ID")
+            fingerprint=json_digest({"title":title,"instruction":instruction,"mode":mode,"origin":origin,
+                "parent_id":parent_id,"project_id":project_id,"executor":executor,"operation":operation,
+                "execution":{k:v for k,v in (execution or {}).items() if v is not None},
+                "files":{name:digest(data) for name,data in files.items()},"artifacts":sorted(artifact_ids)})
         task_id=uid()
         with self.db(True) as c:
+            if request_id is not None:
+                old=c.execute("SELECT * FROM submission_keys WHERE request_id=?",(request_id,)).fetchone()
+                if old:
+                    if old["fingerprint"]!=fingerprint:raise ValueError("Request ID reused with different content")
+                    return {"id":old["task_id"],"status":self._task(c,old["task_id"])["status"],"replayed":True}
+            if self.settings(c).get("backup_lock"):raise ValueError("Backup maintenance in progress")
             if c.execute("SELECT COUNT(*) FROM tasks WHERE status IN ('queued','running','publishing')").fetchone()[0]>=100:
                 raise ValueError("Queue is full (100)")
             parent=self._task(c,parent_id) if parent_id else None
@@ -229,6 +254,7 @@ class Store:
             for aid in refs.values():
                 c.execute("""INSERT INTO files(id,task_id,kind,name,data,size,sha256)
                              SELECT ?,?,'input',name,data,size,sha256 FROM files WHERE id=?""",(uid(),task_id,aid))
+            if request_id is not None:c.execute("INSERT INTO submission_keys VALUES(?,?,?)",(request_id,fingerprint,task_id))
             self._event(c,"task.queued",task_id,{"title":title,"origin":origin})
         return {"id":task_id,"status":"queued"}
     def get(self,task_id,log=False):
@@ -269,11 +295,23 @@ class Store:
         c.execute("""INSERT INTO worker_builds(id,release) VALUES(?,?)
                      ON CONFLICT(id) DO UPDATE SET release=excluded.release
                      WHERE release<>excluded.release""",(worker,worker_version[:32]))
+    def observe_worker(self,worker,version="",info="",worker_version=""):
+        worker=bounded(worker,100,"Worker")
+        with self.db(True) as c:self.worker_seen(c,worker,version,info,worker_version)
+
+    def storage_status(self):
+        with self.db() as c:
+            files={r[0]:{"count":r[1],"bytes":r[2]} for r in c.execute("SELECT kind,COUNT(*),COALESCE(SUM(size),0) FROM files GROUP BY kind")}
+        def size(path):
+            try:return path.stat().st_size
+            except FileNotFoundError:return 0
+        return {"db_bytes":size(self.path)+size(Path(str(self.path)+"-wal")),"files":files}
+
     def claim(self,worker,version="",info="",worker_version=""):
         worker=bounded(worker,100,"Worker")
         with self.db(True) as c:
             self.worker_seen(c,worker,version,info,worker_version); self._sweep(c); s=self.settings(c)
-            if s["paused"] or (s["catalog_job"].get("status") in ("queued","running") and s["catalog_job"].get("expires",0)>now()): return None
+            if s.get("backup_lock") or s["paused"] or (s["catalog_job"].get("status") in ("queued","running") and s["catalog_job"].get("expires",0)>now()): return None
             active=c.execute("SELECT COUNT(*) FROM tasks WHERE status IN ('running','publishing')").fetchone()[0]
             today=c.execute("SELECT COUNT(*) FROM tasks WHERE started>=?",(day_start(),)).fetchone()[0]
             if active>=s["concurrency"] or today>=s["daily_limit"]: return None
@@ -318,7 +356,26 @@ class Store:
             elif r["status"]=="running": c.execute("UPDATE tasks SET cancel=1 WHERE id=?",(task_id,))
             elif r["status"]=="publishing": raise ValueError("Publication in progress; review PR instead")
         return self.get(task_id)
-    def finish(self,task_id,lease,worker,status,summary="",error="",artifacts=None,log="",session_id="",pause=False,reported_usage=None,*,publication=None):
+    def _receipt(self,c,task_id,lease,worker,payload_hash):
+        if not isinstance(payload_hash,str) or not DIGEST_RE.fullmatch(payload_hash):
+            raise ValueError("Invalid result digest")
+        if not isinstance(lease,str) or not lease:raise ValueError("Invalid result lease")
+        r=self._task(c,task_id)
+        receipt=c.execute("SELECT * FROM result_receipts WHERE task_id=?",(task_id,)).fetchone()
+        if receipt:
+            if receipt["worker"]!=worker or not secrets.compare_digest(receipt["lease_hash"],digest(lease.encode())) or not secrets.compare_digest(receipt["payload_hash"],payload_hash):
+                return {"state":"conflict"}
+            return {"state":"acknowledged","status":r["status"],"pr_url":r["pr_url"]}
+        if r["status"] in ("running","publishing") and r["lease"] and r["lease_until"]>=now() and r["worker"]==worker and secrets.compare_digest(r["lease"],lease):
+            return {"state":"pending" if r["status"]=="running" else "publishing"}
+        return {"state":"stale"}
+
+    def result_receipt(self,task_id,lease,worker,payload_hash):
+        with self.db() as c:
+            if not c.execute("SELECT 1 FROM tasks WHERE id=?",(task_id,)).fetchone():return {"state":"stale"}
+            return self._receipt(c,task_id,lease,worker,payload_hash)
+
+    def finish(self,task_id,lease,worker,status,summary="",error="",artifacts=None,log="",session_id="",pause=False,reported_usage=None,*,publication=None,receipt_digest=None):
         if status not in ("succeeded","failed","cancelled"): raise ValueError("Invalid result status")
         artifacts=artifacts or {}
         check_files(artifacts)
@@ -334,6 +391,9 @@ class Store:
             for name,data in artifacts.items(): self._file(c,task_id,"output",name,data)
             c.execute("UPDATE tasks SET status=?,summary=?,error=?,log=?,session_id=?,finished=?,lease=NULL,usage=? WHERE id=?",
                       (status,summary[:8000],error[:1000],log[-64000:],session_id[:100],now(),json.dumps(usage(reported_usage)),task_id))
+            if receipt_digest is not None:
+                if not DIGEST_RE.fullmatch(receipt_digest):raise ValueError("Invalid result digest")
+                c.execute("INSERT INTO result_receipts VALUES(?,?,?,?)",(task_id,worker,digest(lease.encode()),receipt_digest))
             if pause: c.execute("UPDATE settings SET value='true' WHERE key='paused'")
             self._event(c,"task."+status,task_id,{"summary":summary[:500]})
         return self.get(task_id)
@@ -346,7 +406,7 @@ class Store:
             c.execute("UPDATE tasks SET review=?,review_note=? WHERE id=?",(verdict,note[:4000],task_id))
             self._event(c,"task.reviewed",task_id,{"verdict":verdict})
         return self.get(task_id)
-    def follow_up(self,task_id,instruction,origin="chatgpt",artifact_ids=None):
+    def follow_up(self,task_id,instruction,origin="chatgpt",artifact_ids=None,request_id=None):
         with self.db() as c:
             r=self._task(c,task_id); a=self._files(c,task_id,"output"); inp=self._files(c,task_id,"input")
             if r["status"] not in TERMINAL: raise ValueError("Previous task not finished")
@@ -357,14 +417,14 @@ class Store:
             names={f["name"] for f in a if f["id"] in selected}
             files={f["name"]:c.execute("SELECT data FROM files WHERE id=?",(f["id"],)).fetchone()[0] for f in inp if f["name"] not in names}
         title=("Follow-up: "+r["title"].removeprefix("Follow-up: ")).encode()[:240].decode("utf-8","ignore")
-        return self.submit(title,instruction,r["mode"],origin,files,selected,task_id,r["project_id"],execution=json.loads(r["options"]) or None)
-    def retry(self,task_id):
+        return self.submit(title,instruction,r["mode"],origin,files,selected,task_id,r["project_id"],execution=json.loads(r["options"]) or None,request_id=request_id)
+    def retry(self,task_id,request_id=None):
         with self.db() as c:
             r=self._task(c,task_id)
             if r["status"] not in ("failed","cancelled","interrupted"):raise ValueError("Only failed/cancelled/interrupted tasks can be retried")
             if r["mode"]=="project" and (r["pr_url"] or r["base_commit"]):raise ValueError("Inspect remote branch/PR before submitting a new project task")
             files={f["name"]:f["data"] for f in c.execute("SELECT name,data FROM files WHERE task_id=? AND kind='input'",(task_id,))}
-        return self.submit(r["title"],r["instruction"],r["mode"],"web",files,parent_id=r["parent_id"],project_id=r["project_id"],execution=json.loads(r["options"]) or None)
+        return self.submit(r["title"],r["instruction"],r["mode"],"web",files,parent_id=r["parent_id"],project_id=r["project_id"],execution=json.loads(r["options"]) or None,request_id=request_id,operation="retry:"+task_id)
     def artifact(self,artifact_id):
         with self.db() as c:
             r=c.execute("SELECT * FROM files WHERE id=? AND kind='output'",(artifact_id,)).fetchone()
@@ -377,7 +437,7 @@ class Store:
             workers=[dict(r) for r in c.execute("""SELECT w.*,coalesce(b.release,'') AS worker_version
                     FROM workers w LEFT JOIN worker_builds b USING(id)
                     WHERE seen>? ORDER BY seen DESC""",(now()-120,))]
-            return {"hub_version":VERSION,"settings":{k:v for k,v in self.settings(c).items() if k not in ("catalog","catalog_job")},"counts":counts,"workers":workers,
+            return {"hub_version":VERSION,"maintenance":bool(self.settings(c).get("backup_lock")),"settings":{k:v for k,v in self.settings(c).items() if k not in ("catalog","catalog_job","backup_lock")},"counts":counts,"workers":workers,
                     "today_started":c.execute("SELECT COUNT(*) FROM tasks WHERE started>=?",(day_start(),)).fetchone()[0],
                     "credit_balance":None,"credit_note":"Check your WorkBuddy account; no verified balance API"}
     def events(self,after=0,limit=50):

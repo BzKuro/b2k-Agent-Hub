@@ -10,27 +10,50 @@ dest=$(realpath -e -- "$(dirname "$out")")
 data=$(realpath -e -- data)
 [[ "$dest" != "$data" && "$dest" != "$data/"* ]] || { echo "Choose a location outside data/"; exit 1; }
 
-echo "Pause the queue in the dashboard and ensure no running jobs first."
-active=$(docker compose ps --services --status running hub worker)
+# Acquire a database gate before any service is stopped. A one-off Hub
+# container uses only the local DB and does not start HTTP or WorkBuddy.
+gate(){ docker compose run -T --rm --no-deps --no-build --entrypoint python hub -m hub.maintenance "$@"; }
+token=$(openssl rand -hex 16)
 running=()
-for service in worker hub; do
-    if grep -Fxq "$service" <<< "$active"; then running+=("$service"); fi
-done
-tmp=$(mktemp -- "$dest/.agent-hub-backup.XXXXXXXX")
+tmp=""
+attempted=0
+stop_attempted=0
 cleanup() {
     local rc=$?
-    rm -f -- "$tmp" || rc=1
-    if (( ${#running[@]} )); then
+    trap - EXIT INT TERM
+    [[ -z "$tmp" ]] || rm -f -- "$tmp" || rc=1
+    if (( attempted )); then
+        if ! gate release "$token"; then
+            echo "Backup gate could not be released; inspect maintenance state before resuming." >&2
+            rc=1
+        fi
+    fi
+    if (( stop_attempted && ${#running[@]} )); then
         docker compose start "${running[@]}" || rc=1
     fi
     exit "$rc"
 }
 trap cleanup EXIT
-if (( ${#running[@]} )); then docker compose stop "${running[@]}"; fi
+trap 'exit 130' INT
+trap 'exit 143' TERM
+attempted=1
+gate acquire "$token"
+active=$(docker compose ps --services --status running hub worker)
+for service in worker hub; do
+    if grep -Fxq "$service" <<< "$active"; then running+=("$service"); fi
+done
+tmp=$(mktemp -- "$dest/.agent-hub-backup.XXXXXXXX")
+if (( ${#running[@]} )); then
+    stop_attempted=1
+    docker compose stop "${running[@]}"
+fi
 
-# The requested name only becomes visible once the complete archive is readable.
-tar --numeric-owner -czf "$tmp" .env data/hub data/worker
+# Archive retains the backup gate so an isolated restore cannot claim a task
+# until the owner explicitly inspects and unlocks it.
+paths=(.env data/hub data/worker)
+if [[ -d data/outbox ]]; then paths+=(data/outbox); fi
+tar --numeric-owner -czf "$tmp" "${paths[@]}"
 tar -tzf "$tmp" >/dev/null
 chmod 600 "$tmp"
 ln -T -- "$tmp" "$out"
-echo "Private backup: $out (contains authentication credentials)"
+echo "Private backup: $out (contains authentication credentials; restore is gated)"

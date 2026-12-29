@@ -1,9 +1,10 @@
 """Unprivileged CLI execution. The supervisor alone holds a Hub worker token."""
-import base64, io, json, os, pathlib, re, shutil, signal, subprocess, tarfile, tempfile, time, sys
+import base64, io, json, os, pathlib, re, shutil, signal, subprocess, tarfile, tempfile, time, sys, threading
 from concurrent.futures import ThreadPoolExecutor
 from urllib.request import Request, urlopen
 from typing import Protocol
 from hub import VERSION
+from worker.outbox import Outbox
 
 MAX_FILE=8*1024*1024
 MAX_TOTAL=16*1024*1024
@@ -122,16 +123,9 @@ def result_text(raw):
 def reported_usage(raw):
     try:v=result_event(raw)
     except (ValueError,TypeError):return {}
-    from hub.options import usage
-    u=v.get("usage",{})
-    if not isinstance(u,dict):u={}
-    counters={k:u[k] for k in ("input_tokens","output_tokens","cache_read_input_tokens","cache_creation_input_tokens") if k in u}
-    meta=v.get("_meta",{})
-    cost=meta.get("codebuddy.ai/sessionCost",{}) if isinstance(meta,dict) else {}
-    if isinstance(cost,dict):
-        for k in ("totalCredits","total_credits","credits"):
-            if type(cost.get(k)) in (int,float):counters["credits"]=cost[k];break
-    return usage(counters)
+    from hub.usage import reported_usage as parse_usage
+    return parse_usage(v)
+
 
 def account_problem(raw, stderr):
     # Tool output and assistant prose can quote account errors unrelated to the CLI.
@@ -163,7 +157,7 @@ def kill(proc):
             except subprocess.TimeoutExpired:pass
     proc.wait()
 
-def run_task(task,heartbeat,executor=None):
+def run_task(task,heartbeat,executor=None,persist=None):
     root=pathlib.Path(tempfile.mkdtemp(prefix="job-",dir=ROOT))
     output={"status":"failed","summary":"","error":"","artifacts":{},"changes":[],"log":"","session_id":"","pause":False}
     proc=None
@@ -254,6 +248,7 @@ def run_task(task,heartbeat,executor=None):
         if isinstance(e,FileNotFoundError):output["pause"]=True
     finally:
         if proc is not None and proc.poll() is None:kill(proc)
+        if persist is not None:persist(output)
         shutil.rmtree(root,ignore_errors=True)
     return output
 
@@ -263,6 +258,7 @@ def main():
     ROOT.mkdir(parents=True,exist_ok=True);HOME.mkdir(parents=True,exist_ok=True)
     if os.geteuid()==0:os.chown(HOME,RUN_UID,RUN_GID)
     slots=max(1,min(4,int(os.getenv("WORKER_SLOTS","1"))))
+    outbox=Outbox(os.getenv("OUTBOX_DIR","/outbox"));fatal=threading.Event()
     def api(action,body):
         request=Request(url+"/worker/"+action,json.dumps(body).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
         with urlopen(request,timeout=720 if action=="finish" else 120 if action=="claim" else 10) as r:return json.load(r)
@@ -271,25 +267,44 @@ def main():
     except Exception:version="unavailable"
     def loop(i):
         wid=ident+"-"+str(i)
+        def observe(info):
+            api("observe",{"worker":wid,"version":version,"worker_version":VERSION,"info":info})
         while True:
             try:
-                response=api("claim",{"worker":wid,"version":version,"worker_version":VERSION,"info":"ready"})
-                if response.get("maintenance"):
-                    from worker.catalog import discover
-                    job=response["maintenance"];items=[];error=""
-                    try:items=discover(ROOT,user_env(),user_args(),owned,kill)
-                    except Exception as exc:error=str(exc)[:300]
-                    api("catalog",{"worker":wid,"id":job["id"],"lease":job["lease"],"items":items,"error":error})
-                    continue
-                task=response.get("task")
-                if not task:time.sleep(5);continue
-                args={"worker":wid,"id":task["id"],"lease":task["lease"]}
-                print("Running",task["id"],flush=True)
-                result=run_task(task,lambda:api("heartbeat",args)["cancel"])
-                try:api("finish",{**args,**result})
-                except Exception as e:print("Finish failed (inspect Hub; no automatic retry)",task["id"],type(e).__name__,flush=True)
+                if fatal.is_set():
+                    observe("result persistence failed; claims stopped; inspect private outbox")
+                    time.sleep(15);continue
+                if not outbox.reconcile(api):
+                    observe(outbox.info()+"; waiting for delivery");time.sleep(5);continue
+                with outbox.reserve() as available:
+                    if not available:
+                        print("Result outbox capacity reached; inspect private data/outbox before resuming",flush=True)
+                        observe(outbox.info()+"; capacity reached; claims stopped")
+                        time.sleep(15);continue
+                    response=api("claim",{"worker":wid,"version":version,"worker_version":VERSION,"info":outbox.info()})
+                    if response.get("maintenance"):
+                        from worker.catalog import discover
+                        job=response["maintenance"];items=[];error=""
+                        try:items=discover(ROOT,user_env(),user_args(),owned,kill)
+                        except Exception as exc:error=str(exc)[:300]
+                        api("catalog",{"worker":wid,"id":job["id"],"lease":job["lease"],"items":items,"error":error})
+                        continue
+                    task=response.get("task")
+                    if not task:time.sleep(5);continue
+                    args={"worker":wid,"id":task["id"],"lease":task["lease"]}
+                    print("Running",task["id"],flush=True)
+                    def persist(output):
+                        try:outbox.save({**args,**output})
+                        except Exception:
+                            fatal.set()
+                            print("Result could not be durably stored; Worker stopped claiming; inspect workspace and outbox",task["id"],flush=True)
+                            raise
+                    # Persist before deleting the workspace; reconciliation never
+                    # calls run_task again, not even if acknowledgement was lost.
+                    run_task(task,lambda:api("heartbeat",args)["cancel"],persist=persist)
+                outbox.reconcile(api,preferred=task["id"])
             except Exception as e:
-                print("Worker connection error:",type(e).__name__,flush=True);time.sleep(8)
+                print("Worker connection or delivery error:",type(e).__name__,flush=True);time.sleep(8)
     with ThreadPoolExecutor(max_workers=slots) as pool:
         list(pool.map(loop,range(slots)))
 

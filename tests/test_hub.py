@@ -86,9 +86,12 @@ class HubTest(unittest.TestCase):
             init=rpc("initialize",{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}})
             self.assertIn("serverInfo",init)
             self.assertIn("submit_task",[x["name"] for x in rpc("tools/list")["tools"]])
-            result=rpc("tools/call",{"name":"submit_task","arguments":{"title":"mock job","instruction":"generate file","mode":"workspace"}})
+            result=rpc("tools/call",{"name":"submit_task","arguments":{"title":"mock job","instruction":"generate file","mode":"workspace","request_id":"mcp-replay-fixture"}})
             self.assertFalse(result.get("isError",False),result)
             job=(result.get("structuredContent") or json.loads(result["content"][0]["text"]))["id"]
+            replay=rpc("tools/call",{"name":"submit_task","arguments":{"title":"mock job","instruction":"generate file","mode":"workspace","request_id":"mcp-replay-fixture"}})
+            replayed=replay.get("structuredContent") or json.loads(replay["content"][0]["text"])
+            self.assertEqual(replayed["id"],job);self.assertTrue(replayed["replayed"])
             claim=c.post("/worker/claim",headers=H,json={"worker":"test","worker_version":VERSION,"version":"fixture-cli"}).json()["task"]
             self.assertEqual(claim["id"],job)
             args={"worker":"test","id":job,"lease":claim["lease"]}

@@ -8,7 +8,7 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 from . import VERSION
 from .auth import hash_key,equal
 from .store import now, TERMINAL
-from .options import EFFORTS
+from .options import EFFORTS,usage
 
 CSS="""*{box-sizing:border-box}body{margin:0;background:#f4f6f9;color:#182538;font:14px/1.6 system-ui,-apple-system,'Microsoft YaHei',sans-serif}header{background:#152338;color:#fff;padding:17px max(22px,calc((100vw - 1100px)/2));display:flex;align-items:center;gap:28px;flex-wrap:wrap}header strong{font-size:18px;letter-spacing:.2px}header a{color:#c9d5e5;text-decoration:none}header a:hover{color:white}main{max-width:1100px;margin:32px auto;padding:0 20px}h1{font-size:26px;margin:0 0 19px}h2{font-size:17px;margin:0 0 16px}section{background:white;border:1px solid #dce2eb;border-radius:9px;padding:21px;margin-bottom:18px}label{display:block;color:#44556b;font-weight:600;margin:12px 0 4px}input,textarea,select{width:100%;border:1px solid #cdd6e1;background:#fff;border-radius:5px;padding:9px;font:inherit;color:inherit}textarea{min-height:100px}input[type=checkbox]{width:auto}button{background:#263e61;color:white;border:0;border-radius:5px;padding:9px 15px;font:inherit;cursor:pointer;margin-top:12px}button:hover{background:#142d4f}a{color:#305e9b}table{width:100%;border-collapse:collapse}th,td{text-align:left;border-bottom:1px solid #e7ebf1;padding:12px 8px;vertical-align:top}th{color:#52647c;font-size:13px}tr:last-child td{border-bottom:0}.scroll{overflow:auto}.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:18px}.metric{border:1px solid #dce2eb;background:white;border-radius:8px;padding:16px}.metric b{display:block;font-size:25px;line-height:1.2;margin-top:6px}.muted,small{color:#65768d}.pill{padding:3px 8px;border-radius:4px;background:#e8eef5;white-space:nowrap}.succeeded{background:#dcefe5;color:#22623e}.failed,.interrupted{background:#fae5e3;color:#9b332e}.running,.publishing{background:#dfe9fb;color:#245aa1}.grid{display:grid;grid-template-columns:1fr 1fr;gap:18px}.error{color:#a22828;background:#fce9e8;padding:12px;margin-bottom:16px;border-radius:6px}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f2f5fa;padding:14px;border-radius:5px}details{margin:12px 0}.login{max-width:440px;margin:10vh auto}form.inline{display:inline}form.inline button{margin:0}.align{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px}footer{color:#65768d;font-size:12px;padding:10px 0 25px}@media(max-width:700px){.grid{grid-template-columns:1fr}header{gap:13px}main{margin:20px auto}section{padding:15px}th,td{min-width:80px}}"""
 CSS += """body{background:#f4f6f8;color:#202b39}header{background:#fff;color:#202b39;border-right:1px solid #dce2eb}header a{color:#43536b;padding:10px 12px;border-radius:5px}header a:hover,header a:focus-visible{background:#edf2f7;color:#215f91}header strong{font-size:17px}h1{font-size:24px;letter-spacing:-.4px}section{border-radius:7px;padding:20px}button{background:#215f91}button:hover{background:#17476e}a{color:#215f91}input:focus,textarea:focus,select:focus,button:focus-visible,a:focus-visible{outline:2px solid #839ec5;outline-offset:2px}summary{cursor:pointer;font-weight:600}.actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.options{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 18px}.model-list label{margin:0;padding:9px 0;border-bottom:1px solid #edf0f3;display:flex;gap:9px;align-items:flex-start}.model-list small{display:block;font-weight:400}.model-list input{margin-top:5px}label input:not([type=checkbox]),label textarea,label select{display:block;margin-top:4px;font-weight:400}.filters{display:flex;align-items:end;gap:10px;flex-wrap:wrap}.filters>*{flex:1;min-width:125px}.filters button{flex:0;min-width:70px}.metric b{font-size:24px}.metric{border-radius:7px}td{overflow-wrap:anywhere}.login{max-width:440px;margin:8vh auto}footer{padding-top:15px}.auth header{position:static;width:auto;flex-direction:row}.auth main{margin:auto;max-width:600px}.auth .login{margin:8vh auto}@media(min-width:900px){body:not(.auth) header{position:fixed;left:0;top:0;bottom:0;width:184px;padding:26px 14px;flex-direction:column;align-items:stretch;gap:6px;flex-wrap:nowrap}body:not(.auth) header strong{margin:0 6px 18px}body:not(.auth) main{margin:28px 30px 0 214px;max-width:1250px}}@media(max-width:899px){header{padding:12px 16px;gap:4px}header strong{width:100%;margin-bottom:3px}header a{padding:6px 9px}main{margin:20px auto}}@media(max-width:600px){.options{grid-template-columns:1fr}.metrics{grid-template-columns:1fr 1fr}.filters>*{min-width:110px}section{padding:14px}}"""
@@ -50,6 +50,7 @@ def exec_fields(st,current=None,inherit=True,include_model=True,allow_project=Tr
     return '<div class="options">'+model+field("context_window","上下文窗口（default / 64k / 128k / max）",val("context_window"))+field("max_turns","最大回合数",val("max_turns"),"number")+select("effort","推理强度",[("","继承 / CLI 默认")]+[(x,x) for x in EFFORTS],val("effort"))+select("context_mode","上下文来源",([("","继承默认")] if inherit else [])+([("project","精简项目上下文")] if allow_project else [])+[("independent","独立任务")],val("context_mode"))+'</div>'
 def read_exec(f):
     return {k:(int(f[k]) if k=="max_turns" else str(f[k])) for k in ("model","context_window","max_turns","effort","context_mode") if f.get(k) not in ("",None)}
+def request_field():return '<input type="hidden" name="request_id" value="'+secrets.token_hex(16)+'">'
 def hidden(op,id=""):
     return '<input type="hidden" name="do" value="'+e(op)+'"><input type="hidden" name="id" value="'+e(id)+'">'
 def form(csrf,action,content,button):
@@ -106,15 +107,16 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False):
         options='<option value="">无项目</option>'+''.join('<option value="'+e(x["id"])+'">'+e(x["name"])+'</option>' for x in p.list() if x["enabled"])
         project_mode='' if setup else '<option value="project">GitHub 项目</option>'
         project_select='' if setup else '<label>关联项目</label><select name="project_id">'+options+'</select>'
-        submit=form(a["csrf"],"/action",'<input type="hidden" name="do" value="submit">'+field("title","任务名称",required=True)+area("instruction","执行要求",required=True)+'<label>任务类型</label><select name="mode"><option value="workspace">文件 / 工作区</option><option value="text">文本</option>'+project_mode+'</select>'+project_select+exec_fields(settings,allow_project=not setup),"提交任务")
+        submit=form(a["csrf"],"/action",'<input type="hidden" name="do" value="submit">'+request_field()+field("title","任务名称",required=True)+area("instruction","执行要求",required=True)+'<label>任务类型</label><select name="mode"><option value="workspace">文件 / 工作区</option><option value="text">文本</option>'+project_mode+'</select>'+project_select+exec_fields(settings,allow_project=not setup),"提交任务")
         q=req.query_params.get("q","");filter_status=req.query_params.get("status","");pid=req.query_params.get("project","")
         raw_offset=req.query_params.get("offset","0")
         offset=min(100000,int(raw_offset)) if len(raw_offset)<=10 and raw_offset.isdecimal() else 0
         filters='<form class="filters" method="get" action="/"><div>'+field("q","搜索任务",q)+'</div><div>'+select("status","状态",[("","全部")]+list(LABEL.items()),filter_status)+'</div>'+('' if setup else '<div>'+select("project","项目",[("","全部")]+[(x["id"],x["name"]) for x in p.list()],pid)+'</div>')+'<button>筛选</button></form>'
         u=s.usage_totals();tot=u["totals"]
-        usage_line='<p class="muted">今日已报告 CLI 计量：'+str(u["reported_tasks"])+' / '+str(u["tasks"])+' 个任务 · 输入 '+e(tot.get("input_tokens","未知"))+' · 输出 '+e(tot.get("output_tokens","未知"))+' token · 已报告积分 '+e(tot.get("credits","未知"))+'；余额未知</p>'
+        cc=u["credit_status_counts"];nc=u["counter_reported_tasks"]
+        usage_line='<p class="muted">今日 CLI 已报告：'+str(u["reported_tasks"])+' / '+str(u["tasks"])+' 个任务 · 输入 '+e(tot.get("input_tokens","未知"))+' ('+str(nc["input_tokens"])+' 单有记录) · 输出 '+e(tot.get("output_tokens","未知"))+' ('+str(nc["output_tokens"])+' 单有记录) token</p><p class="muted">已报告积分合计 '+e(tot.get("credits","未知"))+'（完整 '+str(cc["known"])+' · 部分 '+str(cc["partial"])+' · 未知 '+str(cc["unknown"])+' 单）；账户余额未知，非完整账单</p>'
         rows=''.join('<tr><td><a href="/task/'+e(x["id"])+'">'+e(x["title"])+'</a></td><td>'+status(x["status"])+'</td><td>'+e(x["options"].get("model") or "CLI 默认")+'</td><td>'+e(x["origin"])+'</td><td>'+dt(x["created"])+'</td></tr>' for x in s.list(50,filter_status or None,offset,pid or None,q or None))
-        return render("任务",'<div class="align"><h1>任务</h1><a href="/">刷新</a></div>'+metrics+usage_line+('<div class="error">队列已暂停。可在设置中恢复。</div>' if settings["paused"] else '')+'<section><details><summary>新建任务</summary>'+submit+'</details></section><section><h2>任务记录</h2>'+filters+'<div class="scroll"><table><thead><tr><th>任务</th><th>状态</th><th>模型</th><th>来源</th><th>创建时间</th></tr></thead><tbody>'+ (rows or '<tr><td colspan="5" class="muted">暂无任务</td></tr>')+'</tbody></table></div><p><a href="/?'+e('q='+quote(q)+'&status='+quote(filter_status)+'&project='+quote(pid)+'&offset='+str(max(0,offset-50)))+'">上一页</a> · <a href="/?'+e('q='+quote(q)+'&status='+quote(filter_status)+'&project='+quote(pid)+'&offset='+str(offset+50))+'">下一页</a></p></section>')
+        return render("任务",'<div class="align"><h1>任务</h1><a href="/">刷新</a></div>'+metrics+usage_line+('<div class="error">队列已暂停。可在设置中恢复。</div>' if settings["paused"] else '')+('<div class="error">备份维护锁生效，任务暂不可提交或领取。</div>' if r["maintenance"] else '')+'<section><details><summary>新建任务</summary>'+submit+'</details></section><section><h2>任务记录</h2>'+filters+'<div class="scroll"><table><thead><tr><th>任务</th><th>状态</th><th>请求模型</th><th>来源</th><th>创建时间</th></tr></thead><tbody>'+ (rows or '<tr><td colspan="5" class="muted">暂无任务</td></tr>')+'</tbody></table></div><p><a href="/?'+e('q='+quote(q)+'&status='+quote(filter_status)+'&project='+quote(pid)+'&offset='+str(max(0,offset-50)))+'">上一页</a> · <a href="/?'+e('q='+quote(q)+'&status='+quote(filter_status)+'&project='+quote(pid)+'&offset='+str(offset+50))+'">下一页</a></p></section>')
     @mcp.custom_route("/task/{id}",methods=["GET"])
     async def detail(req):
         a=session(req)
@@ -130,10 +132,10 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False):
             verdict=select("verdict","验收结果",[("pending","待审查"),("accepted","通过"),("changes_requested","需修改")],t["review"])
             actions=form(a["csrf"],"/action",hidden("review",t["id"])+verdict+area("note","审查备注",t["review_note"]),"保存审查")
         if t["status"] in ("failed","cancelled","interrupted") and not (t["mode"]=="project" and t["base_commit"]):
-            actions+=form(a["csrf"],"/action",hidden("retry",t["id"]),"重新执行")
+            actions+=form(a["csrf"],"/action",hidden("retry",t["id"])+request_field(),"重新执行")
         if t["status"] in TERMINAL and (t["mode"]!="project" or (t["status"]=="succeeded" and t["delivery_commit"] and t["pr_url"])):
             checks=''.join('<label><input type="checkbox" name="artifacts" value="'+e(f["id"])+'" '+("checked" if t["mode"]!="project" else "")+'> '+e(f["name"])+'</label>' for f in t["artifacts"])
-            actions+='<details><summary>续接任务（新会话 / 原草稿 PR）</summary>'+form(a["csrf"],"/action",hidden("follow",t["id"])+area("instruction","追加要求",required=True)+checks,"提交续接")+'</details>'
+            actions+='<details><summary>续接任务（新会话 / 原草稿 PR）</summary>'+form(a["csrf"],"/action",hidden("follow",t["id"])+request_field()+area("instruction","追加要求",required=True)+checks,"提交续接")+'</details>'
         with s.db() as conn:raw=s._task(conn,t["id"])
         meta='<h2>执行参数</h2><pre>'+e(json.dumps(t["options"],ensure_ascii=False,indent=2))+'</pre><h2>任务要求</h2><pre>'+e(raw["instruction"])+'</pre>'
         if t["base_commit"]:
@@ -141,7 +143,10 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False):
         if t["delivery_commit"]:
             meta+='<p>交付分支 <code>'+e(t["delivery_branch"])+'</code> · 提交 <code>'+e(t["delivery_commit"][:12])+'</code></p>'
         if raw["handoff"]:meta+='<details><summary>上下文快照</summary><pre>'+e(raw["handoff"])+'</pre></details>'
-        if t["usage"]:meta+='<h2>CLI 已报告用量</h2><pre>'+e(json.dumps(t["usage"],ensure_ascii=False,indent=2))+'</pre>'
+        recorded=usage(t["usage"])
+        labels={"known":"完整","partial":"部分","unknown":"未知"}
+        meta+='<h2>CLI 已报告用量</h2><p>实际报告模型：'+e(", ".join(recorded.get("actual_models",[])) or "未知")+'；已报告积分 '+e(recorded.get("credits","未知"))+'（'+labels[recorded.get("credit_status","unknown")]+'）</p>'
+        if recorded:meta+='<details><summary>计量详情</summary><pre>'+e(json.dumps(recorded,ensure_ascii=False,indent=2))+'</pre></details>'
         else:meta+='<p class="muted">该任务尚无可验证的用量记录。</p>'
         if t["parent_id"]:meta+='<p><a href="/task/'+e(t["parent_id"])+'">查看前序任务</a></p>'
         pr='<p><a href="'+e(t["pr_url"])+'">打开 GitHub 草稿 PR</a></p>' if t["pr_url"].startswith("https://github.com/") else ""
@@ -171,7 +176,7 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False):
         if any(w["worker_version"]!=VERSION for w in r["workers"]):
             workers+='</p><p class="error">请核对 Hub 与 Worker 版本，升级时需同时重建两个服务。'
         refresh=catalog["refresh"]
-        body='<h1>执行器</h1><section><div class="align"><h2>WorkBuddy CLI</h2>'+('<span class="pill succeeded">在线</span>' if r["workers"] else '<span class="pill failed">离线</span>')+'</div><p>'+workers+'</p><p>在线表示 Worker 已连接。账号登录和积分状态需通过模型读取和实际调用核对。</p><details><summary>登录 / 重新登录</summary><pre>cd /opt/b2k-agent-hub\ndocker compose exec --user 10001:10001 -e HOME=/home/buddy worker env -u WORKER_TOKEN -u HUB_INTERNAL_URL codebuddy</pre><p>按 CLI 官方提示完成登录，再刷新模型。</p></details>'+form(a["csrf"],"/action",hidden("catalog"),"刷新账户模型（不发起推理）")+'<p class="muted">'+e(refresh.get("status","尚未刷新"))+' '+e(refresh.get("error",""))+' '+dt(refresh.get("finished"))+'</p>'+form(a["csrf"],"/action",hidden("test"),"提交最小调用测试（消耗积分）")+'</section>'
+        body='<h1>执行器</h1><section><div class="align"><h2>WorkBuddy CLI</h2>'+('<span class="pill succeeded">在线</span>' if r["workers"] else '<span class="pill failed">离线</span>')+'</div><p>'+workers+'</p><p>在线表示 Worker 已连接。账号登录和积分状态需通过模型读取和实际调用核对。</p><details><summary>登录 / 重新登录</summary><pre>cd /opt/b2k-agent-hub\ndocker compose exec --user 10001:10001 -e HOME=/home/buddy worker env -u WORKER_TOKEN -u HUB_INTERNAL_URL codebuddy</pre><p>按 CLI 官方提示完成登录，再刷新模型。</p></details>'+form(a["csrf"],"/action",hidden("catalog"),"刷新账户模型（不发起推理）")+'<p class="muted">'+e(refresh.get("status","尚未刷新"))+' '+e(refresh.get("error",""))+' '+dt(refresh.get("finished"))+'</p>'+form(a["csrf"],"/action",hidden("test")+request_field(),"提交最小调用测试（消耗积分）")+'</section>'
         checkboxes=''.join('<label><input name="enabled_models" type="checkbox" value="'+e(m["id"])+'" '+("checked" if m["id"] in st["enabled_models"] else "")+'><span>'+e(m["name"])+' <small>'+e(m["id"])+' · '+e(m.get("max_input","未知"))+' token · '+e(m.get("credits") or "倍率未报告")+' · '+e(", ".join(m.get("efforts",[])))+'</small></span></label>' for m in catalog["models"])
         defaults=[("","CLI 默认")]+[(m["id"],m["name"]+" · "+m["id"]) for m in catalog["models"]]
         body+='<section><h2>模型策略</h2><p>勾选可供任务使用的模型，并选择默认模型。启用白名单后拒绝未经授权的模型；Auto / Fast 等别名由 WorkBuddy 自行路由。</p>'+form(a["csrf"],"/action",hidden("models")+'<div class="model-list">'+(checkboxes or "尚未获取账户模型。")+'</div>'+select("model","默认模型",defaults,st["model"])+'<label><input name="model_policy" type="checkbox" '+("checked" if st["model_policy"] or not st["enabled_models"] else "")+'> 强制使用勾选模型</label>',"保存模型策略")+'</section>'
@@ -182,7 +187,10 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False):
         if not a:return RedirectResponse("/login",303)
         st=s.settings()
         body='<input type="hidden" name="do" value="settings">'+''.join(field(k,l,st[k],"number",True) for k,l in [("concurrency","并发上限（1–4）"),("daily_limit","每日任务数上限"),("timeout","单任务超时（秒）"),("log_retention_days","日志保留天数")])+exec_fields(st,inherit=False,include_model=False,allow_project=not setup)+'<label><input type="checkbox" name="paused" '+('checked' if st["paused"] else '')+'> 暂停领取新任务</label>'
-        return render("设置",'<h1>运行设置</h1><section>'+form(a["csrf"],"/action",body,"保存设置")+'</section><section><h2>会话</h2>'+form(a["csrf"],"/action",'<input type="hidden" name="do" value="logout">',"退出登录")+'</section>')
+        storage=s.storage_status()
+        stats=''.join('<li>'+e(k)+'：'+str(v["count"])+' 个，'+str(v["bytes"])+' B</li>' for k,v in storage["files"].items())
+        storage_line='<section><h2>存储</h2><p>SQLite（数据库及 WAL） '+str(storage["db_bytes"])+' B</p><ul>'+stats+'</ul><p>附件、事件和未解决的结果不会随日志自动删除，请定期私有归档。</p></section>'
+        return render("设置",'<h1>运行设置</h1><section>'+form(a["csrf"],"/action",body,"保存设置")+'</section>'+storage_line+'<section><h2>会话</h2>' +form(a["csrf"],"/action",'<input type="hidden" name="do" value="logout">',"退出登录")+'</section>')
     @mcp.custom_route("/connect",methods=["GET"])
     async def connect(req):
         a=session(req)
@@ -201,19 +209,19 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False):
             if setup and (op in ("project","check_project") or (op=="submit" and (f.get("mode")=="project" or f.get("project_id")))):
                 raise ValueError("HTTPS mode required for GitHub projects")
             if op=="submit":
-                t=s.submit(f["title"],f["instruction"],f["mode"],"web",project_id=f.get("project_id") or None,execution=read_exec(f))
+                t=s.submit(f["title"],f["instruction"],f["mode"],"web",project_id=f.get("project_id") or None,execution=read_exec(f),request_id=f.get("request_id") or None)
                 return RedirectResponse("/task/"+t["id"],303)
             if op=="catalog":s.catalog_request();return RedirectResponse("/executors",303)
             if op=="models":
                 s.configure(enabled_models=f.getlist("enabled_models"),model=f.get("model",""),model_policy="model_policy" in f)
                 return RedirectResponse("/executors",303)
             if op=="test":
-                t=s.submit("WorkBuddy 调用测试","仅回复 B2K_OK，不调用任何工具，不读取文件。","text","web",execution={"max_turns":1,"context_mode":"independent"})
+                t=s.submit("WorkBuddy 调用测试","仅回复 B2K_OK，不调用任何工具，不读取文件。","text","web",execution={"max_turns":1,"context_mode":"independent"},request_id=f.get("request_id") or None)
                 return RedirectResponse("/task/"+t["id"],303)
             if op=="retry":
-                t=s.retry(f["id"]);return RedirectResponse("/task/"+t["id"],303)
+                t=s.retry(f["id"],request_id=f.get("request_id") or None);return RedirectResponse("/task/"+t["id"],303)
             if op=="follow":
-                t=s.follow_up(f["id"],f["instruction"],"web",f.getlist("artifacts"));return RedirectResponse("/task/"+t["id"],303)
+                t=s.follow_up(f["id"],f["instruction"],"web",f.getlist("artifacts"),request_id=f.get("request_id") or None);return RedirectResponse("/task/"+t["id"],303)
             if op=="check_project":
                 await asyncio.to_thread(p.check,f["id"]);return RedirectResponse("/projects",303)
             if op=="cancel":s.cancel(f["id"]);return RedirectResponse("/task/"+f["id"],303)

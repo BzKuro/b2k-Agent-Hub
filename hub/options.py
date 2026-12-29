@@ -19,6 +19,12 @@ def validate(key, value):
         if value not in ("project","independent"): raise ValueError("Invalid context mode")
     else: raise ValueError("Unknown execution option")
     return value
+def window_size(value):
+    """Convert an explicit numeric window to tokens; symbolic choices are not sizes."""
+    if not isinstance(value, str): return None
+    m=re.fullmatch(r"([1-9][0-9]{0,7})([km]?)",value)
+    return int(m[1])*{"":1,"k":1024,"m":1048576}[m[2]] if m else None
+
 def options(settings,project=None,override=None):
     result={k:settings.get(k,v) for k,v in DEFAULTS.items()}
     for values in (project or {},override or {}):
@@ -29,14 +35,33 @@ def options(settings,project=None,override=None):
     if settings.get("model_policy") and (result["model"] not in allowed or result["model"] not in {x["id"] for x in settings.get("catalog",[])}): raise ValueError("Select an enabled model")
     selected=next((x for x in settings.get("catalog",[]) if x["id"]==result["model"]),None)
     if selected and result["effort"] and result["effort"] not in selected.get("efforts",[]): raise ValueError("Selected model does not advertise that effort")
+    # Explicit advertised numeric windows are authoritative. Absent or symbolic-only
+    # catalog values are not proof that a numeric choice is unsupported.
+    wanted=window_size(result["context_window"])
+    if selected and wanted is not None:
+        windows={n for w in selected.get("windows",[]) if (n:=window_size(w)) is not None}
+        if windows and wanted not in windows: raise ValueError("Selected model does not advertise that context window")
     return result
 def numeric(value):
     return type(value) in (int,float) and 0<=value<=10**15 and math.isfinite(value)
+COUNTERS=("credits","input_tokens","output_tokens","cache_read_input_tokens","cache_creation_input_tokens")
+CREDIT_STATUSES=("known","partial","unknown")
 def usage(value):
     if not isinstance(value,dict):return {}
-    # Only numeric counters and explicitly reported model identifiers; no raw CLI payloads.
-    out={k:v for k,v in value.items() if k in ("credits","input_tokens","output_tokens","cache_read_input_tokens","cache_creation_input_tokens") and numeric(v)}
-    if out:out["source"]="cli"
+    # Strict allow-list: never retain raw CLI stage data or arbitrary strings.
+    out={k:v for k,v in value.items() if k in COUNTERS and numeric(v)}
+    status=value.get("credit_status")
+    if status not in CREDIT_STATUSES:
+        status="known" if "credits" in out else "unknown"
+    if "credits" not in out: status="unknown"
+    if status=="unknown":out.pop("credits",None)
+    models=value.get("actual_models")
+    if isinstance(models,list):
+        clean=list(dict.fromkeys(m for m in models if isinstance(m,str) and MODEL.fullmatch(m)))[:64]
+        if clean:out["actual_models"]=clean
+    if out or value.get("credit_status") in CREDIT_STATUSES:
+        out["credit_status"]=status
+        out["source"]="cli"
     return out
 def clean_catalog(items):
     if not isinstance(items,list) or len(items)>200:raise ValueError("Invalid model catalog")
@@ -49,8 +74,9 @@ def clean_catalog(items):
             raise ValueError("Invalid model capabilities")
         v={"id":x["id"],"name":str(x.get("name") or x["id"])[:100],"efforts":[a for a in EFFORTS if a in (efforts or [])]}
         if numeric(x.get("max_input")):v["max_input"]=int(x["max_input"])
-        v["credits"]=str(x.get("credits") or "")[:60]
-        v["windows"]=[str(w)[:20] for w in (windows or [])[:20]]
+        v["credits"]=str(x["credits"] if x.get("credits") is not None else "")[:60]
+        v["windows"]=[str(w)[:20] for w in (windows or [])[:20] if isinstance(w,str) or type(w) is int]
         out.append(v)
     if not out:raise ValueError("No models returned")
     return out
+

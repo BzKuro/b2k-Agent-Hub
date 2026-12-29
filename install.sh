@@ -102,7 +102,7 @@ WORKER_SLOTS=1
 HUB_MEMORY=256m
 WORKER_MEMORY=896m
 WORKSPACE_SIZE=192m
-CODEBUDDY_VERSION=latest
+CODEBUDDY_VERSION=2.192.0
 HINDSIGHT_MCP_URL=
 HINDSIGHT_TOKEN=
 ENV
@@ -121,11 +121,29 @@ elif [[ "$MODE" != "$OLD_MODE" || "$URL" != "$OLD_URL" || -n "$REQUEST" || -z "$
   mv "$newenv" .env
   trap - EXIT
 fi
+# Older installers wrote "latest" automatically. Pin that legacy default on
+# upgrade; a caller can still explicitly select a different release/tag.
+cli_override=${CODEBUDDY_VERSION:-}
+cli_version=${cli_override:-$(get_env CODEBUDDY_VERSION)}
+if [[ -z "$cli_override" && ( -z "$cli_version" || "$cli_version" == latest ) ]]; then
+  cli_version=2.192.0
+fi
+[[ "$cli_version" =~ ^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$ ]] || fail "Invalid CODEBUDDY_VERSION"
+if [[ "$(get_env CODEBUDDY_VERSION)" != "$cli_version" ]]; then
+  newenv=$(mktemp .env.XXXXXX)
+  trap 'rm -f -- "$newenv"' EXIT
+  awk -F= '$1 != "CODEBUDDY_VERSION"' .env > "$newenv"
+  printf 'CODEBUDDY_VERSION=%s\n' "$cli_version" >> "$newenv"
+  mv "$newenv" .env
+  trap - EXIT
+fi
+unset CODEBUDDY_VERSION
 chmod 600 .env
-mkdir -p data/{hub,worker}
+mkdir -p data/{hub,worker,outbox}
 chown 10000:10000 data/hub
 chown 10001:10001 data/worker
-chmod 700 data/hub data/worker
+chown 0:0 data/outbox
+chmod 700 data/hub data/worker data/outbox
 # Compose prefers shell variables over .env: use the recorded settings.
 if [[ "$MODE" == setup ]]; then echo "$EXTRA" >&2; fi
 unset HUB_BASE_URL HUB_MODE HUB_BIND HUB_PORT ADMIN_PASSWORD WORKER_TOKEN
