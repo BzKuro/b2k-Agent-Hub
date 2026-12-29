@@ -7,12 +7,14 @@ from zoneinfo import ZoneInfo
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 from starlette.datastructures import FormData
 from starlette.exceptions import HTTPException
-from starlette.requests import Request, ClientDisconnect
+from starlette.requests import Request
 from python_multipart.multipart import MultipartParser, MultipartState, parse_options_header
 from . import VERSION
 from .auth import hash_key,equal
+from .dispatch import offload
 from .store import now, TERMINAL
 from .options import EFFORTS,usage
+from .uploads import bounded_body
 
 CSS="""*{box-sizing:border-box}body{margin:0;background:#f4f6f9;color:#182538;font:14px/1.6 system-ui,-apple-system,'Microsoft YaHei',sans-serif}header{background:#152338;color:#fff;padding:17px max(22px,calc((100vw - 1100px)/2));display:flex;align-items:center;gap:28px;flex-wrap:wrap}header strong{font-size:18px;letter-spacing:.2px}header a{color:#c9d5e5;text-decoration:none}header a:hover{color:white}main{max-width:1100px;margin:32px auto;padding:0 20px}h1{font-size:26px;margin:0 0 19px}h2{font-size:17px;margin:0 0 16px}section{background:white;border:1px solid #dce2eb;border-radius:9px;padding:21px;margin-bottom:18px}label{display:block;color:#44556b;font-weight:600;margin:12px 0 4px}input,textarea,select{width:100%;border:1px solid #cdd6e1;background:#fff;border-radius:5px;padding:9px;font:inherit;color:inherit}textarea{min-height:100px}input[type=checkbox]{width:auto}button{background:#263e61;color:white;border:0;border-radius:5px;padding:9px 15px;font:inherit;cursor:pointer;margin-top:12px}button:hover{background:#142d4f}a{color:#305e9b}table{width:100%;border-collapse:collapse}th,td{text-align:left;border-bottom:1px solid #e7ebf1;padding:12px 8px;vertical-align:top}th{color:#52647c;font-size:13px}tr:last-child td{border-bottom:0}.scroll{overflow:auto}.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:18px}.metric{border:1px solid #dce2eb;background:white;border-radius:8px;padding:16px}.metric b{display:block;font-size:25px;line-height:1.2;margin-top:6px}.muted,small{color:#65768d}.pill{padding:3px 8px;border-radius:4px;background:#e8eef5;white-space:nowrap}.succeeded{background:#dcefe5;color:#22623e}.failed,.interrupted{background:#fae5e3;color:#9b332e}.running,.publishing{background:#dfe9fb;color:#245aa1}.grid{display:grid;grid-template-columns:1fr 1fr;gap:18px}.error{color:#a22828;background:#fce9e8;padding:12px;margin-bottom:16px;border-radius:6px}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f2f5fa;padding:14px;border-radius:5px}details{margin:12px 0}.login{max-width:440px;margin:10vh auto}form.inline{display:inline}form.inline button{margin:0}.align{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px}footer{color:#65768d;font-size:12px;padding:10px 0 25px}@media(max-width:700px){.grid{grid-template-columns:1fr}header{gap:13px}main{margin:20px auto}section{padding:15px}th,td{min-width:80px}}"""
 CSS += """body{background:#f4f6f8;color:#202b39}header{background:#fff;color:#202b39;border-right:1px solid #dce2eb}header a{color:#43536b;padding:10px 12px;border-radius:5px}header a:hover,header a:focus-visible{background:#edf2f7;color:#215f91}header strong{font-size:17px}h1{font-size:24px;letter-spacing:-.4px}section{border-radius:7px;padding:20px}button{background:#215f91}button:hover{background:#17476e}a{color:#215f91}input:focus,textarea:focus,select:focus,button:focus-visible,a:focus-visible{outline:2px solid #839ec5;outline-offset:2px}summary{cursor:pointer;font-weight:600}.actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.options{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 18px}.model-list label{margin:0;padding:9px 0;border-bottom:1px solid #edf0f3;display:flex;gap:9px;align-items:flex-start}.model-list small{display:block;font-weight:400}.model-list input{margin-top:5px}label input:not([type=checkbox]),label textarea,label select{display:block;margin-top:4px;font-weight:400}.filters{display:flex;align-items:end;gap:10px;flex-wrap:wrap}.filters>*{flex:1;min-width:125px}.filters button{flex:0;min-width:70px}.metric b{font-size:24px}.metric{border-radius:7px}td{overflow-wrap:anywhere}.login{max-width:440px;margin:8vh auto}footer{padding-top:15px}.auth header{position:static;width:auto;flex-direction:row}.auth main{margin:auto;max-width:600px}.auth .login{margin:8vh auto}@media(min-width:900px){body:not(.auth) header{position:fixed;left:0;top:0;bottom:0;width:184px;padding:26px 14px;flex-direction:column;align-items:stretch;gap:6px;flex-wrap:nowrap}body:not(.auth) header strong{margin:0 6px 18px}body:not(.auth) main{margin:28px 30px 0 214px;max-width:1250px}}@media(max-width:899px){header{padding:12px 16px;gap:4px}header strong{width:100%;margin-bottom:3px}header a{padding:6px 9px}main{margin:20px auto}}@media(max-width:600px){.options{grid-template-columns:1fr}.metrics{grid-template-columns:1fr 1fr}.filters>*{min-width:110px}section{padding:14px}}"""
@@ -67,23 +69,7 @@ FORM_FIELDS=256  # up to 200 selected models plus the ordinary settings fields
 
 async def bounded_form(req,limit):
     """Cap the aggregate request before any form parsing (including chunked HTTP)."""
-    lengths=req.headers.getlist("content-length")
-    declared=None
-    if lengths:
-        value=lengths[0]
-        if (len(lengths)!=1 or not value.isascii() or not value.isdecimal()
-                or len(value)>20 or req.headers.get("transfer-encoding")):
-            raise HTTPException(400,"Invalid Content-Length")
-        declared=int(value)
-        if declared>limit:raise HTTPException(413,"Form too large")
-    data=bytearray()
-    try:
-        async for chunk in req.stream():
-            if len(chunk)>limit-len(data):raise HTTPException(413,"Form too large")
-            data.extend(chunk)
-    except ClientDisconnect as exc:raise HTTPException(400,"Incomplete form") from exc
-    if declared is not None and len(data)!=declared:
-        raise HTTPException(400,"Content-Length mismatch")
+    data=await bounded_body(req,limit,"Form")
     content_type=req.headers.get("content-type","")
     kind=content_type.split(";",1)[0].strip().lower()
     if not data and kind!="multipart/form-data":return FormData()
@@ -153,7 +139,8 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False):
         f=await bounded_form(req,AUTH_FORM_LIMIT)
         if not allowed():return login_page("登录尝试过多，请等待 60 秒后重试。",429)
         if not equal(f.get("password"),oauth.password):return login_page("管理员密码不正确。",401)
-        token=secrets.token_urlsafe(32);s.auth_put("admin",hash_key(token),{"csrf":secrets.token_urlsafe(32),"origin":base},now()+86400)
+        token=secrets.token_urlsafe(32)
+        await asyncio.to_thread(s.auth_put,"admin",hash_key(token),{"csrf":secrets.token_urlsafe(32),"origin":base},now()+86400)
         r=RedirectResponse("/",303);r.set_cookie("b2k_session",token,max_age=86400,httponly=True,secure=not dev,samesite="strict");return r
     @mcp.custom_route("/oauth/approve",methods=["GET","POST"])
     async def approve(req):
@@ -168,14 +155,15 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False):
                 redirect=await oauth.approve(request_id,f.get("password"))
                 if redirect:return approval_complete(redirect)
                 message="管理员密码不正确或授权请求失效。";httpcode=401
-        state=oauth.approval_status(request_id)
+        state=await asyncio.to_thread(oauth.approval_status,request_id)
         if state=="expired":return render("授权","<section><h1>授权请求已过期</h1><p>请返回 ChatGPT 重新发起连接。</p></section>",False,400)
         if state=="completed":return render("授权","<section><h1>授权码已被客户端使用</h1><p>请返回 ChatGPT 完成工具扫描，若连接仍失败，请重新发起连接。</p></section>",False)
         notice='<div class="error">'+e(message)+'</div>' if message else ''
         if state=="approved":notice+='<p>此前已确认授权。如果返回客户端失败，可再输入密码重试回跳。</p>'
         return render("授权",'<div class="login"><section><h1>授权 MCP 客户端</h1>'+notice+'<p>授权后，该客户端可提交任务、读取成果及操作已登记的项目。不会获得宿主机权限。</p><form method="post" action="/oauth/approve"><input type="hidden" name="request" value="'+e(request_id)+'">'+field("password","管理员密码",kind="password",required=True)+'<button>确认授权</button></form></section></div>',False,httpcode)
     @mcp.custom_route("/",methods=["GET"])
-    async def dashboard(req):
+    @offload
+    def dashboard(req):
         a=session(req)
         if not a:return RedirectResponse("/login",303)
         r=s.status();c=r["counts"];settings=s.settings()
@@ -194,7 +182,8 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False):
         rows=''.join('<tr><td><a href="/task/'+e(x["id"])+'">'+e(x["title"])+'</a></td><td>'+status(x["status"])+'</td><td>'+e(x["options"].get("model") or "CLI 默认")+'</td><td>'+e(x["origin"])+'</td><td>'+dt(x["created"])+'</td></tr>' for x in s.list(50,filter_status or None,offset,pid or None,q or None))
         return render("任务",'<div class="align"><h1>任务</h1><a href="/">刷新</a></div>'+metrics+usage_line+('<div class="error">队列已暂停。可在设置中恢复。</div>' if settings["paused"] else '')+('<div class="error">备份维护锁生效，任务暂不可提交或领取。</div>' if r["maintenance"] else '')+'<section><details><summary>新建任务</summary>'+submit+'</details></section><section><h2>任务记录</h2>'+filters+'<div class="scroll"><table><thead><tr><th>任务</th><th>状态</th><th>请求模型</th><th>来源</th><th>创建时间</th></tr></thead><tbody>'+ (rows or '<tr><td colspan="5" class="muted">暂无任务</td></tr>')+'</tbody></table></div><p><a href="/?'+e('q='+quote(q)+'&status='+quote(filter_status)+'&project='+quote(pid)+'&offset='+str(max(0,offset-50)))+'">上一页</a> · <a href="/?'+e('q='+quote(q)+'&status='+quote(filter_status)+'&project='+quote(pid)+'&offset='+str(offset+50))+'">下一页</a></p></section>')
     @mcp.custom_route("/task/{id}",methods=["GET"])
-    async def detail(req):
+    @offload
+    def detail(req):
         a=session(req)
         if not a:return RedirectResponse("/login",303)
         try:t=s.get(req.path_params["id"],req.query_params.get("log")=="1")
@@ -228,13 +217,15 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False):
         pr='<p><a href="'+e(t["pr_url"])+'">打开 GitHub 草稿 PR</a></p>' if t["pr_url"].startswith("https://github.com/") else ""
         return render(t["title"],'<p><a href="/">返回任务</a></p><h1>'+e(t["title"])+'</h1><section>'+status(t["status"])+' <span class="muted">'+dt(t["created"])+'</span>'+pr+meta+'<h2>执行结果</h2><pre>'+e(t["summary"] or "暂无结果")+'</pre>'+('<div class="error">'+e(t["error"])+'</div>' if t["error"] else '')+'<h2>成果文件</h2><ul>'+fs+'</ul>'+actions+('<details open><summary>执行日志</summary><pre>'+e(t.get('log',''))+'</pre></details>' if 'log' in t else '<p><a href="?log=1">按需查看日志</a></p>')+'</section>')
     @mcp.custom_route("/artifact/{id}",methods=["GET"])
-    async def download(req):
+    @offload
+    def download(req):
         if not session(req):return RedirectResponse("/login",303)
         try:r=s.artifact(req.path_params["id"])
         except ValueError:return Response("Not found",404)
         return Response(r["data"],media_type="application/octet-stream",headers={"Content-Disposition":"attachment; filename*=UTF-8''"+quote(r["name"].split("/")[-1],safe=""),"X-Content-Type-Options":"nosniff","Cache-Control":"no-store"})
     @mcp.custom_route("/projects",methods=["GET"])
-    async def projects(req):
+    @offload
+    def projects(req):
         a=session(req)
         if not a:return RedirectResponse("/login",303)
         def edit(x):
@@ -242,7 +233,8 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False):
             return form(a["csrf"],"/action",b,"保存项目")
         return render("项目",'<h1>授权项目</h1><section><p>在 GitHub 创建 fine-grained PAT，限定单个仓库，Contents 和 Pull requests 设为 Read and write；Metadata 至少只读。令牌仅保存在 Hub，不发送给 WorkBuddy。Hindsight 只填项目库 ID。</p><details><summary>添加项目</summary>'+edit({})+'</details></section>'+''.join('<section><details><summary>'+e(x["name"])+' · '+e(x["repo"])+' · '+('启用' if x['enabled'] else '停用')+'</summary>'+edit(x)+'</details><p class="muted">'+e(x['last_check'].get('message','尚未检查'))+'</p>'+form(a['csrf'],'/action',hidden('check_project',x['id']),'检查仓库授权')+'</section>' for x in p.list()))
     @mcp.custom_route("/executors",methods=["GET"])
-    async def executors(req):
+    @offload
+    def executors(req):
         a=session(req)
         if not a:return RedirectResponse("/login",303)
         r=s.status();st=s.settings();catalog=s.catalog_status()
@@ -268,7 +260,8 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False):
         body+='<section><h2>模型策略</h2>'+warning+'<p>启用白名单后只能使用勾选的模型。Auto 和 Fast 由 WorkBuddy 选择实际模型。</p>'+form(a["csrf"],"/action",fields,"保存模型策略")+'</section>'
         return render("执行器",body)
     @mcp.custom_route("/settings",methods=["GET"])
-    async def settings(req):
+    @offload
+    def settings(req):
         a=session(req)
         if not a:return RedirectResponse("/login",303)
         st=s.settings()
@@ -278,7 +271,8 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False):
         storage_line='<section><h2>存储</h2><p>SQLite（数据库及 WAL） '+str(storage["db_bytes"])+' B</p><ul>'+stats+'</ul><p>附件、事件和未解决的结果不会随日志自动删除，请定期私有归档。</p></section>'
         return render("设置",'<h1>运行设置</h1><section>'+form(a["csrf"],"/action",body,"保存设置")+'</section>'+storage_line+'<section><h2>会话</h2>' +form(a["csrf"],"/action",'<input type="hidden" name="do" value="logout">',"退出登录")+'</section>')
     @mcp.custom_route("/connect",methods=["GET"])
-    async def connect(req):
+    @offload
+    def connect(req):
         a=session(req)
         if not a:return RedirectResponse("/login",303)
         if setup:return render("连接",'<h1>MCP 接入</h1><section><h2>暂未启用</h2><p>当前可以正常测试 WorkBuddy。准备好 HTTPS 域名后，在安装目录执行：</p><pre>bash install.sh --https</pre><p>任务和 WorkBuddy 登录目录保留；管理员密码将重新生成。</p></section>')
@@ -286,11 +280,15 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False):
         return render("连接",'<h1>MCP 接入</h1><section><h2>Streamable HTTP</h2><pre>'+e(base+'/mcp')+'</pre><p>在支持自定义 MCP 的客户端添加此地址，按 OAuth 提示输入管理员密码授权。</p><p>Worker 登录与真实积分验收见 GitHub README。积分余额不由本服务估算。</p></section><section><h2>已注册 MCP 客户端</h2><p>撤销后，该客户端需要重新连接；已提交任务不会被取消。</p><div class="scroll"><table><thead><tr><th>客户端</th><th>有效刷新令牌</th><th>操作</th></tr></thead><tbody>'+(clients or '<tr><td colspan="3">暂无客户端</td></tr>')+'</tbody></table></div></section>')
     @mcp.custom_route("/action",methods=["POST"])
     async def action(req):
-        a=session(req)
+        a=await asyncio.to_thread(session,req)
         if not a:return RedirectResponse("/login",303)
         if req.headers.get("origin",base)!=base:return render("拒绝","<section>无效请求。</section>",True,403)
         f=await bounded_form(req,ACTION_FORM_LIMIT)
         if not csrf(req,f,a):return render("拒绝","<section>无效请求。</section>",True,403)
+        return await apply_action(req,f)
+
+    @offload
+    def apply_action(req,f):
         try:
             op=f.get("do")
             if setup and (op in ("project","check_project") or (op=="submit" and (f.get("mode")=="project" or f.get("project_id")))):
@@ -312,7 +310,7 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False):
             if op=="follow":
                 t=s.follow_up(f["id"],f["instruction"],"web",f.getlist("artifacts"),request_id=f.get("request_id") or None);return RedirectResponse("/task/"+t["id"],303)
             if op=="check_project":
-                await asyncio.to_thread(p.check,f["id"]);return RedirectResponse("/projects",303)
+                p.check(f["id"]);return RedirectResponse("/projects",303)
             if op=="cancel":s.cancel(f["id"]);return RedirectResponse("/task/"+f["id"],303)
             if op=="review":
                 if f.get("verdict")=="pending":raise ValueError("请选择通过或需修改。")
