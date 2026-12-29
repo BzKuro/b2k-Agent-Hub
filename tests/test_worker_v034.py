@@ -122,6 +122,70 @@ for i in range(32):
             self.assertEqual(problem, error if first else "collector timed out")
             self.assertEqual(output, {"artifacts": {"report": "b2s="}, "changes": []})
 
+    def source_archive(self, eol, *, raw=False, partial=False):
+        # Apply the review patch to the actual source index, never a baseline
+        # reconstructed by staging the archive a second time.
+        repo = self.root / "source"
+        repo.mkdir()
+        runner.git(repo, "init", "-q")
+        for name in ("edit.txt", "untouched.txt"):
+            (repo / name).write_bytes(b"old\r\n" if raw else b"old\n")
+        runner.git(repo, "add", "-A")
+        attrs = f"*.txt text eol={eol}\n"
+        if partial:
+            attrs += "hidden export-ignore\n"
+            (repo / "hidden").write_text("excluded from snapshots")
+            runner.git(repo, "add", "hidden")
+        (repo / ".gitattributes").write_text(attrs)
+        runner.git(repo, "add", ".gitattributes")
+        runner.git(repo, "commit", "-qm", "original")
+        archive = runner.git(repo, "archive", "--format=tar.gz", "--prefix=source/", "HEAD")
+        self.task["project"].update(archive=base64.b64encode(archive).decode(),
+                                    tree=runner.git(repo, "write-tree").decode().strip())
+        return repo
+
+    def test_original_crlf_blobs_predate_lf_attributes(self):
+        repo = self.source_archive("lf", raw=True)
+        self.assertEqual(runner.git(repo, "show", "HEAD:edit.txt"), b"old\r\n")
+        for new in (b"old\n", b"new\r\n"):
+            with self.subTest(new=new):
+                cli = OfflineCLI(f"""from pathlib import Path
+import subprocess
+Path('edit.txt').write_bytes({new!r})
+subprocess.run(["git", "add", "--renormalize", "."], check=True)
+""")
+                result = runner.run_task(self.task, lambda: False, cli)
+                self.assertEqual(result["status"], "succeeded", result["error"])
+                self.assertEqual([f["path"] for f in result["changes"]], ["edit.txt"])
+                review = self.root / "review.patch"
+                review.write_bytes(base64.b64decode(result["artifacts"]["repo-review.patch"]))
+                runner.git(repo, "read-tree", "HEAD")
+                runner.git(repo, "apply", "--cached", str(review))
+                expected = new.replace(b"\r\n", b"\n")
+                self.assertEqual(runner.git(repo, "show", ":edit.txt"), expected)
+                self.assertEqual(base64.b64decode(result["changes"][0]["base64"]), expected)
+                self.assertEqual(runner.git(repo, "show", ":untouched.txt"), b"old\r\n")
+
+    def test_crlf_archive_with_lf_source_blobs(self):
+        repo = self.source_archive("crlf")
+        cli = OfflineCLI(r"from pathlib import Path; Path('edit.txt').write_bytes(b'new\r\n')")
+        result = runner.run_task(self.task, lambda: False, cli)
+        self.assertEqual(result["status"], "succeeded", result["error"])
+        self.assertEqual([f["path"] for f in result["changes"]], ["edit.txt"])
+        review = self.root / "review.patch"
+        review.write_bytes(base64.b64decode(result["artifacts"]["repo-review.patch"]))
+        runner.git(repo, "apply", "--cached", str(review))
+        self.assertEqual(runner.git(repo, "show", ":edit.txt"), b"new\n")
+
+    def test_partial_archive_keeps_changes_but_omits_unverified_patch(self):
+        self.source_archive("crlf", partial=True)
+        cli = OfflineCLI(r"from pathlib import Path; Path('edit.txt').write_bytes(b'new\r\n')")
+        result = runner.run_task(self.task, lambda: False, cli)
+        self.assertEqual(result["status"], "succeeded", result["error"])
+        self.assertEqual([f["path"] for f in result["changes"]], ["edit.txt"])
+        self.assertEqual(base64.b64decode(result["changes"][0]["base64"]), b"new\n")
+        self.assertNotIn("repo-review.patch", result["artifacts"])
+
     def test_patch_applies_to_exact_published_binary_text_and_modes(self):
         task = self.deliver(r"""
 from pathlib import Path
