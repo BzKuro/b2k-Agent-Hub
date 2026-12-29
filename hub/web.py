@@ -8,6 +8,7 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 from starlette.datastructures import FormData
 from starlette.exceptions import HTTPException
 from starlette.requests import Request, ClientDisconnect
+from python_multipart.multipart import MultipartParser, MultipartState, parse_options_header
 from . import VERSION
 from .auth import hash_key,equal
 from .store import now, TERMINAL
@@ -83,8 +84,9 @@ async def bounded_form(req,limit):
     except ClientDisconnect as exc:raise HTTPException(400,"Incomplete form") from exc
     if declared is not None and len(data)!=declared:
         raise HTTPException(400,"Content-Length mismatch")
-    if not data:return FormData()
-    kind=req.headers.get("content-type","").split(";",1)[0].strip().lower()
+    content_type=req.headers.get("content-type","")
+    kind=content_type.split(";",1)[0].strip().lower()
+    if not data and kind!="multipart/form-data":return FormData()
     if kind=="application/x-www-form-urlencoded":
         try:
             text=data.decode("utf-8")
@@ -94,9 +96,35 @@ async def bounded_form(req,limit):
         except (ValueError,UnicodeError) as exc:
             raise HTTPException(400,"Malformed form") from exc
     if kind=="multipart/form-data":
-        # Preserve text-only multipart forms without exposing any upload path.
-        async def receive():return {"type":"http.request","body":bytes(data),"more_body":False}
+        # Preserve ordinary text-only multipart forms. The pinned parser's
+        # finalize() does not itself require END, and ignores everything after
+        # the first close boundary; do not authenticate with a partial form.
+        payload=bytes(data)
         try:
+            options=parse_options_header(content_type)[1]
+            boundary=options.get(b"boundary",b"")
+            if options.get(b"charset",b"utf-8").lower() not in (b"utf-8",b"utf8"):
+                raise ValueError("Text forms require UTF-8")
+            payload.decode("utf-8")  # no silent Latin-1 fallback for text fields
+            if not 1<=len(boundary)<=70 or b"\r" in boundary or b"\n" in boundary:
+                raise ValueError("Invalid multipart boundary")
+            close=b"--"+boundary+b"--"
+            marker=b"\r\n"+close
+            start=0 if payload.startswith(close) else payload.find(marker)
+            end=len(close) if payload.startswith(close) else start+len(marker)
+            if start<0 or payload[end:] not in (b"",b"\r\n"):
+                raise ValueError("Missing closing boundary or unexpected trailing data")
+            ended=False
+            def on_end():
+                nonlocal ended
+                ended=True
+            validator=MultipartParser(boundary,{"on_end":on_end},max_size=limit)
+            if validator.write(payload)!=len(payload):
+                raise ValueError("Incomplete multipart data")
+            validator.finalize()
+            if not ended or validator.state!=MultipartState.END:
+                raise ValueError("Incomplete multipart form")
+            async def receive():return {"type":"http.request","body":payload,"more_body":False}
             return await Request(req.scope,receive).form(max_files=0,max_fields=FORM_FIELDS,max_part_size=limit)
         except (ValueError,TypeError) as exc:
             raise HTTPException(400,"Malformed form") from exc

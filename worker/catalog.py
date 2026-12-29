@@ -1,10 +1,13 @@
 """One-shot ACP account capability discovery, without inference."""
 import json, subprocess, select, os, time, tempfile, pathlib
+from contextlib import nullcontext
 from hub import VERSION
-def discover(root, env, user_args, owned, kill):
+def discover(root, env, user_args, owned, kill, launch_guard=None):
     with tempfile.TemporaryDirectory(prefix="catalog-",dir=root) as dirname, tempfile.TemporaryFile() as err:
         path=pathlib.Path(dirname);owned(path)
-        proc=subprocess.Popen(["codebuddy","--acp"],cwd=path,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=err,start_new_session=True,**user_args)
+        with (launch_guard() if launch_guard else nullcontext("")) as blocked:
+            if blocked:raise RuntimeError("Worker halted before model discovery: "+blocked)
+            proc=subprocess.Popen(["codebuddy","--acp"],cwd=path,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=err,start_new_session=True,**user_args)
         buf=bytearray();deadline=time.monotonic()+45
         def rpc(i, method, params):
             proc.stdin.write((json.dumps({"jsonrpc":"2.0","id":i,"method":method,"params":params})+"\n").encode());proc.stdin.flush()
