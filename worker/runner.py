@@ -1,5 +1,5 @@
 """Unprivileged CLI execution. The supervisor alone holds a Hub worker token."""
-import base64, io, json, os, pathlib, re, shutil, signal, subprocess, tarfile, tempfile, time, sys, threading
+import base64, errno, io, json, os, pathlib, re, shutil, signal, subprocess, tarfile, tempfile, time, sys, threading
 from concurrent.futures import ThreadPoolExecutor
 from urllib.request import Request, urlopen
 from typing import Protocol
@@ -158,11 +158,12 @@ def kill(proc):
             except subprocess.TimeoutExpired:pass
     proc.wait()
 
-def run_task(task,heartbeat,executor=None,persist=None):
-    root=pathlib.Path(tempfile.mkdtemp(prefix="job-",dir=ROOT))
+def run_task(task,heartbeat,executor=None,persist=None,workspace_failed=None):
+    root=None
     output={"status":"failed","summary":"","error":"","artifacts":{},"changes":[],"log":"","session_id":"","pause":False}
     proc=None
     try:
+        root=pathlib.Path(tempfile.mkdtemp(prefix="job-",dir=ROOT))
         ins,out,repo=[root/x for x in ("inputs","out","workspace")]
         for p in (ins,out,repo):p.mkdir()
         for f in task.get("files",[]):put(ins,f["name"],base64.b64decode(f["base64"],validate=True))
@@ -246,11 +247,21 @@ def run_task(task,heartbeat,executor=None,persist=None):
             output.update(json.loads(result.stdout))
     except Exception as e:
         output["status"]="failed";output["error"]=str(e)[:500]
-        if isinstance(e,FileNotFoundError):output["pause"]=True
+        storage_error=isinstance(e,OSError) and (
+            e.errno in (errno.ENOSPC,errno.EDQUOT,errno.EROFS) or
+            (proc is None and e.errno in (errno.EACCES,errno.EPERM)))
+        if root is None or storage_error:
+            # Nothing may be launched/reclaimed repeatedly against an unhealthy
+            # workspace. Persist the failure even if mkdir itself never succeeded.
+            label="Workspace initialization failed" if root is None else "Workspace storage failed"
+            output["error"]=label+" ("+type(e).__name__+(f", errno {e.errno}" if isinstance(e,OSError) and e.errno is not None else "")+")"
+            output["pause"]=True
+            if workspace_failed is not None:workspace_failed()
+        elif isinstance(e,FileNotFoundError):output["pause"]=True
     finally:
         if proc is not None and proc.poll() is None:kill(proc)
         if persist is not None:persist(output)
-        shutil.rmtree(root,ignore_errors=True)
+        if root is not None:shutil.rmtree(root,ignore_errors=True)
     return output
 
 def main():
@@ -259,7 +270,14 @@ def main():
     ROOT.mkdir(parents=True,exist_ok=True);HOME.mkdir(parents=True,exist_ok=True)
     if os.geteuid()==0:os.chown(HOME,RUN_UID,RUN_GID)
     slots=max(1,min(4,int(os.getenv("WORKER_SLOTS","1"))))
-    outbox=Outbox(os.getenv("OUTBOX_DIR","/outbox"));fatal=threading.Event()
+    outbox=Outbox(os.getenv("OUTBOX_DIR","/outbox"));fatal=threading.Event();workspace_unhealthy=threading.Event()
+    def halt_reason():
+        if fatal.is_set():return "落盘失败，已停止领取"
+        if workspace_unhealthy.is_set():return "工作区不可用，已停止领取；修复后重启 Worker"
+        return ""
+    def outbox_info():
+        try:return outbox.info()
+        except OSError:return "回传目录状态不可读取"
     def api(action,body):
         request=Request(url+"/worker/"+action,json.dumps(body).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
         with urlopen(request,timeout=720 if action=="finish" else 120 if action=="claim" else 10) as r:return json.load(r)
@@ -272,17 +290,25 @@ def main():
             api("observe",{"worker":wid,"version":version,"worker_version":VERSION,"info":info})
         while True:
             try:
+                # A failed outbox save has no durability guarantee. Preserve its
+                # state for inspection rather than sending an uncertain record.
                 if fatal.is_set():
-                    observe("落盘失败，已停止领取 · "+outbox.info())
+                    observe(halt_reason()+" · "+outbox_info())
                     time.sleep(15);continue
+                # Workspace-only failures still allow confirmed durable results
+                # to be reconciled before stopping new work.
                 if not outbox.reconcile(api):
-                    observe("等待回传 · "+outbox.info());time.sleep(5);continue
+                    observe("等待回传 · "+(halt_reason()+" · " if halt_reason() else "")+outbox_info());time.sleep(5);continue
+                if halt_reason():
+                    observe(halt_reason()+" · "+outbox_info())
+                    time.sleep(15);continue
                 with outbox.reserve() as available:
+                    if halt_reason():continue
                     if not available:
                         print("Result outbox capacity reached; inspect private data/outbox before resuming",flush=True)
-                        observe("回传目录已满，已停止领取 · "+outbox.info())
+                        observe("回传目录已满，已停止领取 · "+outbox_info())
                         time.sleep(15);continue
-                    response=api("claim",{"worker":wid,"version":version,"worker_version":VERSION,"info":outbox.info()})
+                    response=api("claim",{"worker":wid,"version":version,"worker_version":VERSION,"info":outbox_info()})
                     if response.get("maintenance"):
                         from worker.catalog import discover
                         job=response["maintenance"];items=[];error=""
@@ -302,11 +328,11 @@ def main():
                             raise
                     # Persist before deleting the workspace; reconciliation never
                     # calls run_task again, not even if acknowledgement was lost.
-                    run_task(task,lambda:api("heartbeat",args)["cancel"],persist=persist)
+                    run_task(task,lambda:api("heartbeat",args)["cancel"],persist=persist,workspace_failed=workspace_unhealthy.set)
                 outbox.reconcile(api,preferred=task["id"])
             except Exception as e:
                 print("Worker connection or delivery error:",type(e).__name__,flush=True)
-                try:observe("连接或回传异常 · "+outbox.info())
+                try:observe((halt_reason() or "连接或回传异常")+" · "+outbox_info())
                 except Exception:pass
                 time.sleep(8)
     with ThreadPoolExecutor(max_workers=slots) as pool:

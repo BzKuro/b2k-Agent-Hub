@@ -2,6 +2,8 @@
 import asyncio, base64, os, logging, json, httpx, ipaddress, sqlite3
 from contextlib import asynccontextmanager, suppress
 from urllib.parse import urlsplit
+from typing import Literal
+from mcp.types import ToolAnnotations
 from mcp.server.fastmcp import FastMCP
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.transport_security import TransportSecuritySettings
@@ -78,60 +80,61 @@ def decode_files(files):
     if sum(len(x) for x in files.values())>MAX_TOTAL*4//3+MAX_FILES*4:raise ValueError("Input exceeds size limit")
     return {k:base64.b64decode(v,validate=True) for k,v in files.items()}
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True))
 def submit_task(title:str,instruction:str,mode:str="workspace",project_id:str|None=None,
                 input_files:dict[str,str]|None=None,artifact_ids:list[str]|None=None,origin:str="chatgpt",executor:str="workbuddy",model:str|None=None,context_window:str|None=None,max_turns:int|None=None,effort:str|None=None,context_mode:str|None=None,request_id:str|None=None)->dict:
     """Queue an independent task, including goal, constraints, and acceptance criteria. Text/workspace/project modes; files are base64. Project mode requires an approved project ID and creates a draft PR only for changes. Returns task ID immediately. For retrying a lost response, reuse the same request_id and content; use a new ID for intentional repetition."""
     return store.submit(title,instruction,mode,origin,decode_files(input_files),artifact_ids,project_id=project_id,executor=executor,execution={"model":model,"context_window":context_window,"max_turns":max_turns,"effort":effort,"context_mode":context_mode},request_id=request_id)
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
 def get_task(task_id:str,include_log:bool=False)->dict:
     """Read compact task status, result summary, artifact metadata, draft PR. Request log only when debugging."""
     return store.get(task_id,include_log)
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
 def list_tasks(status:str|None=None,limit:int=20,offset:int=0)->list[dict]:
     """List tasks without full logs or prompts."""
     return store.list(limit,status,offset)
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
 async def wait_task(task_id:str,seconds:int=18)->dict:
     """Wait at most 20 seconds for a task; do not repeatedly poll if other useful work is possible."""
     end=asyncio.get_running_loop().time()+max(0,min(seconds,20))
     while True:
         r=store.get(task_id)
-        if r["status"] in TERMINAL or asyncio.get_running_loop().time()>=end:return r
-        await asyncio.sleep(2)
-@mcp.tool()
-def get_artifact(artifact_id:str,offset:int=0,length:int=6000,encoding:str="text")->dict:
-    """Read a requested artifact slice only. offset is characters for UTF-8 text, bytes for base64."""
+        remaining=end-asyncio.get_running_loop().time()
+        if r["status"] in TERMINAL or remaining<=0:return r
+        await asyncio.sleep(min(2,remaining))
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+def get_artifact(artifact_id:str,offset:int=0,length:int=6000,encoding:Literal["text","base64","utf8","utf-8"]="text")->dict:
+    """Read a requested artifact slice only. Use text (UTF-8; utf8 and utf-8 are aliases) or base64 for bytes. Offset and length count characters in text mode, bytes in base64 mode; use next_offset for pagination."""
     from .artifacts import artifact_slice
     return artifact_slice(store,artifact_id,offset,length,encoding)
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
 def cancel_task(task_id:str)->dict:
     """Cancel queued/running job. Does not roll back published PR."""
     return store.cancel(task_id)
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False))
 def review_task(task_id:str,verdict:str,note:str="")->dict:
     """Record supervisor review: accepted or changes_requested. No merge."""
     return store.review(task_id,verdict,note)
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True))
 def follow_up(task_id:str,instruction:str,artifact_ids:list[str]|None=None,request_id:str|None=None)->dict:
-    """Start a fresh job with previous summary and selected parent outputs. Pass [] for no parent outputs; omitted selects all for non-project jobs. Prior inputs remain. Project follow-ups reuse an unchanged open draft PR. Reuse request_id with identical content to retry a lost response."""
+    """Start a fresh job with the previous summary, inherited execution options (unless absent in a legacy task), and selected parent outputs. Pass [] for no parent outputs; omitted selects all for non-project jobs. Prior inputs remain. Project follow-ups reuse an unchanged open draft PR. Reuse request_id with identical content to retry a lost response."""
     return store.follow_up(task_id,instruction,artifact_ids=artifact_ids,request_id=request_id)
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
 def list_projects()->list[dict]:
     """List explicitly registered GitHub projects; never returns credentials."""
     return [{k:v for k,v in p.items() if k!="rules"} for p in projects.list()]
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
 def list_models()->dict:
     """Read account-discovered, owner-enabled WorkBuddy models; choose only approved IDs. Refresh in owner dashboard."""
     st=store.catalog_status();st["models"]=[m for m in st["models"] if m["id"] in st["enabled"]]
     return st
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
 def get_usage()->dict:
-    """Today's CLI-reported usage only. Per-counter coverage and credit completeness are explicit; account balance is unknown. Actual model fields are reported facts, not requested IDs."""
+    """CLI-reported usage for tasks started today (Asia/Shanghai). Totals cover reported counters only; unknown credits or usage are not zero. Account balance is unknown. Actual model fields are reported facts, not requested IDs."""
     return store.usage_totals()
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
 def get_worker_status()->dict:
-    """Queue and worker status, limits; credit balance not guessed."""
+    """Queue and worker status, limits; credit balance not guessed. Reconciles expired leases, old logs and expired authorization records."""
     return store.status()
 
 async def read_json(req):
@@ -190,6 +193,11 @@ async def worker(req):
             return JSONResponse({"ok":True})
         if action=="claim":
             identity=(wid,str(body.get("version","")),str(body.get("info","")),str(body.get("worker_version","")))
+            # The update is not atomic across containers. Report an incompatible
+            # Worker but never hand it new work; receipt/finish remain available.
+            if identity[3]!=VERSION:
+                store.observe_worker(wid,identity[1],"版本不一致，已停止领取；请同时更新 Hub 和 Worker",identity[3])
+                return JSONResponse({"task":None,"blocked":"worker_version_mismatch","hub_version":VERSION})
             job=store.catalog_claim(*identity)
             if job:return JSONResponse({"task":None,"maintenance":job})
             t=store.claim(*identity)

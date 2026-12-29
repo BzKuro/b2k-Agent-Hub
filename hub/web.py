@@ -1,10 +1,13 @@
 """Small server-rendered owner console; no frontend build or external assets."""
 from html import escape
-from urllib.parse import quote
-import secrets,time,asyncio,json
+from urllib.parse import quote, parse_qsl
+import secrets,time,asyncio,json,re
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from starlette.responses import HTMLResponse, RedirectResponse, Response
+from starlette.datastructures import FormData
+from starlette.exceptions import HTTPException
+from starlette.requests import Request, ClientDisconnect
 from . import VERSION
 from .auth import hash_key,equal
 from .store import now, TERMINAL
@@ -55,6 +58,50 @@ def hidden(op,id=""):
     return '<input type="hidden" name="do" value="'+e(op)+'"><input type="hidden" name="id" value="'+e(id)+'">'
 def form(csrf,action,content,button):
     return '<form method="post" action="'+e(action)+'"><input type="hidden" name="csrf" value="'+e(csrf)+'">'+content+'<button>'+e(button)+'</button></form>'
+# This UI only submits text forms. Keep public credential forms especially
+# small, and allow percent-encoded UTF-8 instructions/project rules on /action.
+AUTH_FORM_LIMIT=16*1024
+ACTION_FORM_LIMIT=256*1024
+FORM_FIELDS=256  # up to 200 selected models plus the ordinary settings fields
+
+async def bounded_form(req,limit):
+    """Cap the aggregate request before any form parsing (including chunked HTTP)."""
+    lengths=req.headers.getlist("content-length")
+    declared=None
+    if lengths:
+        value=lengths[0]
+        if (len(lengths)!=1 or not value.isascii() or not value.isdecimal()
+                or len(value)>20 or req.headers.get("transfer-encoding")):
+            raise HTTPException(400,"Invalid Content-Length")
+        declared=int(value)
+        if declared>limit:raise HTTPException(413,"Form too large")
+    data=bytearray()
+    try:
+        async for chunk in req.stream():
+            if len(chunk)>limit-len(data):raise HTTPException(413,"Form too large")
+            data.extend(chunk)
+    except ClientDisconnect as exc:raise HTTPException(400,"Incomplete form") from exc
+    if declared is not None and len(data)!=declared:
+        raise HTTPException(400,"Content-Length mismatch")
+    if not data:return FormData()
+    kind=req.headers.get("content-type","").split(";",1)[0].strip().lower()
+    if kind=="application/x-www-form-urlencoded":
+        try:
+            text=data.decode("utf-8")
+            if re.search(r"%(?![0-9a-fA-F]{2})",text):raise ValueError("Malformed escape")
+            return FormData(parse_qsl(text,keep_blank_values=True,strict_parsing=True,
+                                      encoding="utf-8",errors="strict",max_num_fields=FORM_FIELDS))
+        except (ValueError,UnicodeError) as exc:
+            raise HTTPException(400,"Malformed form") from exc
+    if kind=="multipart/form-data":
+        # Preserve text-only multipart forms without exposing any upload path.
+        async def receive():return {"type":"http.request","body":bytes(data),"more_body":False}
+        try:
+            return await Request(req.scope,receive).form(max_files=0,max_fields=FORM_FIELDS,max_part_size=limit)
+        except (ValueError,TypeError) as exc:
+            raise HTTPException(400,"Malformed form") from exc
+    raise HTTPException(415,"Unsupported form encoding")
+
 def install_web(mcp,s,p,oauth,base,dev,setup=False):
     def render(title,body,nav=True,httpcode=200):return page(title,body,nav,httpcode,setup)
     # Global bounded password attempts. No account names or password in logs.
@@ -74,8 +121,8 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False):
     @mcp.custom_route("/login",methods=["GET","POST"])
     async def login(req):
         if req.method=="GET":return login_page()
-        f=await req.form()
         if req.headers.get("origin",base)!=base:return login_page("请求来源与配置地址不一致，请使用正确域名并刷新页面后重试。",403)
+        f=await bounded_form(req,AUTH_FORM_LIMIT)
         if not allowed():return login_page("登录尝试过多，请等待 60 秒后重试。",429)
         if not equal(f.get("password"),oauth.password):return login_page("管理员密码不正确。",401)
         token=secrets.token_urlsafe(32);s.auth_put("admin",hash_key(token),{"csrf":secrets.token_urlsafe(32),"origin":base},now()+86400)
@@ -85,9 +132,10 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False):
         request_id=req.query_params.get("request","")
         message="";httpcode=200
         if req.method=="POST":
-            f=await req.form();request_id=str(f.get("request",""))
-            if req.headers.get("origin",base)!=base:message="请求来源不一致，请刷新授权页后重试。";httpcode=403
-            elif not allowed():message="授权尝试过多，请等待 60 秒后重试。";httpcode=429
+            if req.headers.get("origin",base)!=base:
+                return render("拒绝","<section>请求来源不一致，请刷新授权页后重试。</section>",False,403)
+            f=await bounded_form(req,AUTH_FORM_LIMIT);request_id=str(f.get("request",""))
+            if not allowed():message="授权尝试过多，请等待 60 秒后重试。";httpcode=429
             else:
                 redirect=await oauth.approve(request_id,f.get("password"))
                 if redirect:return approval_complete(redirect)
@@ -203,7 +251,8 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False):
     async def action(req):
         a=session(req)
         if not a:return RedirectResponse("/login",303)
-        f=await req.form()
+        if req.headers.get("origin",base)!=base:return render("拒绝","<section>无效请求。</section>",True,403)
+        f=await bounded_form(req,ACTION_FORM_LIMIT)
         if not csrf(req,f,a):return render("拒绝","<section>无效请求。</section>",True,403)
         try:
             op=f.get("do")

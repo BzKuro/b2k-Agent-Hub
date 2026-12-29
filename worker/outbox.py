@@ -122,10 +122,19 @@ class Outbox:
                 self._sync_dir()
                 return target
             except BaseException:
-                # Preserve bounded but incomplete data for explicit diagnosis.
-                if tmp.exists():
-                    tmp.rename(tmp.with_name(tmp.name+".unresolved"))
-                    self._sync_dir()
+                # Preserve incomplete or unconfirmed data for inspection, even
+                # when rename succeeded but the directory fsync failed. Never
+                # leave a known unconfirmed record eligible for automatic send.
+                try:
+                    uncertain=tmp if tmp.exists() else target
+                    if uncertain.exists():
+                        isolated=uncertain.with_suffix(".unresolved") if uncertain==target else uncertain.with_name(uncertain.name+".unresolved")
+                        uncertain.rename(isolated)
+                        self._sync_dir()
+                except OSError:
+                    # A broken filesystem must not mask the original save
+                    # failure. The supervisor hard-stops; retain either path.
+                    pass
                 raise
 
     def reconcile(self, api, preferred=None):

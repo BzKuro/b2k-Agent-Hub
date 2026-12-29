@@ -42,6 +42,8 @@ def artifact_slice(store, artifact_id, offset=0, length=6000, encoding="text"):
     """Return the original MCP page shape without materializing the entire BLOB."""
     offset = max(0, offset)
     length = max(1, min(length, MAX_PAGE))
+    if encoding in ("utf8", "utf-8"):
+        encoding = "text"
     if encoding not in ("text", "base64"):
         raise ValueError("Invalid encoding")
 
