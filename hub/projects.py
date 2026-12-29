@@ -124,13 +124,15 @@ class Projects:
         except Exception as exc:
             delivery = {}
             status = "failed"
-            result["error"] = "PR publication failed; inspect draft branch before retry: "+project_error(exc)
+            result["error"] = "PR publication failed; inspect draft branch and Worker outbox before retry: "+project_error(exc)
         return self.s.finish(task_id,lease,worker,status,publication=delivery,**result)
 
     def _check_publication(self, task):
         # Never hold a SQLite write lock across a network request.
         with self.s.db() as conn:
-            self.s._lease(conn,task["id"],task["lease"],task["worker"],("publishing",))
+            row=self.s._lease(conn,task["id"],task["lease"],task["worker"],("publishing",))
+            if row["lease_until"]-now() <= 20:
+                raise ProjectError("Too little time left on publication lease")
 
     def _publish(self,t,changes,summary):
         task_id=t["id"]
@@ -167,12 +169,14 @@ class Projects:
                     tree.append({"path":name,"mode":mode,"type":"blob","sha":blob["sha"]})
                 tree_sha=self.api(c,"POST",f"/repos/{repo}/git/trees",json={"base_tree":commit["tree"]["sha"],"tree":tree})["sha"]
                 sha=self.api(c,"POST",f"/repos/{repo}/git/commits",json={"message":"Agent Hub: "+t["title"][:100],"tree":tree_sha,"parents":[base]})["sha"]
-                self._check_publication(t)
                 if parent:
                     self.draft_parent(t,p,c)
+                    # Reading the draft can consume the remaining lease.
+                    self._check_publication(t)
                     self.api(c,"PATCH",f"/repos/{repo}/git/refs/heads/{quote(branch,safe='/')}",json={"sha":sha,"force":False})
                     pr={"html_url":parent["pr_url"]}
                 else:
+                    self._check_publication(t)
                     self.api(c,"POST",f"/repos/{repo}/git/refs",json={"ref":"refs/heads/"+branch,"sha":sha})
                     self._check_publication(t)
                     pr=self.api(c,"POST",f"/repos/{repo}/pulls",json={"title":"Agent Hub: "+t["title"][:100],"head":branch,"base":p["branch"],

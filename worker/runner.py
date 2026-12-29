@@ -20,7 +20,9 @@ RUN_GID=10001
 def safe(name):
     if not name or len(name)>240 or name.startswith("/") or "\\" in name or any(x in ("",".","..") for x in name.split("/")) or any(ord(x)<32 for x in name):
         raise ValueError("Unsafe path")
-    name.encode("utf-8")  # Reject undecodable filesystem paths before persisting a delivery.
+    # Match the Hub limit before any filesystem operation, including tar entries.
+    if any(len(part.encode("utf-8")) > 255 for part in name.split("/")):
+        raise ValueError("Path component exceeds 255 UTF-8 bytes")
     return name
 def put(root,name,data,mode=0o644):
     p=root/safe(name);p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(data);p.chmod(mode)
@@ -39,7 +41,25 @@ def user_env():
 def user_args():
     return {"user":RUN_UID,"group":RUN_GID,"extra_groups":[]} if os.geteuid()==0 else {}
 def git(cwd,*args):
-    return subprocess.run(["git","-c","core.hooksPath=/dev/null","-c","user.name=Agent Hub","-c","user.email=agent-hub@invalid","-c","safe.directory="+str(cwd),*args],cwd=cwd,env=user_env(),capture_output=True,check=True,timeout=30,**user_args()).stdout
+    return subprocess.run(["git","-c","core.hooksPath=/dev/null","-c","user.name=Agent Hub","-c","user.email=agent-hub@invalid","-c","safe.directory="+str(cwd),*args],cwd=cwd,env=dict(user_env(),LC_ALL="C"),capture_output=True,check=True,timeout=30,**user_args()).stdout
+
+STORAGE_ERRNOS = {errno.ENOSPC, errno.EDQUOT, errno.EROFS, errno.EIO}
+
+def git_storage_failure(exc, root):
+    # Git reports OS errors on stderr. Keep raw output local, including filenames.
+    data = (exc.stderr or b"")[-4096:]
+    if isinstance(data, str):
+        data = data.encode("utf-8", "replace")
+    if any(line.rstrip().endswith((b"No space left on device", b"Disk quota exceeded",
+                                   b"Read-only file system", b"Input/output error"))
+           for line in data.splitlines()):
+        return True
+    try:
+        stats = os.statvfs(root)
+    except OSError as error:
+        return error.errno in STORAGE_ERRNOS
+    return not stats.f_bavail or (stats.f_files > 0 and not stats.f_favail)
+
 
 def unpack(raw,dest):
     count=total=0
@@ -59,12 +79,22 @@ def unpack(raw,dest):
                 put(dest,name,archive.extractfile(m).read(),0o755 if m.mode&0o111 else 0o644)
             else:raise ValueError("Repository archive links/special files not supported")
 
-def collect(out):
+def collect(out, errors=None):
     results={};total=0
-    for d,dirs,files in os.walk(out,followlinks=False):
+    def unreadable(exc):
+        if errors is None:
+            raise exc
+        errors.add(exc.errno)
+    for d,dirs,files in os.walk(out,followlinks=False,onerror=unreadable):
         if any((pathlib.Path(d)/x).is_symlink() for x in dirs):raise ValueError("Output symlink forbidden")
         for f in sorted(files):
-            p=pathlib.Path(d)/f;data=contents(p);total+=len(data)
+            p=pathlib.Path(d)/f
+            try:
+                data=contents(p)
+            except OSError as exc:
+                unreadable(exc)
+                continue
+            total+=len(data)
             if len(results)>=MAX_FILES or total>MAX_TOTAL:raise ValueError("Output exceeds file/size limits")
             results[safe(p.relative_to(out).as_posix())]=base64.b64encode(data).decode()
     return results
@@ -98,15 +128,25 @@ class Codex:
         raise RuntimeError("Reserved adapter; Codex is not enabled")
 EXECUTORS={"workbuddy":WorkBuddy()}
 
+def stream_events(raw, reverse=False):
+    # NDJSON records end at LF. U+2028, U+2029 and U+0085 are legal JSON text.
+    lines = raw.split("\n")
+    for line in reversed(lines) if reverse else lines:
+        try:
+            yield line, json.loads(line)
+        except ValueError:
+            yield line, None
+
+
 def result_event(raw):
     # Official print JSON is usually a result object; also support a list of events.
     try:v=json.loads(raw)
     except ValueError:
         v=None
-        for line in reversed(raw.splitlines()):
-            try:event=json.loads(line)
-            except ValueError:continue
-            if isinstance(event,dict) and event.get("type")=="result":v=event;break
+        for _,event in stream_events(raw, reverse=True):
+            if isinstance(event,dict) and event.get("type")=="result":
+                v=event
+                break
     if isinstance(v,list):
         v=next((x for x in reversed(v) if isinstance(x,dict) and (x.get("type")=="result" or ("type" not in x and "result" in x))),None)
     # A single stream event is valid JSON too. Only a final event (or a
@@ -132,10 +172,8 @@ def reported_usage(raw):
 def account_problem(raw, stderr):
     # Tool output and assistant prose can quote account errors unrelated to the CLI.
     messages=[stderr]
-    for line in raw.splitlines():
-        try:
-            parsed=json.loads(line)
-        except ValueError:
+    for line,parsed in stream_events(raw):
+        if parsed is None:
             if not line.lstrip().startswith(("{","[")):
                 messages.append(line)
             continue
@@ -158,6 +196,46 @@ def kill(proc):
             try:proc.wait(timeout=2)
             except subprocess.TimeoutExpired:pass
     proc.wait()
+
+HEARTBEAT_INTERVAL = 5
+
+def supervise(proc, stdout, stderr, heartbeat, deadline):
+    """Keep enforcing the execution deadline even during a blocking HTTP heartbeat."""
+    next_check = time.monotonic() + HEARTBEAT_INTERVAL
+    pending = None
+    def heartbeat_reason():
+        try:
+            return "Cancelled" if pending.result() else ""
+        except Exception:
+            return "Lost Hub lease"
+
+    # This executor starts a thread only for tasks that actually need a heartbeat.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            while True:
+                current = time.monotonic()
+                if current >= deadline:
+                    return "Task timed out"
+                if os.fstat(stdout.fileno()).st_size + os.fstat(stderr.fileno()).st_size > MAX_CLI_OUTPUT:
+                    return "CLI output exceeded 8 MiB"
+                if pending is not None and pending.done():
+                    reason = heartbeat_reason()
+                    if reason:
+                        return reason
+                    pending = None
+                if pending is None and current >= next_check:
+                    pending = pool.submit(heartbeat)
+                    next_check = current + HEARTBEAT_INTERVAL
+                try:
+                    proc.wait(timeout=min(0.2, deadline-current))
+                except subprocess.TimeoutExpired:
+                    continue
+                break
+        finally:
+            # Kill the process group before joining an outstanding network call.
+            kill(proc)
+        return heartbeat_reason() if pending is not None else ""
+
 
 def run_task(task,heartbeat,executor=None,persist=None,workspace_failed=None,launch_guard=None):
     root=None
@@ -209,18 +287,7 @@ def run_task(task,heartbeat,executor=None,persist=None,workspace_failed=None,lau
                     return output
                 proc=subprocess.Popen(cmd,cwd=repo,env=user_env(),stdin=subprocess.DEVNULL,stdout=stdout,stderr=stderr,start_new_session=True,**user_args())
             start=time.monotonic()
-            end=start+task["timeout"];next_check=start+5;reason=""
-            while proc.poll() is None:
-                t=time.monotonic()
-                if t>=end:reason="Task timed out";break
-                if os.fstat(stdout.fileno()).st_size+os.fstat(stderr.fileno()).st_size>MAX_CLI_OUTPUT:reason="CLI output exceeded 8 MiB";break
-                if t>=next_check:
-                    try:
-                        if heartbeat():reason="Cancelled";break
-                    except Exception:reason="Lost Hub lease";break
-                    next_check=t+5
-                time.sleep(.2)
-            kill(proc)
+            reason=supervise(proc,stdout,stderr,heartbeat,start+task["timeout"])
             stdout_bytes=os.fstat(stdout.fileno()).st_size
             stderr_bytes=os.fstat(stderr.fileno()).st_size
             if not reason and stdout_bytes+stderr_bytes>MAX_CLI_OUTPUT:
@@ -255,12 +322,22 @@ def run_task(task,heartbeat,executor=None,persist=None,workspace_failed=None,lau
                 if result.returncode==65:
                     raise ValueError("repo-review.patch is reserved for the project diff")
                 raise ValueError("Could not collect results; check output paths, size limits and Git workspace")
-            output.update(json.loads(result.stdout))
+            collected=json.loads(result.stdout)
+            problem=collected.pop("collection_error", "")
+            output.update(collected)
+            if problem:
+                output.update(status="failed",error="Incomplete result collection: "+problem)
+                if problem=="workspace storage failure":
+                    output["pause"]=True
+                    if workspace_failed is not None:workspace_failed()
     except Exception as e:
         output["status"]="failed";output["error"]=str(e)[:500]
         storage_error=isinstance(e,OSError) and (
-            not workspace_prepared or e.errno in (errno.ENOSPC,errno.EDQUOT,errno.EROFS,errno.EIO) or
+            not workspace_prepared or e.errno in STORAGE_ERRNOS or
             (proc is None and e.errno in (errno.EACCES,errno.EPERM)))
+        if isinstance(e,subprocess.CalledProcessError):
+            storage_error=git_storage_failure(e,root)
+            output["error"]="Could not prepare local Git workspace"
         if not dirs_created or storage_error:
             # Count all initial mkdirs as infrastructure setup, and stop on any
             # preparation I/O failure. Invalid task data (e.g. a rejected tar
@@ -375,14 +452,26 @@ def main():
 def collect_entry(root,baseline,project):
     root=pathlib.Path(root);out=root/"out";repo=root/"workspace"
     if out.is_symlink() or repo.is_symlink():raise ValueError("Workspace symlink forbidden")
-    files=collect(out);result={"artifacts":files,"changes":[]}
+    errors=set()
+    files=collect(out,errors)
+    result={"artifacts":files,"changes":[]}
     if baseline and any(name.casefold().split("/")[0]=="repo-review.patch" for name in files):
         raise SystemExit(65)
+    if errors:
+        result["collection_error"]="workspace storage failure" if errors & STORAGE_ERRNOS else "unreadable output"
     if project=="True":
-        result["changes"]=changes(repo,baseline)
-        patch=git(repo,"diff","--cached","--binary",baseline)
-        if patch and len(patch)<=MAX_FILE and len(files)<MAX_FILES and sum(len(base64.b64decode(v)) for v in files.values())+len(patch)<=MAX_TOTAL:
-            files["repo-review.patch"]=base64.b64encode(patch).decode()
+        try:
+            result["changes"]=changes(repo,baseline)
+            patch=git(repo,"diff","--cached","--binary",baseline)
+            if patch and len(patch)<=MAX_FILE and len(files)<MAX_FILES and sum(len(base64.b64decode(v)) for v in files.values())+len(patch)<=MAX_TOTAL:
+                files["repo-review.patch"]=base64.b64encode(patch).decode()
+        except (subprocess.CalledProcessError,OSError) as exc:
+            storage=(git_storage_failure(exc,repo) if isinstance(exc,subprocess.CalledProcessError)
+                     else exc.errno in STORAGE_ERRNOS)
+            if storage:
+                result["collection_error"]="workspace storage failure"
+            else:
+                result.setdefault("collection_error","cannot read Git changes")
     print(json.dumps(result))
 if __name__=="__main__":
     if len(sys.argv)==5 and sys.argv[1]=="--collect":collect_entry(*sys.argv[2:])

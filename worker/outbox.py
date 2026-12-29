@@ -187,7 +187,8 @@ class Outbox:
                     continue
                 identity={k:body[k] for k in ("id","lease","worker")}
                 try:
-                    state=api("receipt",{**identity,"payload_hash":digest})["state"]
+                    receipt=api("receipt",{**identity,"payload_hash":digest})
+                    state=receipt["state"]
                 except HTTPError as exc:
                     if exc.code not in PERMANENT_ERRORS:
                         raise
@@ -200,13 +201,20 @@ class Outbox:
                     if 0<=age<RENEW_SECONDS:
                         api("heartbeat",identity)
                     try:
-                        state=api("finish",body)["state"]
+                        receipt=api("finish",body)
+                        state=receipt["state"]
                     except HTTPError as exc:
                         if exc.code not in PERMANENT_ERRORS:
                             raise
                         self._isolate(path,f"Hub 拒收 HTTP {exc.code}")
                         continue
                 if state=="acknowledged":
+                    # A terminal receipt does not guarantee successful publication.
+                    # Inspect both first and replayed receipts. The optional review
+                    # patch may have been omitted because the output quota was full.
+                    if body.get("changes") and (receipt.get("status")!="succeeded" or not receipt.get("pr_url")):
+                        self._isolate(path,"项目未确认发布，已保留代码改动")
+                        continue
                     with self.lock:
                         path.unlink()
                         self._sync_dir()

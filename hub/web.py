@@ -256,7 +256,16 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False):
         body='<h1>执行器</h1><section><div class="align"><h2>WorkBuddy CLI</h2>'+('<span class="pill succeeded">在线</span>' if r["workers"] else '<span class="pill failed">离线</span>')+'</div><p>'+workers+'</p><p>在线表示 Worker 已连接。账号登录和积分状态需通过模型读取和实际调用核对。</p><details><summary>登录 / 重新登录</summary><pre>cd /opt/b2k-agent-hub\ndocker compose exec --user 10001:10001 -e HOME=/home/buddy worker env -u WORKER_TOKEN -u HUB_INTERNAL_URL codebuddy</pre><p>按 CLI 官方提示完成登录，再刷新模型。</p></details>'+form(a["csrf"],"/action",hidden("catalog"),"刷新账户模型（不发起推理）")+'<p class="muted">'+e(refresh.get("status","尚未刷新"))+' '+e(refresh.get("error",""))+' '+dt(refresh.get("finished"))+'</p>'+form(a["csrf"],"/action",hidden("test")+request_field(),"提交最小调用测试（消耗积分）")+'</section>'
         checkboxes=''.join('<label><input name="enabled_models" type="checkbox" value="'+e(m["id"])+'" '+("checked" if m["id"] in st["enabled_models"] else "")+'><span>'+e(m["name"])+' <small>'+e(m["id"])+' · '+e(m.get("max_input","未知"))+' token · '+e(m.get("credits") or "倍率未报告")+' · '+e(", ".join(m.get("efforts",[])))+'</small></span></label>' for m in catalog["models"])
         defaults=[("","CLI 默认")]+[(m["id"],m["name"]+" · "+m["id"]) for m in catalog["models"]]
-        body+='<section><h2>模型策略</h2><p>勾选可供任务使用的模型，并选择默认模型。启用白名单后拒绝未经授权的模型；Auto / Fast 等别名由 WorkBuddy 自行路由。</p>'+form(a["csrf"],"/action",hidden("models")+'<div class="model-list">'+(checkboxes or "尚未获取账户模型。")+'</div>'+select("model","默认模型",defaults,st["model"])+'<label><input name="model_policy" type="checkbox" '+("checked" if st["model_policy"] or not st["enabled_models"] else "")+'> 强制使用勾选模型</label>',"保存模型策略")+'</section>'
+        if st["model"] and st["model"] not in {key for key,_ in defaults}:
+            defaults.append((st["model"],st["model"]+"（当前不可用）"))
+        warning=('<p class="error">'+e(catalog["warning"])+'。请重新选择默认模型、窗口和推理强度。</p>'
+                 if catalog["warning"] else "")
+        fields=(hidden("models")+'<div class="model-list">'+(checkboxes or "尚未获取账户模型。")+'</div>'
+                +'<div class="options">'+select("model","默认模型",defaults,st["model"])
+                +field("context_window","全局上下文窗口",st["context_window"],required=True)
+                +select("effort","全局推理强度",[("","CLI 默认")]+[(x,x) for x in EFFORTS],st["effort"])+'</div>'
+                +'<label><input name="model_policy" type="checkbox" '+("checked" if st["model_policy"] or not st["enabled_models"] else "")+'> 强制使用勾选模型</label>')
+        body+='<section><h2>模型策略</h2>'+warning+'<p>启用白名单后只能使用勾选的模型。Auto 和 Fast 由 WorkBuddy 选择实际模型。</p>'+form(a["csrf"],"/action",fields,"保存模型策略")+'</section>'
         return render("执行器",body)
     @mcp.custom_route("/settings",methods=["GET"])
     async def settings(req):
@@ -291,7 +300,9 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False):
                 return RedirectResponse("/task/"+t["id"],303)
             if op=="catalog":s.catalog_request();return RedirectResponse("/executors",303)
             if op=="models":
-                s.configure(enabled_models=f.getlist("enabled_models"),model=f.get("model",""),model_policy="model_policy" in f)
+                capabilities={k:f[k] for k in ("context_window","effort") if k in f}
+                s.configure(enabled_models=f.getlist("enabled_models"),model=f.get("model",""),
+                            model_policy="model_policy" in f,**capabilities)
                 return RedirectResponse("/executors",303)
             if op=="test":
                 t=s.submit("WorkBuddy 调用测试","仅回复 B2K_OK，不调用任何工具，不读取文件。","text","web",execution={"max_turns":1,"context_mode":"independent"},request_id=f.get("request_id") or None)

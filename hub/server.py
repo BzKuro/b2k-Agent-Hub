@@ -17,6 +17,7 @@ from .store import Store, MAX_TOTAL, MAX_FILES, MAX_FILE, TERMINAL, bounded, jso
 from .auth import OAuth, equal
 from .projects import Projects, project_error
 from .web import install_web
+from .uploads import UploadGate
 
 os.umask(0o077)
 BASE=os.environ["HUB_BASE_URL"].rstrip("/")
@@ -125,7 +126,7 @@ def list_projects()->list[dict]:
     return [{k:v for k,v in p.items() if k!="rules"} for p in projects.list()]
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
 def list_models()->dict:
-    """Read account-discovered, owner-enabled WorkBuddy models; choose only approved IDs. Refresh in owner dashboard."""
+    """Use only currently enabled model IDs. If default_available is false, check warning and ask the owner to update the policy. Null means the CLI default or catalog is unverified."""
     st=store.catalog_status();st["models"]=[m for m in st["models"] if m["id"] in st["enabled"]]
     return st
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
@@ -244,6 +245,7 @@ async def worker(req):
 
 install_web(mcp,store,projects,oauth,BASE,DEV or SETUP,setup=SETUP)
 app=mcp.streamable_http_app()
+if not SETUP:app.add_middleware(UploadGate)
 sdk_lifespan=app.router.lifespan_context
 app.router.lifespan_context=lifecycle
 if SETUP:

@@ -142,7 +142,9 @@ class Store:
             if policy_change and st["model_policy"]:
                 if not st["enabled_models"] or not set(st["enabled_models"]) <= {x["id"] for x in st["catalog"]}:
                     raise ValueError("Enable at least one discovered model")
-            if policy_change or window_change or (effort_change and st["effort"]):
+            # Permit clearing an obsolete capability even while the old default
+            # is unavailable. Submissions and claims still verify the full policy.
+            if policy_change or (window_change and st["context_window"]!="default") or (effort_change and st["effort"]):
                 options(st)
             for k,v in values.items():c.execute("UPDATE settings SET value=? WHERE key=?",(json.dumps(v),k))
         return self.settings()
@@ -173,7 +175,20 @@ class Store:
             c.execute("UPDATE settings SET value=? WHERE key='catalog_job'",(json.dumps(j),))
     def catalog_status(self):
         st=self.settings();j=st["catalog_job"]
-        return {"models":st["catalog"],"enabled":st["enabled_models"],"default":st["model"],"enforced":st["model_policy"],"refresh":{k:v for k,v in j.items() if k in ("status","finished","error")}}
+        ids={m["id"] for m in st["catalog"]}
+        enabled=[model for model in st["enabled_models"] if model in ids]
+        warning=""
+        try:
+            options(st)
+        except ValueError as exc:
+            warning=str(exc)
+        if st["model"] and st["model"] not in ids and st["catalog"]:
+            warning="默认模型已不在当前账户列表中"
+        return {"models":st["catalog"],"enabled":enabled,"configured_enabled":st["enabled_models"],
+                "default":"" if warning else st["model"],"configured_default":st["model"],
+                "default_available":False if warning else (True if st["model"] in ids else None),
+                "warning":warning,"enforced":st["model_policy"],
+                "refresh":{k:v for k,v in j.items() if k in ("status","finished","error")}}
     def usage_totals(self):
         from .usage import aggregate_usage
         with self.db() as c:
