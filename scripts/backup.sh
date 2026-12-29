@@ -12,7 +12,7 @@ data=$(realpath -e -- data)
 
 # Acquire a database gate before any service is stopped. A one-off Hub
 # container uses only the local DB and does not start HTTP or WorkBuddy.
-gate(){ docker compose run -T --rm --no-deps --no-build --entrypoint python hub -m hub.maintenance "$@"; }
+gate(){ docker compose run -T --rm --no-deps --pull never --entrypoint python hub -m hub.maintenance "$@"; }
 token=$(openssl rand -hex 16)
 running=()
 tmp=""

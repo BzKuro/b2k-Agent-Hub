@@ -6,6 +6,16 @@ from pathlib import Path
 import re
 import sqlite3
 import sys
+import time
+
+
+def expire_catalog(conn, job, timestamp):
+    """Caller holds the same write lock as the worker's catalog claim."""
+    if (job.get("status") in ("queued", "running") and type(job.get("expires")) is int
+            and 0 < job["expires"] < timestamp):
+        job = {"status": "failed", "error": "Catalog request expired", "finished": timestamp}
+        conn.execute("UPDATE settings SET value=? WHERE key='catalog_job'", (json.dumps(job),))
+    return job
 
 
 def gate(path, action, token=None):
@@ -28,7 +38,7 @@ def gate(path, action, token=None):
                 row = conn.execute("SELECT value FROM settings WHERE key='catalog_job'").fetchone()
                 if not row:
                     raise ValueError("Missing catalog state")
-                catalog = json.loads(row[0])
+                catalog = expire_catalog(conn, json.loads(row[0]), int(time.time()))
                 active = conn.execute("SELECT COUNT(*) FROM tasks WHERE status IN ('running','publishing')").fetchone()[0]
                 if active or catalog.get("status") == "running":
                     raise ValueError("Running/publishing task or catalog refresh; wait for completion and retry")

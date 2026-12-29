@@ -53,16 +53,30 @@ with TestClient(app,base_url="http://203.0.113.10:8765") as c:
             root=pathlib.Path(d);home=root/"install";home.mkdir();(home/".git").mkdir()
             for path in ("compose.yaml","hub/server.py","worker/runner.py"):
                 p=home/path;p.parent.mkdir(parents=True,exist_ok=True);p.touch()
+            (home/"hub/__init__.py").write_bytes((ROOT/"hub/__init__.py").read_bytes())
             binary=root/"bin";binary.mkdir()
             for name in ("docker","chown"):
                 p=binary/name;p.write_text("#!/bin/sh\nexit 0\n");p.chmod(0o755)
+            (binary/"docker").write_text("""#!/bin/sh
+echo "$*" >> docker.log
+if [ "$4" = worker ]; then echo local-worker; fi
+if [ "$4" = hub ]; then exit "${CHECK_EXIT:-0}"; fi
+""")
             env=dict(os.environ,PATH=str(binary)+":"+os.environ["PATH"],INSTALL_DIR=str(home),HUB_BASE_URL="http://203.0.113.10:18888",ENABLE_CADDY="0")
+            env.pop("CODEBUDDY_VERSION",None)
             def invoke(flag,url):
                 return subprocess.run(["bash",str(ROOT/"install.sh"),flag],cwd=home,env=dict(env,HUB_BASE_URL=url),capture_output=True,text=True,timeout=15)
             def values():return dict(x.split("=",1) for x in (home/".env").read_text().splitlines() if "=" in x)
             r=invoke("--setup","http://127.0.0.1:18888")
             self.assertEqual(r.returncode,0,r.stderr)
             self.assertEqual(values()["HUB_BIND"],"127.0.0.1")
+            from hub import VERSION
+            self.assertIn("hub.check "+VERSION+" 2.192.0 local-worker",(home/"docker.log").read_text())
+            self.assertIn(values()["ADMIN_PASSWORD"],r.stdout)
+            failure=subprocess.run(["bash",str(ROOT/"install.sh")],cwd=home,
+                                   env=dict(env,HUB_BASE_URL="",CHECK_EXIT="1"),capture_output=True,text=True,timeout=15)
+            self.assertNotEqual(failure.returncode,0)
+            self.assertNotIn(values()["ADMIN_PASSWORD"],failure.stdout+failure.stderr)
             (home/".env").write_text((home/".env").read_text().replace("HUB_BIND=127.0.0.1","HUB_BIND=0.0.0.0"))
             r=subprocess.run(["bash",str(ROOT/"install.sh")],cwd=home,env=dict(env,HUB_BASE_URL=""),capture_output=True,text=True,timeout=15)
             self.assertEqual(r.returncode,0,r.stderr)

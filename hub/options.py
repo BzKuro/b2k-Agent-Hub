@@ -79,4 +79,3 @@ def clean_catalog(items):
         out.append(v)
     if not out:raise ValueError("No models returned")
     return out
-

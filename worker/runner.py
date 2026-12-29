@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from urllib.request import Request, urlopen
 from typing import Protocol
 from hub import VERSION
+from hub.usage import reported_usage as parse_usage
 from worker.outbox import Outbox
 
 MAX_FILE=8*1024*1024
@@ -18,6 +19,7 @@ RUN_GID=10001
 def safe(name):
     if not name or len(name)>240 or name.startswith("/") or "\\" in name or any(x in ("",".","..") for x in name.split("/")) or any(ord(x)<32 for x in name):
         raise ValueError("Unsafe path")
+    name.encode("utf-8")  # Reject undecodable filesystem paths before persisting a delivery.
     return name
 def put(root,name,data,mode=0o644):
     p=root/safe(name);p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(data);p.chmod(mode)
@@ -123,7 +125,6 @@ def result_text(raw):
 def reported_usage(raw):
     try:v=result_event(raw)
     except (ValueError,TypeError):return {}
-    from hub.usage import reported_usage as parse_usage
     return parse_usage(v)
 
 
@@ -263,7 +264,7 @@ def main():
         request=Request(url+"/worker/"+action,json.dumps(body).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
         with urlopen(request,timeout=720 if action=="finish" else 120 if action=="claim" else 10) as r:return json.load(r)
     try:
-        version=subprocess.run(["codebuddy","--version"],env=user_env(),**user_args(),capture_output=True,timeout=20).stdout.decode()[:100].strip()
+        version=subprocess.run(["codebuddy","--version"],env=user_env(),**user_args(),capture_output=True,timeout=20,check=True).stdout.decode()[:100].strip()
     except Exception:version="unavailable"
     def loop(i):
         wid=ident+"-"+str(i)
@@ -272,14 +273,14 @@ def main():
         while True:
             try:
                 if fatal.is_set():
-                    observe("result persistence failed; claims stopped; inspect private outbox")
+                    observe("落盘失败，已停止领取 · "+outbox.info())
                     time.sleep(15);continue
                 if not outbox.reconcile(api):
-                    observe(outbox.info()+"; waiting for delivery");time.sleep(5);continue
+                    observe("等待回传 · "+outbox.info());time.sleep(5);continue
                 with outbox.reserve() as available:
                     if not available:
                         print("Result outbox capacity reached; inspect private data/outbox before resuming",flush=True)
-                        observe(outbox.info()+"; capacity reached; claims stopped")
+                        observe("回传目录已满，已停止领取 · "+outbox.info())
                         time.sleep(15);continue
                     response=api("claim",{"worker":wid,"version":version,"worker_version":VERSION,"info":outbox.info()})
                     if response.get("maintenance"):
@@ -304,7 +305,10 @@ def main():
                     run_task(task,lambda:api("heartbeat",args)["cancel"],persist=persist)
                 outbox.reconcile(api,preferred=task["id"])
             except Exception as e:
-                print("Worker connection or delivery error:",type(e).__name__,flush=True);time.sleep(8)
+                print("Worker connection or delivery error:",type(e).__name__,flush=True)
+                try:observe("连接或回传异常 · "+outbox.info())
+                except Exception:pass
+                time.sleep(8)
     with ThreadPoolExecutor(max_workers=slots) as pool:
         list(pool.map(loop,range(slots)))
 

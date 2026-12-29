@@ -5,11 +5,18 @@ import os
 from pathlib import Path
 import tempfile
 import threading
+import time
+from urllib.error import HTTPError
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 
 MAX_PAYLOAD=48*1024*1024
 MAX_OUTBOX=256*1024*1024
 MAX_RECORDS=16
+# A temporary server error must not keep a rejected job alive indefinitely.
+RENEW_SECONDS=60
+PERMANENT_ERRORS={400, 413, 422}
+LOCAL_TIME=timezone(timedelta(hours=8))
 
 class Outbox:
     def __init__(self, root, max_bytes=MAX_OUTBOX, max_records=MAX_RECORDS):
@@ -23,6 +30,9 @@ class Outbox:
         self.lock=threading.Lock()
         self.inflight=set()
         self.reserved=0
+        self.last_failure=""
+        self.last_retry=0
+        self.attempted=set()
         # A crash before rename may leave a partial record; never silently delete it.
         for path in sorted(self.root.glob(".write-*")):
             if not path.name.endswith(".unresolved"):path.rename(path.with_name(path.name+".unresolved"))
@@ -38,9 +48,39 @@ class Outbox:
 
     def info(self):
         with self.lock:
-            pending=len(list(self.root.glob("*.pending")))
-            unresolved=len(list(self.root.glob("*.unresolved")))
-        return f"ready; result outbox pending={pending}, unresolved={unresolved}"
+            records=self._records()
+            pending=sum(p.suffix==".pending" for p in records)
+            size=sum(p.stat().st_size for p in records)
+            summary=(f"待回传 {pending} · 待核对 {len(records)-pending} · "
+                     f"占用 {size:,} B / {self.max_bytes//1048576} MiB")
+            if self.last_failure:
+                summary+=" · 最近异常 "+self.last_failure
+            if self.last_retry:
+                summary+=" · 最近重试 "+datetime.fromtimestamp(self.last_retry,LOCAL_TIME).strftime("%m-%d %H:%M:%S")
+            return summary
+
+    def _isolate(self, path, reason):
+        # Preserve the only copy for inspection. Do not send CLI output or
+        # HTTP response text to the dashboard, even if it looks diagnostic.
+        with self.lock:
+            self.last_failure=reason
+            target=path.with_suffix(".unresolved")
+            if target.exists():
+                raise RuntimeError("Conflicting outbox records")
+            path.rename(target)
+            self._sync_dir()
+        print("Result requires manual reconciliation",path.stem,reason,flush=True)
+
+    @staticmethod
+    def _read(path):
+        if path.is_symlink() or not path.is_file() or path.stat().st_size>MAX_PAYLOAD:
+            raise ValueError("Invalid outbox record")
+        raw=path.read_bytes()
+        body=json.loads(raw)
+        if (not isinstance(body,dict) or body.get("id")!=path.stem or
+                not all(isinstance(body.get(k),str) and body[k] for k in ("worker","lease"))):
+            raise ValueError("Invalid result identity")
+        return body,hashlib.sha256(raw).hexdigest()
 
     @contextmanager
     def reserve(self):
@@ -97,36 +137,54 @@ class Outbox:
             with self.lock:
                 if path in self.inflight or not path.exists():continue
                 self.inflight.add(path)
+                if path in self.attempted:
+                    self.last_retry=time.time()
+                self.attempted.add(path)
             try:
-                if path.stat().st_size>MAX_PAYLOAD or path.is_symlink():raise RuntimeError("Invalid outbox record")
-                # Exact canonical bytes on disk, immutable until acknowledged.
-                raw=path.read_bytes()
-                body=json.loads(raw)
+                try:
+                    body,digest=self._read(path)
+                except (ValueError,RecursionError):
+                    self._isolate(path,"本地记录损坏")
+                    continue
                 identity={k:body[k] for k in ("id","lease","worker")}
-                receipt={**identity,"payload_hash":hashlib.sha256(raw).hexdigest()}
-                del raw
-                result=api("receipt",receipt)
-                state=result.get("state")
+                try:
+                    state=api("receipt",{**identity,"payload_hash":digest})["state"]
+                except HTTPError as exc:
+                    if exc.code not in PERMANENT_ERRORS:
+                        raise
+                    self._isolate(path,f"回执请求被拒 HTTP {exc.code}")
+                    continue
                 if state=="pending":
-                    # A result can be large; renew only a currently valid running
-                    # lease immediately before the upload. This is NOT a re-claim.
-                    api("heartbeat",identity)
-                    result=api("finish",body)
-                    state=result.get("state")
+                    # Use the original durable record time across restarts. After
+                    # this window keep checking receipts but let the lease expire.
+                    age=time.time()-path.stat().st_mtime
+                    if 0<=age<RENEW_SECONDS:
+                        api("heartbeat",identity)
+                    try:
+                        state=api("finish",body)["state"]
+                    except HTTPError as exc:
+                        if exc.code not in PERMANENT_ERRORS:
+                            raise
+                        self._isolate(path,f"Hub 拒收 HTTP {exc.code}")
+                        continue
                 if state=="acknowledged":
                     with self.lock:
                         path.unlink()
                         self._sync_dir()
                 elif state in ("stale","conflict"):
-                    # A stale lease may never resurrect or overwrite a terminal task.
-                    print("Result requires manual reconciliation",body["id"],state,flush=True)
-                    with self.lock:
-                        path.rename(path.with_suffix(".unresolved"))
-                        self._sync_dir()
-                # In-flight publication: poll its receipt, never resend publication.
+                    self._isolate(path,"租约过期" if state=="stale" else "回执冲突")
+                elif state!="publishing":
+                    raise ValueError("Unknown receipt state")
+                # Publication in progress: poll only, never publish again.
             except Exception as exc:
+                with self.lock:
+                    self.last_failure=(f"HTTP {exc.code}" if isinstance(exc,HTTPError)
+                                       else type(exc).__name__[:40])
                 failure=exc
             finally:
-                with self.lock:self.inflight.discard(path)
+                with self.lock:
+                    self.inflight.discard(path)
+                    if not path.exists():
+                        self.attempted.discard(path)
         if failure is not None:raise failure
         with self.lock:return not any(self.root.glob("*.pending"))

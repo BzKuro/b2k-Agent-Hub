@@ -148,9 +148,16 @@ chmod 700 data/hub data/worker data/outbox
 if [[ "$MODE" == setup ]]; then echo "$EXTRA" >&2; fi
 unset HUB_BASE_URL HUB_MODE HUB_BIND HUB_PORT ADMIN_PASSWORD WORKER_TOKEN
 if [[ "$TLS" == 1 ]]; then docker compose --profile tls up -d --build; else docker compose up -d --build; fi
+release=$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' hub/__init__.py)
+[[ -n "$release" ]] || fail "无法确定本地源码版本。"
+worker_host=$(docker compose exec -T worker python3 -c 'import os; print(os.getenv("HOSTNAME", "worker"))')
+docker compose exec -T hub python -m hub.check "$release" "$cli_version" "$worker_host" || \
+  fail "自检未通过，请保持暂停并检查服务。凭据及配置保存在 $DEST/.env。"
 echo "安装目录: $DEST"
 echo "管理后台: $URL"
-echo "管理员密码（请保密）: $(get_env ADMIN_PASSWORD)"
+if [[ -z "$OLD_URL" || ( "$OLD_MODE" == setup && "$MODE" == https ) ]]; then
+  echo "管理员密码（请保密）: $(get_env ADMIN_PASSWORD)"
+fi
 if [[ "$MODE" == setup ]]; then
   echo "$EXTRA"
   echo "MCP 暂停启用。配置域名时执行: cd $DEST && bash install.sh --https"

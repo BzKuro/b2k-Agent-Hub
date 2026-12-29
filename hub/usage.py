@@ -58,4 +58,3 @@ def aggregate_usage(rows):
     return {"tasks":count,"reported_tasks":known,"totals":totals,"balance":None,
             "credit_status_counts":credit_status_counts,"counter_reported_tasks":counter_reported_tasks,
             "actual_model_tasks":actual_model_tasks,"actual_model_task_counts":models}
-

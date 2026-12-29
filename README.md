@@ -1,6 +1,6 @@
 # B2K Agent Hub
 
-**v0.3.0 · 单用户、自托管、云端 AI 任务委派。**
+**v0.3.1 · 单用户、自托管、云端 AI 任务委派。**
 
 ChatGPT / Codex 等主控通过 MCP 派发任务；WorkBuddy Code CLI 在非特权容器内执行。主控保留架构设计、风险判断与最终验收。无需本地 Codex、Redis、PostgreSQL、前端构建链或模型 API 转发。
 
@@ -102,6 +102,16 @@ v0.1.4 修复 OAuth 确认后回跳：授权 POST 返回单独的成功页，由
 
 只使用离线替身进行本版自动回归，不为验证而派发真实计费/生产任务。主控 GPT 节省的 token 是第一 KPI，Worker token/积分是第二；优先短摘要、成果索引、精确分片和有效任务拆分，不能把 Worker token 或工具返回字节直接当作主控节省。真实 A/B 按本人安排另行核验。本版未扩大 Codex 或改变双容器架构。
 
+## v0.3.1 部署修复
+
+- Worker 镜像包含用量解析模块。构建时以 UID 10001 在镜像内执行一次离线任务，检查结果、用量、文件收集和回传记录。安装器会核对当前 Hub、Worker、CLI 的版本及 SQLite 快速检查结果。普通升级保留管理员密码，终端仅在新建或重置密码时显示它。
+- 修正备份和恢复解锁命令的 Compose 参数。模型刷新超过租约后，即使 Worker 已离线，Hub 和备份脚本也能清理过期状态。
+- 领取含附件或项目快照的任务时，Hub 分块发送 JSON。接口与文件大小上限保持不变。
+- 执行器页显示最近连接时间、回传目录占用、待回传和待核对数量。发生异常后显示错误类别和最近重试时间。错误类别和重试时间随 Worker 进程重启清空，待处理文件保留。
+- 回执查询或结果上传收到 HTTP 400、413、422 时保留原文件为 `.unresolved`。损坏记录也会单独保留。短时网络异常先查回执，只有落盘后 60 秒内且原租约有效时才允许为补传续租。后续仍可在有效租约内补传，过期后转人工核对。原任务由 Hub 超时清理，期间可能暂占并发名额。不会自动重跑模型或重新发布 PR。
+
+若 v0.3.0 任务出现 `No module named 'hub.usage'`，CLI 可能已经执行，升级不能恢复未收集的成果。请先核对任务日志、账户扣费和草稿分支，避免重复执行。
+
 ## 使用指引
 
 升级前在设置中暂停领取新任务，等待执行中 / 发布中的任务结束。建议做一次私有备份。安装目录执行 `git pull --ff-only` 与 `bash install.sh`，以迁移旧安装器默认 CLI 版本并准备私有回传目录；不需要重装、重设密码或删除数据。SQLite 增量迁移保留任务、成果、项目、OAuth、CLI 登录目录；旧任务的执行参数和用量没有记录时保持未知。必须同时重建两个服务。默认 CLI 2.192.0；显式其他版本用 `CODEBUDDY_VERSION=<版本> bash install.sh`。如跳过安装器手动 Compose，请先核对 .env 不再默认 latest。
@@ -170,23 +180,29 @@ Hub 固定源 commit、下载 GitHub 存档并交给 Worker，不把 GitHub Toke
 
 ## 运维与迁移
 
+升级前先暂停队列，等待执行中、发布中和模型刷新任务结束，检查结果回传目录。先用已部署版本的脚本做私有备份，再拉取代码。从 v0.2.1 可以直接升级到 v0.3.1。
+
+- **当前运行 v0.2.1** 时按下方命令执行。该版本的备份脚本依靠手动暂停，需确认没有活跃任务。
+- **当前运行 v0.3.0** 时，原脚本带有 Compose run 不支持的参数。备份前可在安装目录执行 `git fetch origin main && git show origin/main:scripts/backup.sh > scripts/backup-once.sh`，核对临时脚本后在下方命令中用 `scripts/backup-once.sh` 替换 `scripts/backup.sh`。仅限已经有维护锁模块的版本，旧版 Hub 不能运行新版脚本。备份后可移走临时文件。
+- **当前运行 v0.3.1** 时直接使用当前备份脚本。
+
 ```bash
 cd /opt/b2k-agent-hub
-docker compose logs --tail=80 hub worker
 docker compose ps
-# 私有备份：升级前先暂停队列并等待所有执行/发布结束
-bash scripts/backup.sh /root/agent-hub-backup.tar.gz
-# 同时更新两个服务
-git pull --ff-only
-bash install.sh
+git rev-parse --short HEAD
+bash scripts/backup.sh "/root/agent-hub-$(date +%Y%m%d-%H%M%S).tar.gz" &&
+  git pull --ff-only &&
+  bash install.sh
 ```
 
-备份包含 SQLite（成果、任务、项目、事件、OAuth、回执）、.env、WorkBuddy 登录目录及结果回传目录，**含凭据，不公开、不上传仓库**。v0.3.0 的备份脚本必须在对应版本的 Hub 镜像中运行；升级前仍使用旧版脚本时，先人工暂停、确认运行/发布已结束，不要先覆盖旧备份脚本再对旧镜像执行。
+自检成功后核对旧任务、成果和模型设置，确认无误后再恢复队列。自检失败会返回非零退出码，已启动的服务保留，便于检查 `docker compose logs --tail=80 hub worker`。自检只核对服务、CLI 版本和数据库，不发送模型请求。若明确设置 npm 标签，检查实际版本能否读取，固定版本号则逐项核对。
 
-迁移时，在隔离的新安装目录恢复受信任的私有备份，核对 SQLite、代表性成果的 SHA-256、目录权限和配置。**旧备份不带新维护锁，先只启动 Hub（不启动 Worker）并暂停队列。** v0.3.0 归档内故意保留维护锁，恢复副本不得提前接真任务。停止旧实例并确认恢复内容与队列无误后，在新实例目录执行：
+备份含 SQLite、.env、WorkBuddy 登录目录和已有结果回传目录。**含凭据，请私下保存，禁止上传仓库。**
+
+迁移时，在隔离的新安装目录恢复受信任的私有备份，核对 SQLite、代表性成果的 SHA-256、目录权限和配置。**旧备份不带新维护锁，先只启动 Hub（不启动 Worker）并暂停队列。** v0.3.0 起归档内保留维护锁，恢复副本不得提前接真任务。停止旧实例并确认恢复内容与队列无误后，在新实例目录执行：
 
 ```bash
-docker compose run -T --rm --no-deps --no-build --entrypoint python hub -m hub.maintenance unlock-restored --confirm-restored
+docker compose run -T --rm --no-deps --pull never --entrypoint python hub -m hub.maintenance unlock-restored --confirm-restored
 ```
 
 只在隔离恢复已检查、没有其他备份运行时解锁，再按需启动 Worker、恢复队列；不要并行运行两份同账号数据。不要用过时镜像直接启动带维护锁的恢复副本。若备份脚本异常退出且维护锁仍在，先确保没有备份进程和活跃任务，再按同样方式人工解锁。

@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from . import VERSION
+from .maintenance import expire_catalog
 from .options import DEFAULTS, validate, options, usage, clean_catalog, MODEL
 
 TERMINAL = {"succeeded", "failed", "cancelled", "interrupted"}
@@ -148,17 +149,13 @@ class Store:
     def catalog_request(self):
         with self.db(True) as c:
             st=self.settings(c);j=st["catalog_job"]
-            if j.get("status") in ("queued","running") and j.get("expires",0)>now():return
+            if j.get("status") in ("queued","running") and j.get("expires",0)>=now():return
             c.execute("UPDATE settings SET value=? WHERE key='catalog_job'",(json.dumps({"id":uid(),"status":"queued","expires":now()+86400}),))
     def catalog_claim(self,worker,version,info,worker_version=""):
         with self.db(True) as c:
             st=self.settings(c);j=st["catalog_job"]
             if st.get("backup_lock"):return None
-            if j.get("expires",0)<now():
-                if j.get("status") in ("queued","running"):
-                    j={"status":"failed","error":"Catalog request expired","finished":now()}
-                    c.execute("UPDATE settings SET value=? WHERE key='catalog_job'",(json.dumps(j),))
-                return None
+            j=expire_catalog(c,j,now())
             if j.get("status")!="queued" or c.execute("SELECT 1 FROM tasks WHERE status IN ('running','publishing')").fetchone():return None
             self.worker_seen(c,worker,version,"catalog",worker_version)
             j.update(status="running",worker=worker,lease=secrets.token_urlsafe(32),expires=now()+120)
@@ -282,7 +279,9 @@ class Store:
         for r in c.execute("SELECT id FROM tasks WHERE status IN ('running','publishing') AND lease_until<?",(now(),)).fetchall():
             c.execute("UPDATE tasks SET status='interrupted',finished=?,error='Worker lost or publish interrupted; inspect before retry',lease=NULL WHERE id=?",(now(),r["id"]))
             self._event(c,"task.interrupted",r["id"],{})
-        expire=now()-self.settings(c)["log_retention_days"]*86400
+        settings=self.settings(c)
+        expire_catalog(c,settings["catalog_job"],now())
+        expire=now()-settings["log_retention_days"]*86400
         c.execute("UPDATE tasks SET log='' WHERE finished<? AND log<>''",(expire,))
         c.execute("DELETE FROM auth WHERE expires>0 AND expires<?",(now(),))
     def reap(self):
@@ -311,7 +310,7 @@ class Store:
         worker=bounded(worker,100,"Worker")
         with self.db(True) as c:
             self.worker_seen(c,worker,version,info,worker_version); self._sweep(c); s=self.settings(c)
-            if s.get("backup_lock") or s["paused"] or (s["catalog_job"].get("status") in ("queued","running") and s["catalog_job"].get("expires",0)>now()): return None
+            if s.get("backup_lock") or s["paused"] or s["catalog_job"].get("status") in ("queued","running"): return None
             active=c.execute("SELECT COUNT(*) FROM tasks WHERE status IN ('running','publishing')").fetchone()[0]
             today=c.execute("SELECT COUNT(*) FROM tasks WHERE started>=?",(day_start(),)).fetchone()[0]
             if active>=s["concurrency"] or today>=s["daily_limit"]: return None

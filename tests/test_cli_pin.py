@@ -22,6 +22,7 @@ class CLIPinTests(unittest.TestCase):
             home=pathlib.Path(d)/"install"; home.mkdir(); (home/".git").mkdir()
             for name in ("compose.yaml","hub/server.py","worker/runner.py"):
                 path=home/name; path.parent.mkdir(parents=True,exist_ok=True); path.touch()
+            (home/"hub/__init__.py").write_bytes((ROOT/"hub/__init__.py").read_bytes())
             bindir=pathlib.Path(d)/"bin";bindir.mkdir()
             for name in ("docker","chown"):
                 path=bindir/name

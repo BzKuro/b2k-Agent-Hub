@@ -9,7 +9,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp import ClientSession
 from pydantic import AnyHttpUrl
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, StreamingResponse
 from . import VERSION
 from .store import Store, MAX_TOTAL, MAX_FILES, MAX_FILE, TERMINAL, bounded, json_digest
 from .auth import OAuth, equal
@@ -143,6 +143,21 @@ async def read_json(req):
     if not isinstance(v,dict):raise ValueError("Expected JSON object")
     return v
 
+
+async def claim_json(task):
+    """Stream the existing JSON envelope without widening all base64 to Unicode."""
+    limit = 64 * 1024
+    buf = bytearray()
+    encoder = json.JSONEncoder(ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+    for part in encoder.iterencode({"task": task}):
+        for pos in range(0, len(part), limit):
+            buf.extend(part[pos:pos + limit].encode("ascii"))
+            if len(buf) >= limit:
+                yield bytes(buf)
+                buf.clear()
+    if buf:
+        yield bytes(buf)
+
 async def knowledge(task,project):
     """Optional bounded, read-only project context via official MCP client."""
     url=os.getenv("HINDSIGHT_MCP_URL","")
@@ -188,6 +203,8 @@ async def worker(req):
                 except Exception as e:
                     store.finish(t["id"],t["lease"],wid,"failed",error=project_error(e))
                     return JSONResponse({"task":None})
+            if t and (t.get("files") or t.get("project")):
+                return StreamingResponse(claim_json(t), media_type="application/json")
             return JSONResponse({"task":t})
         args=(body["id"],body["lease"],wid)
         if action=="heartbeat":return JSONResponse(store.heartbeat(*args))

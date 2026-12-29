@@ -169,9 +169,10 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False):
     async def executors(req):
         a=session(req)
         if not a:return RedirectResponse("/login",303)
-        st=s.settings();catalog=s.catalog_status();r=s.status()
-        workers=" / ".join(
-            "Worker "+e(w["worker_version"] or "版本未上报")+" · CLI "+e(w["version"] or "未知")+" · "+e(w["info"])
+        r=s.status();st=s.settings();catalog=s.catalog_status()
+        workers="</p><p>".join(
+            "<strong>Worker "+e(w["worker_version"] or "版本未上报")+"</strong> · CLI "+e(w["version"] or "未知")+
+            " · 最近连接 "+dt(w["seen"])+"<br>"+e({"running":"执行中","catalog":"刷新模型中"}.get(w["info"],w["info"]))
             for w in r["workers"]) or "离线"
         if any(w["worker_version"]!=VERSION for w in r["workers"]):
             workers+='</p><p class="error">请核对 Hub 与 Worker 版本，升级时需同时重建两个服务。'
