@@ -99,20 +99,84 @@ def collect(out, errors=None):
             results[safe(p.relative_to(out).as_posix())]=base64.b64encode(data).decode()
     return results
 
-def changes(repo,baseline):
-    # The worker has no remote or credentials; only file changes are returned.
-    git(repo,"add","-A")
-    raw=git(repo,"diff","--cached","--name-status","-z","--no-renames",baseline).split(b"\0")
-    result=[];total=0
+def stage_raw(repo,*,include_new=False):
+    # Only the agent UID may write here. Never leave the override active
+    # while the CLI runs or while normalizing the edited files.
+    attrs=repo/".git/info/attributes"
+    if (repo/".git").is_symlink() or attrs.parent.is_symlink():
+        raise ValueError("Git directory symlink forbidden")
+    attrs.parent.mkdir(exist_ok=True)
+    with attrs.open("x") as f:
+        f.write("* -text !eol !crlf -ident !filter !working-tree-encoding\n")
+    try:
+        if include_new:git(repo,"add","-A")
+        # Re-read tracked contents even if a CLI command refreshed the index.
+        git(repo,"add","--renormalize",".")
+    finally:
+        attrs.unlink()
+
+def prepare_baseline(repo,expected_tree):
+    git(repo,"init","-q")
+    git(repo,"add","-f","-A")
+    tree=git(repo,"write-tree").decode().strip()
+    raw=False
+    if expected_tree and tree!=expected_tree:
+        # A newly added text rule may not yet have been applied to the
+        # committed blobs. Conversely git archive can itself expand LF to
+        # CRLF. Only trust the raw retry if it reproduces the source tree.
+        subprocess.run([sys.executable,"-m","worker.runner","--raw-index",str(repo)],
+                       env=user_env(),capture_output=True,check=True,timeout=35,**user_args())
+        if git(repo,"write-tree").decode().strip()==expected_tree:
+            tree=expected_tree
+            raw=True
+        else:
+            # e.g. export-ignore: keep the usual archive view for editing,
+            # but don't attach a patch against an unverifiable baseline.
+            git(repo,"read-tree",tree)
+    git(repo,"commit","--allow-empty","-qm","baseline")
+    return tree,raw
+
+def stage_tree(repo,raw_baseline=None):
+    if raw_baseline:
+        # A blanket add would convert untouched files whose committed blobs
+        # predate the current rules. Normalize only files the CLI changed.
+        stage_raw(repo,include_new=True)
+        paths=git(repo,"diff","--cached","--name-only","-z","--no-renames",
+                  "--no-ext-diff","--no-textconv","--diff-filter=AMT",raw_baseline,"--")
+        edited=[safe(p.decode("utf-8")) for p in paths.split(b"\0") if p]
+        if len(edited)>MAX_FILES:raise ChangeLimitError(f"Git change count exceeds {MAX_FILES} files")
+        if edited:git(repo,"--literal-pathspecs","add","--renormalize","--",*edited)
+    else:
+        git(repo,"add","-A")
+    # Freeze one version of the index for both the review patch and publication.
+    return git(repo,"write-tree").decode("ascii").strip()
+
+class ChangeLimitError(ValueError):
+    """Safe, locally generated diagnostics without filenames or Git output."""
+
+def changes(repo,baseline,tree=None):
+    if tree is None:tree=stage_tree(repo)
+    raw=git(repo,"diff","--raw","--no-abbrev","-z","--no-renames","--no-ext-diff",
+            "--no-textconv",baseline,tree,"--").split(b"\0")
+    if len(raw)>2*MAX_FILES+1:raise ChangeLimitError(f"Git change count exceeds {MAX_FILES} files")
+    result=[];total=working_total=0
     for i in range(0,len(raw)-1,2):
-        st=raw[i].decode(); name=safe(raw[i+1].decode("utf-8"));p=repo/name
-        if len(result)>=MAX_FILES:raise ValueError("Changed file count exceeds limit")
+        _,mode,_,oid,st=raw[i].decode("ascii").split()
+        name=safe(raw[i+1].decode("utf-8"));p=repo/name
         if st=="D":result.append({"path":name,"delete":True});continue
-        if st not in ("A","M","T"):raise ValueError("Unsupported Git change")
+        if st not in ("A","M","T") or mode not in ("100644","100755"):raise ValueError("Unsupported Git change")
         if any(x.is_symlink() for x in [p,*p.parents] if x!=repo.parent):raise ValueError("Symlink change forbidden")
-        data=contents(p);total+=len(data)
-        if total>MAX_TOTAL:raise ValueError("Changed files exceed size limit")
-        result.append({"path":name,"mode":"100755" if p.stat().st_mode&0o111 else "100644","base64":base64.b64encode(data).decode()})
+        # Check both sizes before reading. Git attributes can expand or shrink
+        # a file, so a bounded working file alone does not bound its blob.
+        if not p.is_file():raise ValueError("Invalid result file")
+        working_size=p.stat().st_size
+        size=int(git(repo,"cat-file","-s",oid))
+        if max(size,working_size)>MAX_FILE:raise ChangeLimitError("Changed file exceeds size limit")
+        total+=size;working_total+=working_size
+        if max(total,working_total)>MAX_TOTAL:raise ChangeLimitError("Changed files exceed total size limit")
+        data=git(repo,"cat-file","blob",oid)
+        if len(data)!=size:raise ValueError("Unexpected Git blob size")
+        result.append({"path":name,"mode":mode,"base64":base64.b64encode(data).decode()})
     return result
 
 class Executor(Protocol):
@@ -237,6 +301,35 @@ def supervise(proc, stdout, stderr, heartbeat, deadline):
         return heartbeat_reason() if pending is not None else ""
 
 
+def collect_results(root,baseline,with_changes,output,*,allow_patch=True,raw=False):
+    # Keep both phases unprivileged and within the original collection deadline.
+    # Hand off ordinary files first, even if the Git collector later exits or times out.
+    deadline=time.monotonic()+45
+    def invoke(phase,option):
+        args=[sys.executable,"-m","worker.runner",phase,str(root),baseline or "",str(option)]
+        try:
+            result=subprocess.run(args,env=user_env(),capture_output=True,timeout=deadline-time.monotonic(),**user_args())
+        except subprocess.TimeoutExpired:
+            return {"collection_error":"collector timed out"}
+        if result.returncode==65:
+            return {"collection_error":"repo-review.patch is reserved for the project diff"}
+        if result.returncode:
+            return {"collection_error":"check output paths, size limits and Git workspace"}
+        return json.loads(result.stdout)
+
+    files=invoke("--collect",with_changes)
+    output["artifacts"]=files.get("artifacts",{})
+    problem=files.get("collection_error")
+    if with_changes and "patch_budget" in files:
+        project=invoke("--raw-changes" if raw else "--changes",files["patch_budget"] if allow_patch else 0)
+        # Keep valid changes for private recovery after partial output failures.
+        # Any error prevents publication. Storage failures must always halt claims.
+        output["changes"]=project.get("changes",[])
+        output["artifacts"].update(project.get("artifacts",{}))
+        if not problem or project.get("collection_error")=="workspace storage failure":
+            problem=project.get("collection_error")
+    return problem
+
 def run_task(task,heartbeat,executor=None,persist=None,workspace_failed=None,launch_guard=None):
     root=None
     dirs_created=workspace_prepared=False
@@ -251,11 +344,8 @@ def run_task(task,heartbeat,executor=None,persist=None,workspace_failed=None,lau
         project=task.get("project")
         if project:unpack(base64.b64decode(project["archive"]),repo)
         owned(root)
-        baseline=None
-        if project:
-            # archive is captured from an exact remote commit, then independently tracked locally.
-            git(repo,"init","-q");git(repo,"add","-f","-A");git(repo,"commit","--allow-empty","-qm","baseline")
-            baseline=git(repo,"rev-parse","HEAD").decode().strip()
+        expected_tree=project.get("tree") if project else None
+        baseline,raw_archive=prepare_baseline(repo,expected_tree) if project else (None,False)
         workspace_prepared=True
         prompt="Complete the assigned task independently. Do not access unrelated files or services. Do not modify system/config/credentials. Report concrete results, checks run, and limitations concisely. Never claim tests you did not run.\n"
         prompt+=f"Input files: {ins}\nWrite deliverable files ONLY to {out}.\n"
@@ -315,16 +405,8 @@ def run_task(task,heartbeat,executor=None,persist=None,workspace_failed=None,lau
                     output["pause"]=True;output["error"]+=f"; check {problem} (queue paused)"
             if output["error"]:output["log"]+="\n"+output["error"]
         if output["status"]!="cancelled":
-            # All post-execution filesystem reads run as the agent UID, never supervisor root.
-            args=[sys.executable,"-m","worker.runner","--collect",str(root),baseline or "",str(bool(project and output["status"]=="succeeded"))]
-            result=subprocess.run(args,env=user_env(),capture_output=True,timeout=45,**user_args())
-            if result.returncode:
-                if result.returncode==65:
-                    raise ValueError("repo-review.patch is reserved for the project diff")
-                raise ValueError("Could not collect results; check output paths, size limits and Git workspace")
-            collected=json.loads(result.stdout)
-            problem=collected.pop("collection_error", "")
-            output.update(collected)
+            problem=collect_results(root,baseline,bool(project and output["status"]=="succeeded"),output,
+                                    allow_patch=not expected_tree or baseline==expected_tree,raw=raw_archive)
             if problem:
                 output.update(status="failed",error="Incomplete result collection: "+problem)
                 if problem=="workspace storage failure":
@@ -450,29 +532,52 @@ def main():
         list(pool.map(loop,range(slots)))
 
 def collect_entry(root,baseline,project):
-    root=pathlib.Path(root);out=root/"out";repo=root/"workspace"
-    if out.is_symlink() or repo.is_symlink():raise ValueError("Workspace symlink forbidden")
+    root=pathlib.Path(root);out=root/"out"
+    if out.is_symlink():raise ValueError("Workspace symlink forbidden")
     errors=set()
     files=collect(out,errors)
-    result={"artifacts":files,"changes":[]}
+    result={"artifacts":files}
     if baseline and any(name.casefold().split("/")[0]=="repo-review.patch" for name in files):
         raise SystemExit(65)
+    if (root/"workspace").is_symlink():
+        result["collection_error"]="workspace symlink forbidden"
     if errors:
         result["collection_error"]="workspace storage failure" if errors & STORAGE_ERRNOS else "unreadable output"
     if project=="True":
-        try:
-            result["changes"]=changes(repo,baseline)
-            patch=git(repo,"diff","--cached","--binary",baseline)
-            if patch and len(patch)<=MAX_FILE and len(files)<MAX_FILES and sum(len(base64.b64decode(v)) for v in files.values())+len(patch)<=MAX_TOTAL:
-                files["repo-review.patch"]=base64.b64encode(patch).decode()
-        except (subprocess.CalledProcessError,OSError) as exc:
-            storage=(git_storage_failure(exc,repo) if isinstance(exc,subprocess.CalledProcessError)
-                     else exc.errno in STORAGE_ERRNOS)
-            if storage:
-                result["collection_error"]="workspace storage failure"
-            else:
-                result.setdefault("collection_error","cannot read Git changes")
+        remaining=MAX_TOTAL-sum(len(base64.b64decode(v)) for v in files.values())
+        result["patch_budget"]=min(MAX_FILE,remaining) if len(files)<MAX_FILES else 0
+    print(json.dumps(result))
+
+def collect_git(root,baseline,patch_budget,raw=False):
+    repo=pathlib.Path(root)/"workspace"
+    result={"changes":[]}
+    try:
+        if repo.is_symlink():raise ValueError("Workspace symlink forbidden")
+        tree=stage_tree(repo,baseline if raw else None)
+        result["changes"]=changes(repo,baseline,tree)
+        if result["changes"] and patch_budget:
+            patch=git(repo,"diff","--no-ext-diff","--no-textconv","--no-renames","--binary",baseline,tree,"--")
+            if patch and len(patch)<=patch_budget:
+                result["artifacts"]={"repo-review.patch":base64.b64encode(patch).decode()}
+    except ChangeLimitError as exc:
+        result["collection_error"]=str(exc)
+    except ValueError:
+        result["collection_error"]="invalid Git changes (check paths and modes)"
+    except (subprocess.CalledProcessError,OSError) as exc:
+        storage=(git_storage_failure(exc,repo) if isinstance(exc,subprocess.CalledProcessError)
+                 else exc.errno in STORAGE_ERRNOS)
+        result["collection_error"]="workspace storage failure" if storage else "cannot read Git changes"
     print(json.dumps(result))
 if __name__=="__main__":
     if len(sys.argv)==5 and sys.argv[1]=="--collect":collect_entry(*sys.argv[2:])
+    elif len(sys.argv)==5 and sys.argv[1] in ("--changes","--raw-changes"):
+        collect_git(sys.argv[2],sys.argv[3],int(sys.argv[4]),sys.argv[1]=="--raw-changes")
+    elif len(sys.argv)==3 and sys.argv[1]=="--raw-index":
+        try:stage_raw(pathlib.Path(sys.argv[2]))
+        except subprocess.CalledProcessError as exc:
+            # Pass Git's storage errors to the supervisor's existing classifier.
+            sys.stderr.buffer.write(exc.stderr or b"")
+            raise SystemExit(1)
+        except OSError as exc:
+            raise SystemExit(os.strerror(exc.errno) if exc.errno else "Cannot stage archive")
     else:main()
