@@ -39,13 +39,18 @@ jobs:
           sudo mkdir -m 755 "$owned"
           sudo cp -a --no-preserve=ownership "$GITHUB_WORKSPACE/." "$owned/"
           cd "$owned"
+          # Reproduce root installs with umask 077: public requirements
+          # arrive as 0600. Image proof must remain readable as UID10000.
+          sudo chmod 600 requirements.txt
           sudo env HUB_BASE_URL=http://127.0.0.1:18765 bash install.sh --setup | sed '/管理员密码/d'
           sudo docker compose exec -T --user 10001:10001 worker env -u WORKER_TOKEN -u HUB_INTERNAL_URL python3 -m worker.selftest
           sudo bash scripts/backup.sh "$owned/test-only.tar.gz"
           sudo tar -tzf "$owned/test-only.tar.gz" | grep -Fx data/hub/hub.sqlite3
           # A repeatable in-place rebuild with the exact tested source:
           # fixture uses a loopback-only port and has no external ingress.
-          sudo bash install.sh --upgrade-auto --confirm-ingress-blocked
+          sudo env HUB_PORT=18766 bash install.sh --upgrade-auto --confirm-ingress-blocked
+          sudo grep -Fx 'HUB_PORT=18766' .env
+          sudo docker compose port hub 8080 | grep -Fx '127.0.0.1:18766'
           sudo env HUB_DB="$owned/data/hub/hub.sqlite3" python3 -m hub.maintenance state | grep -E '^open [0-9a-f]{32}$'
           sudo docker compose exec -T --user 10001:10001 worker env -u WORKER_TOKEN -u HUB_INTERNAL_URL python3 -m worker.selftest
           sudo docker compose ps

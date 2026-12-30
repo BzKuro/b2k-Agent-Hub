@@ -27,6 +27,20 @@ class Projects:
     def __init__(self,store):self.s=store
     def list(self):
         with self.s.db() as c:return [{**dict(r),"options":json.loads(r["options"]),"last_check":json.loads(r["last_check"])} for r in c.execute("SELECT id,name,repo,branch,rules,knowledge_bank,options,enabled,last_check FROM projects ORDER BY name")]
+    def choices(self):
+        with self.s.web_db() as c:
+            return [dict(r) for r in c.execute("SELECT id,name,enabled FROM projects ORDER BY name")]
+    def web_list(self):
+        with self.s.web_db() as c:
+            return [{**dict(r),"last_check":json.loads(r["last_check"])} for r in c.execute(
+                "SELECT id,name,repo,branch,enabled,last_check FROM projects ORDER BY name")]
+    def web_get(self,pid):
+        # Explicit public-to-owner projection. Never select the GitHub token
+        # even when building the authorized project edit form.
+        with self.s.web_db() as c:
+            r=c.execute("SELECT id,name,repo,branch,rules,knowledge_bank,options,enabled,last_check FROM projects WHERE id=?",(pid,)).fetchone()
+            if not r:raise ValueError("Unknown project")
+            return {**dict(r),"options":json.loads(r["options"]),"last_check":json.loads(r["last_check"])}
     def get(self,pid):
         with self.s.db() as c:
             r=c.execute("SELECT * FROM projects WHERE id=?",(pid,)).fetchone()

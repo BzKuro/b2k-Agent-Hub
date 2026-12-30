@@ -206,23 +206,32 @@ fi
             self.assertNotEqual(lock.result(),task.result() is not None)
 
 
+def init_install_checkout(home):
+    shutil.copyfile(ROOT/".gitignore",home/".gitignore")
+    with (home/".gitignore").open("a") as f:f.write("\ndocker.log\n")
+    subprocess.run(["git","init","-q"],cwd=home,check=True)
+    subprocess.run(["git","add","."],cwd=home,check=True)
+    subprocess.run(["git","-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","-qm","install fixture"],cwd=home,check=True)
+
+
 class CLIPinTests(unittest.TestCase):
     def test_verified_default_pinned(self):
         for path, expected in {
             "worker/Dockerfile": "ARG CODEBUDDY_VERSION=2.192.0",
             "compose.yaml": "CODEBUDDY_VERSION:-2.192.0",
             ".env.example": "CODEBUDDY_VERSION=2.192.0",
-            "install.sh": "CODEBUDDY_VERSION=2.192.0",
+            "install.sh": "cli_version=2.192.0",
         }.items():
             self.assertIn(expected,(ROOT/path).read_text(),path)
 
 
     def test_legacy_latest_migrates_and_explicit_override_is_persisted(self):
         with tempfile.TemporaryDirectory() as d:
-            home=pathlib.Path(d)/"install"; home.mkdir(); (home/".git").mkdir()
+            home=pathlib.Path(d)/"install"; home.mkdir()
             for name in ("compose.yaml","hub/server.py","worker/runner.py"):
                 path=home/name; path.parent.mkdir(parents=True,exist_ok=True); path.touch()
             (home/"hub/__init__.py").write_bytes((ROOT/"hub/__init__.py").read_bytes())
+            init_install_checkout(home)
             bindir=pathlib.Path(d)/"bin";bindir.mkdir()
             for name in ("docker","chown"):
                 path=bindir/name
@@ -247,9 +256,9 @@ class CLIPinTests(unittest.TestCase):
             # The stopped-source Docker upgrade itself is a separate integration
             # gate; a stub without a database cannot prove that migration.
             installer=(ROOT/"install.sh").read_text()
-            start=installer.index("    AUTO_CLI=")
-            end=installer.index("    # Bind caller-supplied",start)
-            resolver='get_env(){ sed -n "s/^$1=//p" .env | tail -n 1; }\nfail(){ echo "$*" >&2; exit 1; }\n'+installer[start:end]+'\nprintf "%s" "$AUTO_CLI"'
+            start=installer.index("CLI_OVERRIDE=")
+            end=installer.index("\n\n}",start)
+            resolver='get_env(){ sed -n "s/^$1=//p" .env | tail -n 1; }\nfail(){ echo "$*" >&2; exit 1; }\nOPERATION=auto\n'+installer[start:end]+'\nprintf "%s" "$cli_version"'
             for member in ("admin_protocol.py","options.py"):
                 shutil.copyfile(ROOT/"hub"/member,home/"hub"/member)
             resolver_env=dict(env,PYTHONPATH=str(ROOT))
@@ -268,6 +277,21 @@ class CLIPinTests(unittest.TestCase):
 
 
 class ImagePermissionsTests(unittest.TestCase):
+    def test_hub_requirements_readable_in_restrictive_checkout(self):
+        dockerfile=(ROOT/"Dockerfile").read_text()
+        self.assertIn("chmod 644 /app/requirements.txt",dockerfile)
+        self.assertIn("Path('/app/requirements.txt').read_bytes()",dockerfile)
+        self.assertLess(dockerfile.index("chmod 644 /app/requirements.txt"),dockerfile.index("USER 10000:10000"))
+        ci=(ROOT/".github/workflows/verify.yml").read_text()
+        self.assertIn("sudo chmod 600 requirements.txt",ci)
+        self.assertIn("install.sh --upgrade-auto --confirm-ingress-blocked",ci)
+        with tempfile.TemporaryDirectory() as d:
+            dependency=Path(d)/"requirements.txt"
+            dependency.write_bytes(b"fixture")
+            dependency.chmod(0o600)
+            subprocess.run(["chmod","644",str(dependency)],check=True)
+            self.assertEqual(stat.S_IMODE(dependency.stat().st_mode),0o644)
+            self.assertEqual(dependency.read_bytes(),b"fixture")
     def test_normalize_restricted_packaged_sources(self):
         for filename,package in (("Dockerfile","hub"),("worker/Dockerfile","worker")):
             dockerfile=(ROOT/filename).read_text()
@@ -334,10 +358,11 @@ with TestClient(app,base_url="http://203.0.113.10:8765") as c:
             self.assertEqual(r.returncode,0,r.stderr+r.stdout)
     def test_install_and_upgrade_with_stub_docker(self):
         with tempfile.TemporaryDirectory() as d:
-            root=pathlib.Path(d);home=root/"install";home.mkdir();(home/".git").mkdir()
+            root=pathlib.Path(d);home=root/"install";home.mkdir()
             for path in ("compose.yaml","hub/server.py","worker/runner.py"):
                 p=home/path;p.parent.mkdir(parents=True,exist_ok=True);p.touch()
             (home/"hub/__init__.py").write_bytes((ROOT/"hub/__init__.py").read_bytes())
+            init_install_checkout(home)
             binary=root/"bin";binary.mkdir()
             for name in ("docker","chown"):
                 p=binary/name;p.write_text("#!/bin/sh\nexit 0\n");p.chmod(0o755)
@@ -381,6 +406,86 @@ if [ "$4" = hub ]; then exit "${CHECK_EXIT:-0}"; fi
             self.assertEqual(values()["HUB_BIND"],"0.0.0.0")
             self.assertEqual(values()["HUB_PORT"],"18888")
             self.assertEqual(values()["HUB_MODE"],"setup")
+
+    def test_fresh_build_failure_resumes_only_exact_private_empty_install(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);home=root/'install';home.mkdir()
+            for name in ('compose.yaml','hub/server.py','worker/runner.py'):
+                p=home/name;p.parent.mkdir(parents=True,exist_ok=True);p.touch()
+            (home/'hub/__init__.py').write_bytes((ROOT/'hub/__init__.py').read_bytes())
+            init_install_checkout(home)
+            binpath=root/'bin';binpath.mkdir()
+            docker=binpath/'docker';docker.write_text("""#!/bin/sh
+echo "$*" >> "$CALLS"
+if [ "$1" = ps ] && [ "${UNKNOWN_CONTAINER:-0}" = 1 ]; then echo aaaaaaaaaaaa; fi
+if [ "$2" = build ] && [ "${FAIL_BUILD:-0}" = 1 ]; then exit 9; fi
+if [ "$2" = exec ] && [ "$4" = worker ]; then echo local-worker; fi
+exit 0
+""");docker.chmod(0o755)
+            chown=binpath/'chown';chown.write_text('#!/bin/sh\nexit 0\n');chown.chmod(0o755)
+            calls=root/'calls';env=dict(os.environ,PATH=str(binpath)+':'+os.environ['PATH'],INSTALL_DIR=str(home),CALLS=str(calls))
+            for k in ('HUB_BASE_URL','HUB_PORT','ENABLE_CADDY','CODEBUDDY_VERSION'):env.pop(k,None)
+            def run(*args,**extra):
+                return subprocess.run(['bash',str(ROOT/'install.sh'),*args],cwd=home,env=dict(env,**extra),capture_output=True,text=True,timeout=15)
+            first=run('--https',HUB_BASE_URL='https://Example.Invalid:8443',HUB_PORT='18888',FAIL_BUILD='1')
+            self.assertNotEqual(first.returncode,0)
+            marker=home/'.agent-hub-install.new';self.assertEqual(marker.stat().st_mode&0o777,0o600)
+            raw=(home/'.env').read_bytes();m=json.loads(marker.read_text())
+            self.assertEqual(m['sha256'],hashlib.sha256(raw).hexdigest())
+            self.assertEqual(m['config']['url'],'https://example.invalid:8443')
+            self.assertNotIn('ADMIN_PASSWORD',marker.read_text())
+            self.assertNotEqual(run(HUB_PORT='18889').returncode,0)
+            self.assertNotEqual(run(UNKNOWN_CONTAINER='1').returncode,0)
+            history=home/'data/worker/old-session';history.write_text('preserve')
+            self.assertNotEqual(run().returncode,0);self.assertEqual(history.read_text(),'preserve');history.unlink()
+            (home/'.env').write_bytes(raw+b'changed')
+            self.assertNotEqual(run().returncode,0);self.assertEqual((home/'.env').read_bytes(),raw+b'changed')
+            (home/'.env').write_bytes(raw)
+            resumed=run()
+            self.assertEqual(resumed.returncode,0,resumed.stdout+resumed.stderr)
+            self.assertFalse(marker.exists())
+            old=dict(line.split('=',1) for line in raw.decode().splitlines())
+            new=dict(line.split('=',1) for line in (home/'.env').read_text().splitlines())
+            for k in ('ADMIN_PASSWORD','WORKER_TOKEN','HUB_PORT','HUB_MODE','HUB_BASE_URL'):self.assertEqual(new[k],old[k])
+            self.assertIn('127.0.0.1:18888',resumed.stdout)
+
+    def test_auto_invalid_deployment_values_refused_before_freeze_and_port_persists(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);home=root/'install';home.mkdir()
+            shutil.copytree(ROOT/'hub',home/'hub',ignore=shutil.ignore_patterns('__pycache__'))
+            (home/'worker').mkdir();(home/'worker/runner.py').touch();(home/'compose.yaml').touch()
+            init_install_checkout(home)
+            (home/'data/hub').mkdir(parents=True)
+            Store(home/'data/hub/hub.sqlite3')
+            before=b'HUB_MODE=https\nHUB_BASE_URL=https://example.invalid\nHUB_PORT=8765\nHUB_BIND=127.0.0.1\nCODEBUDDY_VERSION=2.192.0\nADMIN_PASSWORD=fixture-password\nWORKER_TOKEN=fixture-token\n'
+            (home/'.env').write_bytes(before);(home/'.env').chmod(0o600)
+            binpath=root/'bin';binpath.mkdir();docker=binpath/'docker'
+            docker.write_text('#!/bin/sh\necho "$*" >> "$CALLS"\nexit 0\n');docker.chmod(0o755)
+            calls=root/'calls';env=dict(os.environ,PATH=str(binpath)+':'+os.environ['PATH'],CALLS=str(calls),INSTALL_DIR=str(home))
+            for k in ('HUB_BASE_URL','HUB_PORT','ENABLE_CADDY','CODEBUDDY_VERSION'):env.pop(k,None)
+            for bad in ({'HUB_PORT':'0'},{'HUB_BASE_URL':'https://-bad.invalid'},
+                        {'HUB_BASE_URL':'https://good.invalid:65536'},{'HUB_BASE_URL':'https://999.1.1.1'},
+                        {'ENABLE_CADDY':'invalid'},{'CODEBUDDY_VERSION':'2.191.8'}):
+                calls.write_text('')
+                r=subprocess.run(['bash',str(ROOT/'install.sh'),'--upgrade-auto','--confirm-ingress-blocked'],cwd=home,
+                                 env=dict(env,**bad),capture_output=True,text=True,timeout=15)
+                self.assertNotEqual(r.returncode,0,r.stdout+r.stderr)
+                self.assertNotIn(' stop ',calls.read_text());self.assertNotIn(' compose build ',calls.read_text())
+                self.assertFalse((home/'.agent-hub-backup.auto').exists())
+                self.assertEqual((home/'.env').read_bytes(),before)
+            # Execute the actual resolver and env persistence block isolated
+            # from Docker. Full cold migration remains a genuine Docker gate.
+            code=(ROOT/'install.sh').read_text()
+            funcs=code[code.index('ask(){'):code.index('FRESH_MARKER=')]
+            resolver=code[code.index('resolve_config(){'):code.index('config_json(){')]
+            persistence=code[code.index('if (( ! FRESH )) && [['):code.index('if [[ "$(get_env CODEBUDDY_VERSION)"')]
+            shell='set -Eeuo pipefail\nget_env(){ sed -n "s/^$1=//p" .env | tail -n 1; }\nOLD_MODE=https;OLD_URL=https://example.invalid;REQUEST="";OPERATION=auto;FRESH=0\n'+funcs+resolver+'\nresolve_config\n'+persistence
+            r=subprocess.run(['bash','-c',shell],cwd=home,env=dict(env,HUB_PORT='18889'),capture_output=True,text=True,timeout=15)
+            self.assertEqual(r.returncode,0,r.stderr)
+            new=dict(line.split('=',1) for line in (home/'.env').read_text().splitlines())
+            self.assertEqual(new['HUB_PORT'],'18889');self.assertEqual(new['HUB_BASE_URL'],'https://example.invalid')
+            self.assertEqual(new['ADMIN_PASSWORD'],'fixture-password');self.assertEqual(new['WORKER_TOKEN'],'fixture-token')
 
 
 

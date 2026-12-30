@@ -291,6 +291,28 @@ class ManagementTests(unittest.TestCase):
         self.assertTrue(ctl.group_valid("stoploss"))
         with patch.object(ctl,"available",return_value=(1024,0)):self.s.configure(paused=True)
         self.assertTrue(self.s.settings()["paused"])
+    def test_owner_management_summary_and_authorized_detail(self):
+        oid="a"*32;stamp=int(time.time())
+        with self.s.db(True) as c:
+            m=meta(c)
+            for op,b,r in (("skills.verify",oid,{"evidence":"private-detail"}),
+                           ("storage.inspect","b"*32,{"cache_plan_id":"c"*64,"reclaimable_count":1,
+                                                      "reclaimable_bytes":100,"private":"extra-detail"})):
+                c.execute("""INSERT INTO mgmt_ops(op_id,actor_kind,actor_key,request_id,fingerprint,operation,payload,
+                    expected_revision,catalog_generation,restore_epoch,state,created,deadline,result,finished)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (b,"owner","owner",b,"f"*64,op,"{}",m["revision"],m["catalog_generation"],
+                     m["restore_epoch"],"committed_confirmed",stamp,stamp,json.dumps(r),stamp))
+        full=self.m.owner_view(self.owner)["operations"]
+        compact=self.m.owner_view(self.owner,summary=True)["operations"]
+        self.assertEqual([x["operation_id"] for x in compact],[x["operation_id"] for x in full])
+        self.assertEqual(compact[0]["result"],{"cache_plan_id":"c"*64,"reclaimable_count":1,"reclaimable_bytes":100})
+        self.assertEqual(compact[1]["result"],{})
+        self.assertEqual(self.m.owner_operation(self.owner,oid),full[1])
+        self.s.auth_put("admin","expired",{"csrf":"fixture","origin":"https://fixture.invalid"},stamp-10)
+        with self.assertRaises(ValueError):self.m.owner_operation("expired",oid)
+        with self.assertRaises(ValueError):self.m.owner_operation(self.owner,"d"*32)
+
     def test_legacy_catalog_refresh_owner_even_management_disabled(self):
         self.m.owner_enable(self.owner,self.csrf,False,owner_nonce(self.csrf,"enable:0"))
         self.s.configure(paused=True)

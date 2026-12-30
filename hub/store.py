@@ -75,10 +75,14 @@ class Store:
               review_note TEXT DEFAULT '',session_id TEXT DEFAULT '',log TEXT DEFAULT '',
               pr_url TEXT DEFAULT '',base_commit TEXT DEFAULT '',attempt INTEGER DEFAULT 1);
             CREATE INDEX IF NOT EXISTS task_status ON tasks(status,created);
+            CREATE INDEX IF NOT EXISTS task_created ON tasks(created);
+            CREATE INDEX IF NOT EXISTS task_started ON tasks(started);
+            CREATE INDEX IF NOT EXISTS task_project_created ON tasks(project_id,created);
             CREATE TABLE IF NOT EXISTS files(
               id TEXT PRIMARY KEY,task_id TEXT NOT NULL,kind TEXT NOT NULL,
               name TEXT NOT NULL,data BLOB NOT NULL,size INTEGER NOT NULL,sha256 TEXT NOT NULL,
               UNIQUE(task_id,kind,name),FOREIGN KEY(task_id) REFERENCES tasks(id));
+            CREATE INDEX IF NOT EXISTS file_kind_size ON files(kind,size);
             CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,
               event TEXT NOT NULL,task_id TEXT NOT NULL,created INTEGER NOT NULL,payload TEXT NOT NULL);
@@ -138,6 +142,13 @@ class Store:
         except BaseException:
             c.rollback(); raise
         finally: c.close()
+    @contextmanager
+    def web_db(self):
+        """Consistent owner-page read snapshot; never attempt a write or a reap."""
+        with self.db() as c:
+            c.execute("PRAGMA query_only=ON")
+            c.execute("BEGIN")
+            yield c
     def _event(self,c,event,task_id,payload):
         c.execute("INSERT INTO events(event,task_id,created,payload) VALUES(?,?,?,?)",
                   (event,task_id,now(),json.dumps(payload,ensure_ascii=False)))
@@ -184,7 +195,10 @@ class Store:
             c.execute("UPDATE settings SET value=? WHERE key='catalog_job'",(json.dumps(j),))
             mg.bump(c,not error);mg.audit(c,"worker","legacy.catalog.finish",job,j["status"])
     def catalog_status(self):
-        st=self.settings();j=st["catalog_job"]
+        return self._catalog_status(self.settings())
+    @staticmethod
+    def _catalog_status(st):
+        j=st["catalog_job"]
         ids={m["id"] for m in st["catalog"]}
         enabled=[model for model in st["enabled_models"] if model in ids]
         warning=""
@@ -200,9 +214,11 @@ class Store:
                 "warning":warning,"enforced":st["model_policy"],
                 "refresh":{k:v for k,v in j.items() if k in ("status","finished","error")}}
     def usage_totals(self):
+        with self.db() as c:return self._usage_totals(c,day_start())
+    @staticmethod
+    def _usage_totals(c,start):
         from .usage import aggregate_usage
-        with self.db() as c:
-            return aggregate_usage(json.loads(r[0]) for r in c.execute("SELECT usage FROM tasks WHERE started>=?",(day_start(),)))
+        return aggregate_usage(json.loads(r[0]) for r in c.execute("SELECT usage FROM tasks WHERE started>=?",(start,)))
     def _task(self,c,task_id):
         r=c.execute("SELECT * FROM tasks WHERE id=?",(task_id,)).fetchone()
         if not r: raise ValueError("Task not found")
@@ -300,6 +316,22 @@ class Store:
             for k in ("options","usage"):d[k]=json.loads(d[k])
             if not log: d.pop("log",None)
             else: d["log"]=d["log"][-16000:]
+            d["artifacts"]=self._files(c,task_id,"output")
+            d["inputs"]=self._files(c,task_id,"input")
+            return d
+    def web_task_detail(self,task_id,log=False):
+        # Only the Web owner requests prompt/context. The ordinary log and
+        # artifact bytes are not loaded on initial detail-page rendering.
+        fields=("id,title,instruction,mode,executor,origin,parent_id,project_id,status,created,"
+                "started,finished,timeout,worker,cancel,summary,error,review,review_note,session_id,"
+                "pr_url,base_commit,attempt,options,handoff,usage,delivery_repo,delivery_branch,"
+                "delivery_commit,delivery_base")
+        with self.web_db() as c:
+            row=c.execute("SELECT "+fields+(",log" if log else "")+" FROM tasks WHERE id=?",(task_id,)).fetchone()
+            if not row:raise ValueError("Task not found")
+            d=dict(row)
+            for k in ("options","usage"):d[k]=json.loads(d[k])
+            if log:d["log"]=d["log"][-16000:]
             d["artifacts"]=self._files(c,task_id,"output")
             d["inputs"]=self._files(c,task_id,"input")
             return d
@@ -504,28 +536,55 @@ class Store:
             if not r: raise ValueError("Artifact not found")
             return dict(r)
     def status(self):
+        # Keep the existing MCP get_worker_status behavior (including reap).
         self.reap()
         with self.db() as c:
             c.execute("BEGIN")
-            counts={r[0]:r[1] for r in c.execute("SELECT status,COUNT(*) FROM tasks GROUP BY status")}
-            workers=[dict(r) for r in c.execute("""SELECT w.*,coalesce(b.release,'') AS worker_version
-                    FROM workers w LEFT JOIN worker_builds b USING(id)
-                    WHERE seen>? ORDER BY seen DESC""",(now()-120,))]
-            settings=self.settings(c)
-            maintenance=mg.admission(c)["mode"]!="open" or bool(settings.get("backup_lock"))
-            return {"hub_version":VERSION,"maintenance":maintenance,"settings":{k:v for k,v in settings.items() if k not in ("catalog","catalog_job","backup_lock","restore_recovery_proof")},"counts":counts,"workers":workers,
-                    "today_started":c.execute("SELECT COUNT(*) FROM tasks WHERE started>=?",(day_start(),)).fetchone()[0],
-                    "credit_balance":None,"credit_note":"Check your WorkBuddy account; no verified balance API"}
+            return self._status_read(c,self.settings(c),day_start(),mg.admission(c))
+    @staticmethod
+    def _status_read(c,settings,start,gate):
+        counts={r[0]:r[1] for r in c.execute("SELECT status,COUNT(*) FROM tasks GROUP BY status")}
+        workers=[dict(r) for r in c.execute("""SELECT w.*,coalesce(b.release,'') AS worker_version
+                FROM workers w LEFT JOIN worker_builds b USING(id)
+                WHERE seen>? ORDER BY seen DESC""",(now()-120,))]
+        maintenance=gate["mode"]!="open" or bool(settings.get("backup_lock"))
+        return {"hub_version":VERSION,"maintenance":maintenance,"settings":{k:v for k,v in settings.items() if k not in ("catalog","catalog_job","backup_lock","restore_recovery_proof")},"counts":counts,"workers":workers,
+                "today_started":c.execute("SELECT COUNT(*) FROM tasks WHERE started>=?",(start,)).fetchone()[0],
+                "credit_balance":None,"credit_note":"Check your WorkBuddy account; no verified balance API"}
+    def web_snapshot(self,*,usage=False,catalog=False):
+        # One snapshot, no writer lock. Background and claim reapers retain
+        # responsibility for expiring leases, old logs and auth records.
+        with self.web_db() as c:
+            st=self.settings(c);gate=mg.admission(c);start=day_start()
+            status=self._status_read(c,st,start,gate)
+            status["health_fence"]=bool(gate["health_fence"])
+            result={"status":status,"settings":{k:v for k,v in st.items() if k not in ("catalog_job","backup_lock","restore_recovery_proof")}}
+            if usage:result["usage"]=self._usage_totals(c,start)
+            if catalog:
+                result["catalog"]=self._catalog_status(st)
+                # Evidence of a successful directory refresh, not the most
+                # recent failed attempt or guessed model/account usage.
+                legacy=st["catalog_job"]
+                legacy=legacy.get("finished") if legacy.get("status")=="succeeded" else None
+                recorded=c.execute("""SELECT MAX(created) FROM mgmt_audit
+                      WHERE effect='legacy.catalog.finish' AND state='succeeded'""").fetchone()[0]
+                managed=c.execute("""SELECT MAX(finished) FROM mgmt_ops
+                      WHERE operation='models.refresh' AND state='committed_confirmed'""").fetchone()[0]
+                result["catalog"]["observed_at"]=max((t for t in (legacy,recorded,managed) if type(t) is int and t>0),default=None)
+            return result
     def events(self,after=0,limit=50):
         with self.db() as c: return [dict(r) for r in c.execute("SELECT * FROM events WHERE seq>? ORDER BY seq LIMIT ?",(after,min(limit,100)))]
     def clients(self):
         with self.db() as c:
-            clients=[]
-            for r in c.execute("SELECT key,value FROM auth WHERE kind='client' ORDER BY rowid DESC"):
-                v=json.loads(r["value"])
-                n=c.execute("SELECT COUNT(*) FROM auth WHERE kind='refresh' AND expires>? AND json_extract(value,'$.client_id')=?",(now(),r["key"])).fetchone()[0]
-                clients.append({"id":r["key"],"name":v.get("client_name") or "MCP client","active":n})
-            return clients
+            # The refresh rows are counted once, rather than once per client.
+            return [{"id":r["key"],"name":json.loads(r["value"]).get("client_name") or "MCP client","active":r["active"]} for r in c.execute("""
+                WITH counts AS (
+                    SELECT json_extract(value,'$.client_id') AS client_id,COUNT(*) AS n
+                    FROM auth WHERE kind='refresh' AND expires>? GROUP BY client_id
+                )
+                SELECT a.key,a.value,COALESCE(counts.n,0) AS active FROM auth a
+                LEFT JOIN counts ON counts.client_id=a.key
+                WHERE a.kind='client' ORDER BY a.rowid DESC""",(now(),))]
     def revoke_client(self,client_id):
         from .admin_auth import revoke_client
         with self.db(True,kind="stoploss") as c:

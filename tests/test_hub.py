@@ -176,6 +176,13 @@ class HubTest(unittest.TestCase):
             headers=new_headers
             # Admin login/authenticated artifact download and CSRF protection.
             self.assertEqual(c.get("/",follow_redirects=False).status_code,303)
+            denied_models=c.get("/executors",follow_redirects=False)
+            self.assertEqual(denied_models.status_code,303)
+            self.assertNotIn("积分倍率",denied_models.text)
+            before_settings=store.settings()
+            denied_save=c.post("/action",headers=origin,data={"do":"models","enabled_models":"fake-fast"},follow_redirects=False)
+            self.assertEqual((denied_save.status_code,denied_save.headers["location"]),(303,"/login"))
+            self.assertEqual(store.settings()["enabled_models"],before_settings["enabled_models"])
             self.assertEqual(c.post("/login",headers={"Origin":"null"},data={"password":"a"*24},follow_redirects=False).status_code,403)
             self.assertEqual(c.post("/login",headers={"Origin":"https://untrusted.example"},data={"password":"a"*24},follow_redirects=False).status_code,403)
             self.assertEqual(c.post("/login",headers=origin,data={"password":"wrong"},follow_redirects=False).status_code,401)
@@ -196,9 +203,40 @@ class HubTest(unittest.TestCase):
                 self.assertEqual(c.get(path).status_code,200,path)
             self.assertEqual(c.post("/action",headers=origin,data={"csrf":csrf,"do":"catalog"},follow_redirects=False).status_code,303)
             catalog=c.post("/worker/claim",headers=H,json={"worker":"test","worker_version":VERSION,"version":"fixture-cli"}).json()["maintenance"]
-            self.assertEqual(c.post("/worker/catalog",headers=H,json={"worker":"test","id":catalog["id"],"lease":catalog["lease"],"items":[{"id":"fake-fast","name":"Fast","max_input":64000,"credits":"x0.1","efforts":["low"]}]}).status_code,200)
-            self.assertIn("fake-fast",c.get("/executors").text)
-            self.assertEqual(c.post("/action",headers=origin,data={"csrf":csrf,"do":"models","enabled_models":"fake-fast","model":"fake-fast","model_policy":"on"},follow_redirects=False).status_code,303)
+            model_items=[
+                {"id":"fake-fast","name":"DeepSeek Flash","max_input":64000,"credits":"x0.00","efforts":["low"]},
+                {"id":"fake-fast-paid","name":"DeepSeek Flash","max_input":64000,"credits":"x0.03","efforts":["low"]},
+                {"id":"fake-other","name":"Other","max_input":64000,"credits":"x0.08","efforts":["low"]},
+                {"id":"fake-unknown","name":"Unknown","efforts":[]},
+                {"id":"fake-zero","name":"Zero","max_input":64000,"credits":0,"efforts":[]},
+            ]
+            self.assertEqual(c.post("/worker/catalog",headers=H,json={"worker":"test","id":catalog["id"],"lease":catalog["lease"],"items":model_items}).status_code,200)
+            page=c.get("/executors")
+            self.assertEqual(page.status_code,200)
+            self.assertIn('<th scope="col">积分倍率</th>',page.text)
+            self.assertIn('刷新账户模型（不发起推理）',page.text)
+            from hub.web import dt
+            self.assertIn(dt(store.catalog_status()["refresh"]["finished"]),page.text)
+            rows=re.findall(r"<tr>.*?</tr>",page.text,re.S)
+            for item,rate in zip(model_items,("x0.00","x0.03","x0.08","未知","0")):
+                with self.subTest(model=item["id"]):
+                    row=next(r for r in rows if 'class="model-id">'+item["id"]+'</div>' in r)
+                    self.assertIn('<td class="model-rate">'+rate+'</td>',row)
+                    self.assertIn('<strong>'+item["name"]+'</strong>',row)
+                    if item.get("max_input") is not None:self.assertIn("64000 token",row)
+                    else:self.assertNotIn("未知 token",row);self.assertNotIn("未报告",row)
+                    self.assertIn('name="enabled_models" type="checkbox" value="'+item["id"]+'"',row)
+            save_models={"csrf":csrf,"do":"models","enabled_models":"fake-fast","model":"fake-fast","model_policy":"on","context_window":"64k","effort":"low"}
+            self.assertEqual(c.post("/action",headers=origin,data={**save_models,"csrf":"wrong"},follow_redirects=False).status_code,403)
+            self.assertEqual(c.post("/action",headers=origin,data=save_models,follow_redirects=False).status_code,303)
+            self.assertEqual((store.settings()["context_window"],store.settings()["effort"]),("64k","low"))
+            rows=re.findall(r"<tr>.*?</tr>",c.get("/executors").text,re.S)
+            for item in model_items:
+                row=next(r for r in rows if 'class="model-id">'+item["id"]+'</div>' in r)
+                enabled=item["id"]=="fake-fast"
+                self.assertIn("已启用" if enabled else "未启用",row)
+                self.assertEqual(' checked aria-label=' in row,enabled)
+                self.assertIn('<td class="model-rate">',row)
             self.assertEqual(c.post("/action",headers=origin,data={"csrf":csrf,"do":"test"},follow_redirects=False).status_code,303)
             t=c.post("/worker/claim",headers=H,json={"worker":"test","worker_version":VERSION,"version":"fixture-cli"}).json()["task"]
             self.assertEqual(t["model"],"fake-fast")
@@ -777,6 +815,55 @@ class LockedWriterTests(unittest.TestCase):
         self.assertFalse(result.json()["result"].get("isError"))
         self.assertEqual(len(self.store.list()), 1)
 
+
+
+class WebV042LayoutTests(unittest.TestCase):
+    def test_owner_pages_defer_project_forms_log_and_management_evidence(self):
+        # Isolated actual HTTPS Web app, no model calls or external requests.
+        import subprocess
+        script=r'''
+import json,time,sqlite3,threading
+from starlette.testclient import TestClient
+from hub.server import app,store
+n=int(time.time());pid='a'*32;tid='b'*32;oid='c'*32
+with store.db(True) as db:
+    db.execute("INSERT INTO projects(id,name,repo,branch,token,rules,knowledge_bank,options,enabled,last_check) VALUES(?,?,?,?,?,?,?,?,?,?)",(pid,'Fixture project','example/project','main','FIXTURE_TOKEN_MUST_NOT_RENDER','FIXTURE_PROJECT_RULE','','{}',1,'{}'))
+    db.execute("INSERT INTO tasks(id,title,instruction,mode,executor,origin,status,created,started,finished,timeout,summary,log,usage,options) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",(tid,'Fixture task','instruction','text','workbuddy','fixture','succeeded',n,n,n,1800,'FIXTURE_RESULT','FIXTURE_LOG_MUST_BE_ON_DEMAND','{"credits":0,"credit_status":"known"}','{}'))
+    epoch=db.execute("SELECT restore_epoch FROM mgmt_meta").fetchone()[0]
+    db.execute("INSERT INTO mgmt_ops(op_id,actor_kind,actor_key,request_id,fingerprint,operation,payload,expected_revision,catalog_generation,restore_epoch,state,created,deadline,result,finished) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",(oid,'owner','fixture','request-1','d'*64,'storage.inspect','{}',1,1,epoch,'committed_confirmed',n,n,json.dumps({'evidence':'FIXTURE_PRIVATE_EVIDENCE','cache_plan_id':'e'*64,'reclaimable_count':1}),n))
+with TestClient(app,base_url='https://fixture.invalid') as c:
+    for q in ('/projects?edit='+pid,'/task/'+tid+'?log=1','/manage/operation/'+oid):
+        assert c.get(q,follow_redirects=False).status_code==303
+    assert c.post('/login',headers={'Origin':'https://fixture.invalid'},data={'password':'f'*24},follow_redirects=False).status_code==303
+    assert 'FIXTURE_PROJECT_RULE' not in c.get('/projects').text
+    project=c.get('/projects?edit='+pid)
+    assert project.status_code==200 and 'FIXTURE_PROJECT_RULE' in project.text and 'FIXTURE_TOKEN_MUST_NOT_RENDER' not in project.text
+    assert c.get('/projects?edit='+'f'*32).status_code==404
+    task=c.get('/task/'+tid).text
+    assert task.index('FIXTURE_RESULT')<task.index('执行参数') and '已报告积分 0' in task and 'FIXTURE_LOG_MUST_BE_ON_DEMAND' not in task
+    assert 'FIXTURE_LOG_MUST_BE_ON_DEMAND' in c.get('/task/'+tid+'?log=1').text
+    main=c.get('/manage').text
+    assert 'FIXTURE_PRIVATE_EVIDENCE' not in main and '/manage/operation/'+oid in main
+    evidence=c.get('/manage/operation/'+oid)
+    assert evidence.status_code==200 and 'FIXTURE_PRIVATE_EVIDENCE' in evidence.text and '申请清理可重建缓存' in evidence.text
+    assert c.get('/manage/operation/'+'f'*32).status_code==404
+    # Registered auth, CSP and no-store retained on newly lazy pages.
+    assert evidence.headers['cache-control']=='no-store' and "form-action 'self'" in evidence.headers['content-security-policy']
+    assert c.post('/manage/action',headers={'Origin':'https://bad.invalid'},data={'do':'request','operation':'storage.inspect'},follow_redirects=False).status_code==403
+    ready=threading.Event();release=threading.Event()
+    def writer():
+        db=sqlite3.connect(store.path);db.execute('BEGIN IMMEDIATE');ready.set();release.wait(3);db.rollback();db.close()
+    t=threading.Thread(target=writer);t.start();assert ready.wait(1)
+    try:
+        start=time.monotonic()
+        for path in ('/','/executors','/projects','/manage','/task/'+tid):assert c.get(path).status_code==200,path
+        assert time.monotonic()-start<2, 'owner GET blocked by writer'
+    finally:release.set();t.join()
+'''
+        with tempfile.TemporaryDirectory() as d:
+            env={**os.environ,"HUB_DB":str(Path(d)/"web-v042.sqlite3"),"HUB_MODE":"https","HUB_BASE_URL":"https://fixture.invalid","ADMIN_PASSWORD":"f"*24,"WORKER_TOKEN":"a"*40,"ALLOW_HTTP_DEV":"0","PYTHONDONTWRITEBYTECODE":"1"}
+            p=subprocess.run([sys.executable,"-c",script],cwd=Path(__file__).resolve().parents[1],env=env,capture_output=True,text=True,timeout=30)
+            self.assertEqual(p.returncode,0,p.stdout+"\n"+p.stderr)
 
 if __name__ == "__main__":
     unittest.main()
