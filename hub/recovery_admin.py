@@ -469,6 +469,9 @@ def _validate_completion(value):
 
 
 def read_auto_marker(path):
+    # Keep the historical mode/tls/caddy fields: they are part of old
+    # exact completion proofs. New installer writes only HTTPS/loopback,
+    # tls=0 and an empty proxy marker; old records are never rewritten.
     fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
     with os.fdopen(fd,'rb') as f:
         st=os.fstat(f.fileno())

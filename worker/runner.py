@@ -313,12 +313,14 @@ def collect_results(root,baseline,with_changes,output,*,allow_patch=True,raw=Fal
     deadline=time.monotonic()+45
     def invoke(phase,option):
         args=[sys.executable,"-m","worker.runner",phase,str(root),baseline or "",str(option)]
+        remaining=deadline-time.monotonic()
+        if remaining<=0:return {"collection_error":"collector timed out"}
         try:
-            result=subprocess.run(args,env=user_env(),capture_output=True,timeout=deadline-time.monotonic(),**user_args())
+            result=subprocess.run(args,env=user_env(),capture_output=True,timeout=remaining,**user_args())
         except subprocess.TimeoutExpired:
             return {"collection_error":"collector timed out"}
         if result.returncode==65:
-            return {"collection_error":"repo-review.patch is reserved for the project diff"}
+            return {"collection_error":"repo-review.patch is reserved for the project diff",**({"patch_budget":0} if phase=="--collect" and with_changes else {})}
         if result.returncode:
             return {"collection_error":"check output paths, size limits and Git workspace"}
         return json.loads(result.stdout)
@@ -326,7 +328,8 @@ def collect_results(root,baseline,with_changes,output,*,allow_patch=True,raw=Fal
     files=invoke("--collect",with_changes)
     output["artifacts"]=files.get("artifacts",{})
     problem=files.get("collection_error")
-    if with_changes and "patch_budget" in files:
+    if with_changes:output["changes"]=[]
+    if with_changes and "patch_budget" in files and problem not in ("workspace storage failure","workspace symlink forbidden","collector timed out"):
         project=invoke("--raw-changes" if raw else "--changes",files["patch_budget"] if allow_patch else 0)
         # Keep valid changes for private recovery after partial output failures.
         # Any error prevents publication. Storage failures must always halt claims.
@@ -619,19 +622,32 @@ def main():
 
 def collect_entry(root,baseline,project):
     root=pathlib.Path(root);out=root/"out"
-    if out.is_symlink():raise ValueError("Workspace symlink forbidden")
     errors=set()
-    files=collect(out,errors)
-    result={"artifacts":files}
-    if baseline and any(name.casefold().split("/")[0]=="repo-review.patch" for name in files):
-        raise SystemExit(65)
-    if (root/"workspace").is_symlink():
-        result["collection_error"]="workspace symlink forbidden"
+    try:
+        if out.is_symlink():raise ValueError("Output symlink forbidden")
+        files=collect(out,errors)
+        result={"artifacts":files}
+    except ValueError:
+        # An invalid/over-budget ordinary report is not a failed Git baseline.
+        # Discard the incomplete ordinary result and allow private, bounded
+        # Git recovery without allocating an additional artifact budget.
+        result={"artifacts":{},"collection_error":"check output paths, size limits and Git workspace"}
+        files={}
+    except OSError as exc:
+        errors.add(exc.errno);files={};result={"artifacts":{},"collection_error":"unreadable output"}
     if errors:
         result["collection_error"]="workspace storage failure" if errors & STORAGE_ERRNOS else "unreadable output"
-    if project=="True":
+    if (root/"workspace").is_symlink() and result.get("collection_error")!="workspace storage failure":
+        result["collection_error"]="workspace symlink forbidden"
+    if baseline and any(name.casefold().split("/")[0]=="repo-review.patch" for name in files):
+        # Never hide a genuine storage/workspace fault behind an ordinary
+        # reserved-name diagnostic, nor deliver an agent-authored review patch.
+        if result.get("collection_error") in ("workspace storage failure","workspace symlink forbidden"):
+            result["artifacts"]={};files={}
+        else:raise SystemExit(65)
+    if project=="True" and result.get("collection_error") not in ("workspace storage failure","workspace symlink forbidden"):
         remaining=MAX_TOTAL-sum(len(base64.b64decode(v)) for v in files.values())
-        result["patch_budget"]=min(MAX_FILE,remaining) if len(files)<MAX_FILES else 0
+        result["patch_budget"]=min(MAX_FILE,remaining) if len(files)<MAX_FILES and not result.get("collection_error") else 0
     print(json.dumps(result))
 
 def collect_git(root,baseline,patch_budget,raw=False):

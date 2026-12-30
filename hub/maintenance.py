@@ -13,7 +13,17 @@ def expire_catalog(conn, job, timestamp):
     """Caller holds the same write lock as the worker's catalog claim."""
     if (job.get("status") in ("queued", "running") and type(job.get("expires")) is int
             and 0 < job["expires"] < timestamp):
+        identity=job.get("id")
         job = {"status": "failed", "error": "Catalog request expired", "finished": timestamp}
+        # Shared modern sweep/claim/gate path. Persist the terminal sequence
+        # with the job; old schema archives still need no management table.
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mgmt_audit'").fetchone():
+            from . import management as mg
+            mg.bump(conn)
+            if isinstance(identity,str) and re.fullmatch(r"[0-9a-f]{32}",identity):
+                job["id"]=identity
+                job["finish_seq"]=mg.audit(conn,"system","legacy.catalog.expired",identity,"failed")
+            else:mg.audit(conn,"system","legacy.catalog.expired","","failed")
         conn.execute("UPDATE settings SET value=? WHERE key='catalog_job'", (json.dumps(job),))
     return job
 

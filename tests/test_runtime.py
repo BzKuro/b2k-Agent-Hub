@@ -30,7 +30,7 @@ from worker.outbox import Outbox
 from worker.recovery import export_changes
 
 
-BASE = "http://localhost:8080"
+BASE = "https://localhost:8080"
 
 
 
@@ -196,10 +196,17 @@ d.chmod(0)
                     self.assertIn(f'name="{field}"', page)
                 data = dict(csrf=csrf, do="models", enabled_models="new", model="new",
                             context_window="128k", model_policy="on", effort="")
-                self.assertEqual(c.post("/action", data={**data, "effort":"high"},
+                origin={"Origin":BASE}
+                self.assertEqual(c.post("/action", headers=origin,data={**data, "effort":"high"},
                                         follow_redirects=False).status_code, 400)
                 self.assertEqual(self.s.settings()["model"], "old")
-                self.assertEqual(c.post("/action", data=data, follow_redirects=False).status_code, 303)
+                proposed=c.post("/action",headers=origin,data=data,follow_redirects=False)
+                self.assertEqual(proposed.status_code,303)
+                preview=c.get(proposed.headers['location'])
+                self.assertEqual(preview.status_code,200)
+                from html import unescape
+                approved={k:unescape(re.search(r'name="'+k+r'" value="([^"]+)"',preview.text)[1]) for k in ('proposal_id','expires','effect_digest','signature')}
+                self.assertEqual(c.post('/manage/action',headers=origin,data={**approved,'csrf':csrf,'do':'approve','password':os.environ['ADMIN_PASSWORD']},follow_redirects=False).status_code,303)
                 self.assertTrue(self.s.settings()["model_policy"])
                 self.assertTrue(self.s.settings()["paused"])
                 self.assertIs(isolated.list_models()["default_available"], True)

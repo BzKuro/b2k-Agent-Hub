@@ -1,39 +1,24 @@
 # 部署与运维
 
-升级时若存在遗留标记，新安装器先按原归档、实际镜像、配置及已提交维护记录核验已完成事务；合法新参数才开启新的事务，旧归档保留。若原事务未完成，继续使用原版本及原参数；关键证据缺失或不一致时，保持入口关闭，不手动删除标记或修改数据库。可依据下方已审查的冷备份/恢复流程独立核对当前数据后恢复。内置 Caddy 使用公开 443；非标准 HTTPS 端口请用外部反代，后台端口独立。
+升级时若存在遗留标记，新安装器先按原归档、实际镜像、配置及已提交维护记录核验已完成事务；合法新参数才开启新的事务，旧归档保留。若原事务未完成，继续使用原版本及原参数；关键证据缺失或不一致时，保持入口关闭，不手动删除标记或修改数据库。可依据下方已审查的冷备份/恢复流程独立核对当前数据后恢复。公开访问必须使用外部 HTTPS 反代，公开端口与后台端口独立。
 
 ## 一键部署（Debian / Ubuntu + Docker Compose v2）
 
-准备 Docker、Compose v2、Git、OpenSSL、可信本机 Python 3。推荐 1 核 2 GiB、30 GB；默认并发 1。初次测试无需域名。
+准备 Docker、Compose v2、Git、OpenSSL、可信本机 Python 3。推荐 1 核 2 GiB、30 GB；默认并发 1。准备有效的 HTTPS 域名与外部反代。
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/BzKuro/b2k-Agent-Hub/main/install.sh)
 ```
 
-安装器提供两个模式，生成随机密码并启动 Hub / Worker，默认目录 `/opt/b2k-agent-hub`。源码不含账号、令牌或用户配置。需要 root 或可管理 Docker 及目录权限的用户。不要把输出中的管理员密码发给模型。
+安装器询问公开 HTTPS 地址并生成随机密码，启动 Hub / Worker，默认目录 `/opt/b2k-agent-hub`。需要 root 或可管理 Docker 及目录权限的用户。不要把输出中的管理员密码发给模型。
 
-### 1. IP + 端口（临时测试，默认）
+在 1Panel / Nginx 等反代中配置 HTTPS 证书，仅将 TLS 入口代理到 `http://127.0.0.1:8765`（后台端口可修改）。公开 HTTP 端口关闭或仅重定向 HTTPS，不向 Hub 转发请求。保留原始 Host **及端口**（Nginx `proxy_set_header Host $http_host;`），禁止外部访问 `/worker/*`，请求体上限建议 48 MiB、超时至少 60 秒。Hub 不信任任意代理头来判断 TLS；TLS 终止由外部反代负责。Hub 与 Worker 的内部 HTTP、自检及回环代理无需额外证书。
 
-安装时选 **1**，输入 VPS IPv4 和后台端口（默认 8765），完成后直接访问 `http://VPS_IP:8765`。无需配置 1Panel 反代、域名或 TLS。可正常在后台新建文本/工作区任务、验证 CLI 登录和免费积分、查看结果及下载成果。此模式不注册 MCP/OAuth 端点，也禁用 GitHub 项目、凭据配置和远程 WorkBuddy 管理。
-
-**HTTP 不加密**：建议先在云防火墙或宿主机防火墙限制该 TCP 端口仅允许自己的来源 IP（Docker 发布端口要结合其防火墙规则），仅处理测试数据。若能使用 SSH 隧道，安装时填写 `127.0.0.1`，安装器会自动绑定回环地址。已有安装修改绑定地址也需要先完成下文的冻结/冷备份流程，再重建并核对端口映射。不要在公网 HTTP 模式中提交秘密、个人资料或生产任务；测试结束后及时切换 HTTPS。HTTP 后台的密码不会继续作为 HTTPS 管理员密码。
-
-非交互安装示例（将示例地址替换为实际 VPS IPv4）：
+非交互安装：
 
 ```bash
-HUB_BASE_URL=http://203.0.113.10:8765 bash <(curl -fsSL https://raw.githubusercontent.com/BzKuro/b2k-Agent-Hub/main/install.sh) --setup
+HUB_BASE_URL=https://hub.example.com HUB_PORT=8765 bash install.sh
 ```
-
-### 2. HTTPS 域名（正式 MCP 接入）
-
-安装时选 **2**，输入 HTTPS 域名。已有 IP 测试部署切换 HTTPS 时，先关闭所有外部及本机绕行入口，按[运维与迁移](#运维与迁移)使用 `bash install.sh --upgrade-auto --confirm-ingress-blocked --https`，明确 HTTPS 域名。旧版和历史恢复须走手工流程。保留已有 SQLite、任务成果及 WorkBuddy 登录目录；从 HTTP 切换会生成新管理员密码，原 HTTP 会话不能继续用于管理。不得把已有正式 HTTPS 安装降级为 HTTP 测试模式。
-
-- **已有 1Panel / Nginx**：在面板建站，反代 `http://127.0.0.1:8765`（如果安装时修改了端口，使用该端口），保留原始 Host 头、启用 HTTPS、禁止外部访问 `/worker/*`，请求体上限建议 48 MiB、超时至少 60 秒。不需要另起反代。
-- **空白 VPS**：80/443 无占用且 DNS 已生效，可使用内置 Caddy 自动 TLS。安装时：
-  ```bash
-  ENABLE_CADDY=1 bash <(curl -fsSL https://raw.githubusercontent.com/BzKuro/b2k-Agent-Hub/main/install.sh) --https
-  ```
-  从已安装 v0.4.0+ 测试模式切换时，关闭所有入站入口，执行 `ENABLE_CADDY=1 bash install.sh --upgrade-auto --confirm-ingress-blocked --https`。
 
 打开域名并使用安装器输出的随机密码登录后台。健康检查：`curl -fsS https://你的域名/healthz`。
 
@@ -71,11 +56,17 @@ git pull --ff-only
 bash install.sh --upgrade-auto --confirm-ingress-blocked
 ```
 
-在同一本机维护锁下检查归档目标空间、冻结写入、排空并密封冷快照（私有 `.agent-hub-backup.<epoch>.tar.gz`），重建 Hub/Worker，核对当前源码、实际镜像、CLI、SQLite、Worker 身份与持久管理证据。只有本次原地升级的持久绑定通过核验才自动解除维护栅栏，保留操作员暂停和独立健康锁。外部入口由 owner 核对实际新服务后恢复，内置 Caddy 在验证完成前保持关闭。管理开关、旧管理授权和待配对码在升级后失效；现有 jobs 授权保留，可按使用指南重新配对。
+在同一本机维护锁下检查归档目标空间、冻结写入、排空并密封冷快照（私有 `.agent-hub-backup.<epoch>.tar.gz`），重建 Hub/Worker，核对当前源码、实际镜像、CLI、SQLite、Worker 身份与持久管理证据。只有本次原地升级的持久绑定通过核验才自动解除维护栅栏，保留操作员暂停和独立健康锁。外部入口由 owner 核对实际新服务后恢复。管理开关、旧管理授权和待配对码在升级后失效；现有 jobs 授权保留，可按使用指南重新配对。
 
-需要在 HTTPS 域名不变时修改后台反代端口，可执行 `HUB_PORT=18888 bash install.sh --upgrade-auto --confirm-ingress-blocked`，然后更新 1Panel/Nginx 反代到新端口。HTTPS URL 的公开端口与容器后台端口独立；HTTP 测试模式的 URL 端口与显式 `HUB_PORT` 则必须一致。部署参数在冻结前解析并校验。
+需要在 HTTPS 域名不变时修改后台反代端口，可执行 `HUB_PORT=18888 bash install.sh --upgrade-auto --confirm-ingress-blocked`，然后更新 1Panel/Nginx 反代到新端口。HTTPS URL 的公开端口与容器后台端口独立。部署参数在冻结前解析并校验。
 
-失败时保持外部入口关闭；检查错误，使用同一源码重试；安装器复用已记录的最终模式、地址、端口、监听、TLS 和 CLI 选择，不再要求重复输入，若显式提供不同配置则拒绝。若有不匹配的维护栅栏、源身份、归档或故障证据，停止并按手工恢复流程处理。不要删除数据库、重建空实例或用旧快照覆盖当前数据。
+失败时保持外部入口关闭；检查错误，使用同一源码重试；安装器复用已记录的最终地址、端口、监听和 CLI 选择，不再要求重复输入，若显式提供不同配置则拒绝。若有不匹配的维护栅栏、源身份、归档或故障证据，停止并按手工恢复流程处理。不要删除数据库、重建空实例或用旧快照覆盖当前数据。
+
+### 旧公网 HTTP 或内置 Caddy 安装（v0.4.4 及以前）
+
+- **已有 HTTP 工作区**：先准备外部 HTTPS 并隔离全部入口。保留原数据库，显式设置新地址执行 `HUB_BASE_URL=https://hub.example.com bash install.sh --upgrade-auto --confirm-ingress-blocked`。管理员密码将轮换，原 HTTP 会话失效；任务、成果和 Worker 数据保留。中断重试以当前私有 `.env` 密码为准，不要沿用旧密码。历史 HTTP 归档按隔离恢复流程办理，同样在 `--recover` 时显式提供 HTTPS 地址。
+- **曾启用内置 Caddy**：先配置外部 HTTPS 反代，在可信旧源码上完成真正未完成的旧事务；隔离外部入口，用旧 Compose 的 `docker compose --profile tls ps -a caddy` 确认旧服务，必要时由本人执行 `docker compose --profile tls stop caddy`。若已拉取新版，使用 Docker 查看实际旧容器的 Compose 项目、服务和安装目录标签，确认后仅停止该旧容器，无需为了已完成的升级切回旧源码。新版在维护前及放行前检查本安装的旧服务必须已停止，不自动停删容器或证书数据。核实外部反代已准备好后，在正常升级命令后加 `--confirm-external-https`；旧容器可以保留为停止状态（此后仍需明确确认，或自行删除已核实的旧容器，保留证书数据）。已完成且证据充足的旧升级标记由新版核验退休，无需切回旧源码重做。
+- **正常的外部 HTTPS 部署**（包括 1Panel）：沿用上文正常升级命令，无需任何额外确认参数。
 
 ### 普通备份及手工最终升级快照
 
@@ -123,7 +114,7 @@ docker compose run -T --rm --no-deps --pull never --entrypoint python hub -m hub
 docker compose run -T --rm --no-deps --pull never --entrypoint python hub -m hub.maintenance release-recovery EPOCH --confirm-reviewed --confirm-restored
 ```
 
-放行不会解除独立健康锁/操作者暂停。如果原部署使用内置 Caddy，确认放行成功后再执行 `docker compose --profile tls up -d --no-deps caddy`，并核对外部入口。若恢复未决或无法确定原操作生效，保留保护门，不重做、不手工编辑回执、不自动回滚未知效果。回退版本必须以最新已确认写的密封快照为基础，不能将早期快照直接覆盖新数据；旧镜像不得在新版恢复态直接开放写入口。
+放行不会解除独立健康锁/操作者暂停。确认放行成功、实际 TLS 入口正常后，由 owner 恢复外部反代。若恢复未决或无法确定原操作生效，保留保护门，不重做、不手工编辑回执、不自动回滚未知效果。回退版本必须以最新已确认写的密封快照为基础，不能将早期快照直接覆盖新数据；旧镜像不得在新版恢复态直接开放写入口。
 
 **归档含 SQLite、.env、WorkBuddy 登录、回传及托管日志，是敏感凭据资料。** 私自保存、不上传仓库、不并行运行旧账号副本。Hub 和 Worker 各自的专用控制写余量与磁盘/台账预算会阻止低空间时的新工作；确需释放专用 reserve 的止损/对账后，冷维护核对，恢复空间与专用保留文件后再放行。普通任务的大成果回传不使用止损或管理回执保留空间；低空间时返回可重试错误，Worker 保留原回传证据。预留组一旦消耗，新管理/任务写入停止，直到冷维护恢复。不可手工清理 journal、receipt/guard 或未知文件。仅在双端已物理停止、全入口关闭、无未决证据且已有验证快照时，可信本机可重新武装专属控制预留：
 

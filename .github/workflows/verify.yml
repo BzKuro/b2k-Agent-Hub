@@ -42,7 +42,7 @@ jobs:
           # Reproduce root installs with umask 077: public requirements
           # arrive as 0600. Image proof must remain readable as UID10000.
           sudo chmod 600 requirements.txt
-          sudo env HUB_BASE_URL=http://127.0.0.1:18765 bash install.sh --setup | sed '/管理员密码/d'
+          sudo env HUB_BASE_URL=https://fixture.invalid HUB_PORT=18765 bash install.sh --https | sed '/管理员密码/d'
           sudo docker compose exec -T --user 10001:10001 worker env -u WORKER_TOKEN -u HUB_INTERNAL_URL python3 -m worker.selftest
           sudo bash scripts/backup.sh "$owned/test-only.tar.gz"
           sudo tar -tzf "$owned/test-only.tar.gz" | grep -Fx data/hub/hub.sqlite3
