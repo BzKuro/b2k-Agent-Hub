@@ -49,8 +49,14 @@ class ManagementTests(unittest.TestCase):
         self.s.auth_put("client",cid,{"client_id":cid})
         with self.s.db(True) as c:
             family=create_family(c,cid,list(scope),t,groups=groups if "worker.manage" in scope else (),expires=t+600,approval_hash="a"*64 if "worker.manage" in scope else "")
-            record={"client_id":cid,"scopes":list(scope),"family_id":family["family_id"],"restore_epoch":family["restore_epoch"],"grant_epoch":family["grant_epoch"],"resource":"https://fixture.invalid/mcp","subject":"owner","expires_at":t+600}
-            c.execute("INSERT INTO auth VALUES(?,?,?,?)",("access",hashlib.sha256(token.encode()).hexdigest(),json.dumps(record),t+600))
+            # Match the actual issuer's mutually linked, unique access and
+            # refresh records, rather than fabricating an orphan family.
+            access_key=hashlib.sha256(token.encode()).hexdigest()
+            refresh_key=hashlib.sha256(os.urandom(32)).hexdigest()
+            attrs={"client_id":cid,"scopes":list(scope),"family_id":family["family_id"],"restore_epoch":family["restore_epoch"],"grant_epoch":family["grant_epoch"],"subject":"owner","expires_at":t+600}
+            record={**attrs,"resource":"https://fixture.invalid/mcp","paired":refresh_key}
+            c.execute("INSERT INTO auth VALUES(?,?,?,?)",("access",access_key,json.dumps(record),t+600))
+            c.execute("INSERT INTO auth VALUES(?,?,?,?)",("refresh",refresh_key,json.dumps({**attrs,"paired":access_key}),t+600))
         return token
     def api(self,action,body):
         f={"admin/observe":self.m.worker_observe,"admin/claim":self.m.worker_claim,"admin/begin":self.m.worker_begin,
@@ -397,9 +403,92 @@ class ManagementTests(unittest.TestCase):
         from hub.admin_auth import resolve_actor
         with self.s.db() as c:self.assertEqual(resolve_actor(c,self.token)["kind"],"jobs")
         self.m.owner_enable(self.owner,self.csrf,True,owner_nonce(self.csrf,"enable:1"))
-        with self.assertRaises(ValueError):self.m.call(self.token,"status",{})
+        # The old authority did not return. A valid jobs family may now
+        # request a new pairing, but gets no private status/revision.
+        challenge=self.m.call(self.token,"status",{})
+        self.assertEqual(challenge["state"],"pairing_required")
+        self.assertNotIn("revision",challenge)
         new=self.grant()
         self.assertTrue(self.m.call(new,"status",{})["enabled"])
+
+    def pair(self,jobs,groups=P.GROUPS):
+        r=self.m.call(jobs,"status",{})
+        self.assertEqual(r["state"],"pairing_required")
+        self.assertNotIn("revision",r)
+        self.assertNotIn("worker",r)
+        preview=self.m.owner_pair_preview(self.owner,self.csrf,r["challenge"])
+        self.assertEqual(preview["details"]["family_id"],r["family_id"])
+        with self.assertRaises(ValueError):self.m.owner_pair_approve(self.owner,self.csrf,r["challenge"],"invalid",groups,86400)
+        self.m.owner_pair_approve(self.owner,self.csrf,r["challenge"],preview["nonce"],groups,86400)
+        with self.assertRaises(ValueError):self.m.owner_pair_approve(self.owner,self.csrf,r["challenge"],preview["nonce"],groups,86400)
+        return r["family_id"]
+
+    def test_pair_revoke_before_h_and_regrant_never_replays_operation(self):
+        jobs=self.grant(scope=("jobs","offline_access"))
+        family=self.pair(jobs)
+        other=self.grant(scope=("jobs","offline_access"))
+        with self.assertRaises(ValueError):self.m.call(other,"skills.list",{})
+        self.assertEqual(self.m.call(jobs,"status",{})["revision"],self.rev())
+        old_generation=self.manager.snapshot()["generation"]
+        payload={"skill_id":"tdd","package_digest":P.PACKAGE_DIGESTS["tdd"],"expected_generation":old_generation}
+        r=self.m.call(jobs,"skills.install",payload,"paired-install",self.rev())
+        self.c.loop_once()
+        self.m.worker_observe({**self.c.identity(),"protocol":1,"release":__import__("hub").VERSION,"cli_version":P.CLI_PIN,"image_id":IMAGE_W,
+           "epoch":self.c.epoch,"quiescent":True,"ordinary_outbox_empty":True,"management_unresolved":False,"inventory":self.manager.snapshot()})
+        claim=self.m.worker_claim({**self.c.identity(),"epoch":self.c.epoch})["operation"]
+        self.assertIsNotNone(claim)
+        body=self.c.body(claim)
+        intent=self.manager.prepare(claim["operation"],claim["payload"],claim["op_id"],claim["fingerprint"])
+        self.m.owner_revoke(self.owner,self.csrf,family,owner_nonce(self.csrf,"revoke:"+family))
+        self.assertIsNone(self.m.worker_begin({**body,"before":intent["before"],"after":intent["after"]})["permit"])
+        self.assertEqual(self.manager.snapshot()["generation"],old_generation)
+        self.assertEqual(self.manager.reconcile(claim["op_id"])["outcome"],"failed_no_effect")
+        # New explicit pairing with same family, even same request ID,
+        # cannot retrieve or reuse the earlier grant's operation identity.
+        self.assertEqual(self.pair(jobs),family)
+        with self.assertRaises(ValueError):self.m.call(jobs,"operation.status",{"operation_id":r["operation_id"]})
+        proposal=self.m.call(jobs,"settings.update",{"daily_limit":100},"risk-1",self.rev())
+        self.m.owner_revoke(self.owner,self.csrf,family,owner_nonce(self.csrf,"revoke:"+family))
+        self.pair(jobs)
+        pre=self.m.owner_preview(self.owner,proposal["proposal_id"])
+        with self.assertRaises(ValueError):self.m.owner_approve(self.owner,self.csrf,proposal["proposal_id"],pre["expires"],pre["effect_digest"],pre["signature"])
+        self.assertNotEqual(self.s.settings()["daily_limit"],100)
+
+    def test_pair_h_already_committed_only_reconciles_after_revoke(self):
+        jobs=self.grant(scope=("jobs","offline_access"))
+        family=self.pair(jobs)
+        generation=self.manager.snapshot()["generation"]
+        r=self.m.call(jobs,"skills.install",{"skill_id":"tdd","package_digest":P.PACKAGE_DIGESTS["tdd"],"expected_generation":generation},"paired-install",self.rev())
+        self.c.loop_once()
+        self.m.worker_observe({**self.c.identity(),"protocol":1,"release":__import__("hub").VERSION,"cli_version":P.CLI_PIN,"image_id":IMAGE_W,
+           "epoch":self.c.epoch,"quiescent":True,"ordinary_outbox_empty":True,"management_unresolved":False,"inventory":self.manager.snapshot()})
+        claim=self.m.worker_claim({**self.c.identity(),"epoch":self.c.epoch})["operation"]
+        body=self.c.body(claim)
+        intent=self.manager.prepare(claim["operation"],claim["payload"],claim["op_id"],claim["fingerprint"])
+        begin={**body,"before":intent["before"],"after":intent["after"]}
+        permit=self.m.worker_begin(begin)["permit"]
+        self.m.owner_revoke(self.owner,self.csrf,family,owner_nonce(self.csrf,"revoke:"+family))
+        with self.assertRaises(ValueError):self.m.worker_begin(begin)
+        receipt=self.manager.apply(intent,permit)
+        fin=self.m.worker_finish({**body,"receipt":receipt})
+        self.assertEqual(fin["state"],"committed_confirmed")
+        self.assertEqual(self.m.worker_finish({**body,"receipt":receipt}),fin)
+        self.assertNotEqual(self.manager.snapshot()["generation"],generation)
+        with self.assertRaises(ValueError):self.m.call(jobs,"operation.status",{"operation_id":r["operation_id"]})
+
+    def test_modern_maintenance_status_and_pairing_freeze(self):
+        jobs=self.grant(scope=("jobs","offline_access"))
+        self.assertFalse(self.s.status()["maintenance"])
+        for mode in ("freezing","sealed","recovery","open"):
+            with self.s.db() as c:
+                c.execute("UPDATE mgmt_admission SET mode=? WHERE id=1",(mode,))
+            self.assertEqual(self.s.status()["maintenance"],mode!="open")
+            if mode!="open":
+                with self.assertRaises(ValueError):self.m.call(jobs,"status",{})
+        self.s.configure(paused=True)
+        self.assertFalse(self.s.status()["maintenance"])
+        with self.s.db(True) as c:c.execute("INSERT INTO settings VALUES('backup_lock',?)",(json.dumps("f"*32),))
+        self.assertTrue(self.s.status()["maintenance"])
 
 class WireTests(unittest.TestCase):
     def test_synthetic_https_oauth_and_mcp_management_wire(self):
@@ -408,3 +497,8 @@ class WireTests(unittest.TestCase):
             env={**os.environ,"PYTHONPATH":str(ROOT),"PYTHONDONTWRITEBYTECODE":"1"},capture_output=True,text=True,timeout=60)
         self.assertEqual(p.returncode,0,p.stdout+"\n"+p.stderr)
         self.assertIn("wire:PASS",p.stdout)
+    def test_synthetic_https_current_family_pairing_wire(self):
+        p=subprocess.run([sys.executable,str(ROOT/"tests"/"_wire_v040.py"),"--pairing"],cwd=ROOT,
+            env={**os.environ,"PYTHONPATH":str(ROOT),"PYTHONDONTWRITEBYTECODE":"1"},capture_output=True,text=True,timeout=60)
+        self.assertEqual(p.returncode,0,p.stdout+"\n"+p.stderr)
+        self.assertIn("pairing-wire:PASS",p.stdout)

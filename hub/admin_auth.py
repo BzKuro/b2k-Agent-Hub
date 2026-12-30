@@ -68,6 +68,17 @@ def init_auth_schema(c):
     )""")
     c.execute("CREATE INDEX IF NOT EXISTS mgmt_grants_client ON mgmt_grants(client_id)")
     c.execute("CREATE INDEX IF NOT EXISTS auth_kind_expiry ON auth(kind,expires)")
+    c.execute("""CREATE TABLE IF NOT EXISTS mgmt_pair_challenges(
+        family_id TEXT PRIMARY KEY, challenge_digest TEXT NOT NULL UNIQUE,
+        access_digest TEXT NOT NULL, client_id TEXT NOT NULL,
+        family_epoch INTEGER NOT NULL, restore_epoch TEXT NOT NULL,
+        expires INTEGER NOT NULL)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS mgmt_pairs(
+        family_id TEXT PRIMARY KEY, authority_id TEXT NOT NULL UNIQUE,
+        client_id TEXT NOT NULL, family_epoch INTEGER NOT NULL,
+        generation INTEGER NOT NULL, restore_epoch TEXT NOT NULL,
+        groups TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL)""")
+
 
 
 def current_meta(c):
@@ -210,6 +221,222 @@ def token_family_ok(c, record, t):
     return MANAGE_SCOPE not in scopes
 
 
+PAIR_TTL = 180
+PAIR_COOLDOWN = 3
+MAX_PAIR_CHALLENGES = 128
+MAX_PAIRS = 512
+
+
+def _current_pair_credentials(c,family,t,*,access_digest=None,refresh_digest=None,allow_expired_access=False,upgrade_legacy=False):
+    """Validate a unique mutually linked credential pair, not family metadata alone.
+
+    A legitimately expired/reaped access can continue an already-approved
+    authority at execution time only if its issuer-recorded expiry is known.
+    Legacy v0.4.0 refresh rows receive this internal proof only on pairing
+    approval after both live records have been verified.
+    """
+    if not family or MANAGE_SCOPE in family["scope"] or "jobs" not in family["scope"]:
+        return False
+    rows=list(c.execute("""SELECT kind,key,value,expires FROM auth
+        WHERE kind IN ('access','refresh') AND json_extract(value,'$.family_id')=?""",
+        (family["family_id"],)))
+    access=[r for r in rows if r["kind"]=="access"]
+    refresh=[r for r in rows if r["kind"]=="refresh"]
+    if len(refresh)!=1 or len(access)>1 or not access and not allow_expired_access:
+        return False
+    r=refresh[0];rd=json.loads(r["value"])
+    def valid(row,d):
+        return (load_family(c,d,t) is not None and d.get("subject")=="owner"
+                and set(d["scopes"])==set(family["scope"])
+                and type(d.get("expires_at")) is int and d["expires_at"]==row["expires"]
+                and row["expires"]>0 and isinstance(d.get("paired"),str)
+                and len(d["paired"])==64)
+    if not valid(r,rd) or r["expires"]<=t or refresh_digest is not None and r["key"]!=refresh_digest:
+        return False
+    if not access:
+        return (access_digest is None and isinstance(rd.get("resource"),str) and bool(rd["resource"])
+                and type(rd.get("access_expires_at")) is int and 0<rd["access_expires_at"]<=t)
+    a=access[0];ad=json.loads(a["value"])
+    if (not valid(a,ad) or a["key"]!=rd["paired"] or r["key"]!=ad["paired"]
+            or access_digest is not None and a["key"]!=access_digest
+            or not isinstance(ad.get("resource"),str) or not ad["resource"]
+            or not allow_expired_access and a["expires"]<=t):
+        return False
+    # v0.4.0 refresh records omitted resource and access expiry. The live,
+    # mutually linked access supplies those values; conflicting fields fail.
+    if ("resource" in rd and rd["resource"]!=ad["resource"] or
+            "access_expires_at" in rd and rd["access_expires_at"]!=a["expires"]):
+        return False
+    if upgrade_legacy and ("resource" not in rd or "access_expires_at" not in rd):
+        rd.update(resource=ad["resource"],access_expires_at=a["expires"])
+        c.execute("UPDATE auth SET value=? WHERE kind='refresh' AND key=?",
+                  (auth_row_json(c,"refresh",r["key"],rd,t),r["key"]))
+    return True
+
+
+def _jobs_record(c, digest, t):
+    d=read_auth(c,"access",digest,t)
+    if not d or not read_auth(c,"client",d.get("client_id"),t):
+        return None
+    family=load_family(c,d,t)
+    return family if _current_pair_credentials(c,family,t,access_digest=digest) else None
+
+
+def pair_refresh_valid(c,family,refresh_digest,t):
+    """Do not repair inconsistent credential state into revived local authority."""
+    return _current_pair_credentials(c,family,t,refresh_digest=refresh_digest,allow_expired_access=True)
+
+
+def _live_pair(c, family, t):
+    if not management_allowed(c) or not family or MANAGE_SCOPE in family["scope"] or "jobs" not in family["scope"]:
+        return None
+    row=c.execute("SELECT * FROM mgmt_pairs WHERE family_id=?",(family["family_id"],)).fetchone()
+    if (not row or row["expires"]<=t or row["client_id"]!=family["client_id"]
+        or row["family_epoch"]!=family["grant_epoch"] or row["restore_epoch"]!=family["restore_epoch"]):
+        return None
+    r=dict(row);r["groups"]=json.loads(r["groups"])
+    return r if valid_groups(r["groups"]) else None
+
+
+def _pair_actor(p):
+    return {"kind":"paired","key":f'{p["restore_epoch"]}:paired:{p["authority_id"]}',
+        "family_id":p["family_id"],"client_id":p["client_id"],"groups":p["groups"],
+        "grant_id":p["authority_id"],"grant_epoch":p["generation"],
+        "family_epoch":p["family_epoch"],"restore_epoch":p["restore_epoch"],"expires":p["expires"]}
+
+
+def _pair_family(c,family_id,t):
+    row=c.execute("SELECT * FROM mgmt_grants WHERE family_id=?",(family_id,)).fetchone()
+    m=current_meta(c)
+    if (not row or not m or row["revoked"] or row["expires"]<=t or
+            row["restore_epoch"]!=m["restore_epoch"] or not read_auth(c,"client",row["client_id"],t)):
+        return None
+    r=dict(row);r["scope"]=json.loads(r["scope"]);r["groups"]=json.loads(r["groups"])
+    return r if valid_scopes(r["scope"]) and _current_pair_credentials(c,r,t,allow_expired_access=True) else None
+
+
+def _safe_pair(p):
+    return {k:p[k] for k in ("family_id","client_id","authority_id","generation","family_epoch",
+                              "restore_epoch","groups","created","expires")}
+
+
+def _pair_audit(c,effect,family,detail):
+    if real_management_schema(c):
+        from .management import audit
+        audit(c,"owner:"+str(current_meta(c)["owner_id"])[:128] if effect=="pair.created" else "pair-control",effect,family,"committed",detail)
+
+
+def issue_pair_challenge(c,token):
+    """Only a current SDK-authenticated jobs-only bearer may request pairing."""
+    t=int(time.time())
+    if not isinstance(token,str) or not token or not management_allowed(c):
+        raise ValueError("Pairing unavailable")
+    digest=hashlib.sha256(token.encode()).hexdigest()
+    f=_jobs_record(c,digest,t)
+    if not f or _live_pair(c,f,t):
+        raise ValueError("New jobs-only authorization required")
+    recent=c.execute("SELECT expires FROM mgmt_pair_challenges WHERE family_id=?",(f["family_id"],)).fetchone()
+    if recent and recent["expires"]-PAIR_TTL+PAIR_COOLDOWN>t:
+        raise ValueError("Pairing challenge already issued; retry in 3 seconds")
+    if real_management_schema(c):
+        from .management import ensure_management_budget
+        ensure_management_budget(c)
+    c.execute("DELETE FROM mgmt_pair_challenges WHERE expires<=?",(t,))
+    if not c.execute("SELECT 1 FROM mgmt_pair_challenges WHERE family_id=?",(f["family_id"],)).fetchone() and c.execute("SELECT count(*) FROM mgmt_pair_challenges").fetchone()[0]>=MAX_PAIR_CHALLENGES:
+        raise ValueError("Pairing capacity reached")
+    challenge=secrets.token_urlsafe(32);expires=t+PAIR_TTL
+    c.execute("""INSERT OR REPLACE INTO mgmt_pair_challenges VALUES(?,?,?,?,?,?,?)""",
+        (f["family_id"],hashlib.sha256(challenge.encode()).hexdigest(),digest,f["client_id"],f["grant_epoch"],f["restore_epoch"],expires))
+    return {"challenge":challenge,"family_id":f["family_id"],"client_id":f["client_id"],"expires":expires}
+
+
+def _challenge_row(c,challenge):
+    if not management_allowed(c) or not isinstance(challenge,str) or len(challenge)!=43 or not challenge.isascii():
+        return None
+    t=int(time.time());digest=hashlib.sha256(challenge.encode()).hexdigest()
+    r=c.execute("SELECT * FROM mgmt_pair_challenges WHERE challenge_digest=?",(digest,)).fetchone()
+    if not r or r["expires"]<=t:return None
+    f=_jobs_record(c,r["access_digest"],t)
+    if (not f or f["family_id"]!=r["family_id"] or f["client_id"]!=r["client_id"]
+            or f["grant_epoch"]!=r["family_epoch"] or f["restore_epoch"]!=r["restore_epoch"] or _live_pair(c,f,t)):
+        return None
+    return dict(r)
+
+
+def pair_challenge_details(c,challenge):
+    r=_challenge_row(c,challenge)
+    if not r:return None
+    client=read_auth(c,"client",r["client_id"])
+    return {**{k:r[k] for k in ("family_id","client_id","expires","challenge_digest","restore_epoch","family_epoch")},
+            "client_name":str((client or {}).get("client_name") or "")[:240]}
+
+
+def approve_pair(c,challenge,groups,ttl):
+    """Caller must enforce authenticated owner re-consent, CSRF and exact nonce."""
+    if not valid_groups(groups) or type(ttl) is not int or not MANAGE_TTL_MIN<=ttl<=MANAGE_TTL_MAX:
+        raise ValueError("Invalid pairing consent")
+    r=_challenge_row(c,challenge)
+    if not r:raise ValueError("Pairing challenge expired or changed")
+    if real_management_schema(c):
+        from .management import ensure_management_budget
+        ensure_management_budget(c)
+    t=int(time.time())
+    f=_jobs_record(c,r["access_digest"],t)
+    if not _current_pair_credentials(c,f,t,access_digest=r["access_digest"],upgrade_legacy=True):
+        raise ValueError("Pairing credential changed")
+    c.execute("DELETE FROM mgmt_pairs WHERE expires<=?",(t,))
+    if c.execute("SELECT count(*) FROM mgmt_pairs").fetchone()[0]>=MAX_PAIRS:
+        raise ValueError("Pairing capacity reached")
+    old=c.execute("SELECT generation FROM mgmt_pairs WHERE family_id=?",(r["family_id"],)).fetchone()
+    p=dict(family_id=r["family_id"],authority_id=secrets.token_hex(16),client_id=r["client_id"],
+        family_epoch=r["family_epoch"],generation=(old["generation"]+1 if old else 1),
+        restore_epoch=r["restore_epoch"],groups=sorted(groups),created=t,expires=t+ttl)
+    c.execute("INSERT OR REPLACE INTO mgmt_pairs VALUES(?,?,?,?,?,?,?,?,?)",
+        (p["family_id"],p["authority_id"],p["client_id"],p["family_epoch"],p["generation"],
+         p["restore_epoch"],json.dumps(p["groups"]),p["created"],p["expires"]))
+    c.execute("DELETE FROM mgmt_pair_challenges WHERE family_id=?",(p["family_id"],))
+    _pair_audit(c,"pair.created",p["family_id"],_safe_pair(p))
+    return _safe_pair(p)
+
+
+def paired_authority_valid(c,r,group):
+    t=int(time.time());p=_live_pair(c,_pair_family(c,r["family_id"],t),t)
+    if not p:return False
+    a=_pair_actor(p)
+    return (a["key"]==r["actor_key"] and a["grant_epoch"]==r["grant_epoch"]
+            and a["restore_epoch"]==r["restore_epoch"] and group in a["groups"])
+
+
+def list_pairs(c):
+    t=int(time.time());out=[]
+    for row in c.execute("SELECT family_id FROM mgmt_pairs WHERE expires>? ORDER BY created DESC",(t,)):
+        p=_live_pair(c,_pair_family(c,row["family_id"],t),t)
+        if p:out.append({**_safe_pair(p),"groups":json.dumps(p["groups"]),"revoked":0,"actor_kind":"paired"})
+    return out
+
+
+def revoke_pair(c,family_id=None):
+    # Cold upgrade/restore can legitimately run on a v0.4.0 database before
+    # the additive v0.4.1 schema exists. Neither table means no pairing
+    # authority ever existed there; half-migrated state is not accepted.
+    tables={r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('mgmt_pairs','mgmt_pair_challenges')")}
+    if not tables:return 0
+    if len(tables)!=2:raise ValueError("Incomplete pairing schema")
+    clause="" if family_id is None else " WHERE family_id=?"
+    args=() if family_id is None else (family_id,)
+    rows=list(c.execute("SELECT * FROM mgmt_pairs"+clause,args))
+    c.execute("DELETE FROM mgmt_pairs"+clause,args)
+    c.execute("DELETE FROM mgmt_pair_challenges"+clause,args)
+    for row in rows:
+        p=dict(row);p["groups"]=json.loads(p["groups"])
+        _pair_audit(c,"pair.revoked",p["family_id"],_safe_pair(p))
+    return len(rows)
+
+
+def invalidate_pair_challenge(c,family_id):
+    c.execute("DELETE FROM mgmt_pair_challenges WHERE family_id=?",(family_id,))
+
+
 def resolve_actor(c, token):
     """Resolve an already SDK-authenticated raw bearer to a stable, current actor."""
     if not isinstance(token,str) or not token:
@@ -222,6 +449,9 @@ def resolve_actor(c, token):
     if not family or "jobs" not in d.get("scopes",[]):
         return None
     manage = MANAGE_SCOPE in d["scopes"]
+    if not manage:
+        pair=_live_pair(c,family,t) if _current_pair_credentials(c,family,t,access_digest=hashlib.sha256(token.encode()).hexdigest()) else None
+        if pair:return _pair_actor(pair)
     return {
         "kind": "grant" if manage else "jobs",
         "key": f'{family["restore_epoch"]}:{family["family_id"]}',
@@ -265,6 +495,7 @@ def downgrade_management(c, family_id=None):
     since a code has not yet been assigned a family. No bearer is reissued,
     expiry extended or stale token revived.
     """
+    paired_changed=revoke_pair(c,family_id)
     q = "SELECT * FROM mgmt_grants WHERE revoked=0"
     args = ()
     if family_id is not None:
@@ -300,10 +531,11 @@ def downgrade_management(c, family_id=None):
         clients.add(r["client_id"])
         changed += 1
     _invalidate_manage_consents(c,None if family_id is None else clients)
-    return changed
+    return changed+paired_changed
 
 
 def revoke_family(c, family_id):
+    revoke_pair(c,family_id)
     family=c.execute("SELECT * FROM mgmt_grants WHERE family_id=? AND revoked=0",(family_id,)).fetchone()
     r = c.execute("UPDATE mgmt_grants SET revoked=?,grant_epoch=grant_epoch+1 WHERE family_id=? AND revoked=0",
                   (int(time.time()),family_id))
@@ -314,6 +546,8 @@ def revoke_family(c, family_id):
 
 
 def revoke_client(c, client_id):
+    for row in list(c.execute("SELECT family_id FROM mgmt_grants WHERE client_id=?",(client_id,))):
+        revoke_pair(c,row["family_id"])
     t=int(time.time())
     families=list(c.execute("SELECT * FROM mgmt_grants WHERE client_id=? AND revoked=0 AND expires>?",(client_id,t)))
     c.execute("UPDATE mgmt_grants SET revoked=?,grant_epoch=grant_epoch+1 WHERE client_id=? AND revoked=0",
@@ -329,6 +563,7 @@ def revoke_client(c, client_id):
 
 
 def invalidate_restored_auth(c):
+    revoke_pair(c)
     c.execute("UPDATE mgmt_grants SET revoked=?,grant_epoch=grant_epoch+1 WHERE revoked=0",(int(time.time()),))
     # Client registration itself grants no authority. Keep metadata so clients
     # can re-authenticate; every bearer/session/consent is removed.

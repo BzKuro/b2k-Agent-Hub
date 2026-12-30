@@ -69,13 +69,14 @@ Hub 固定源 commit、下载 GitHub 存档并交给 Worker，不把 GitHub Toke
 
 在 `.env` 配置 `HINDSIGHT_MCP_URL=https://...`（Streamable HTTP MCP 完整 endpoint）与 `HINDSIGHT_TOKEN`（如需 Bearer）。在项目页绑定知识库 ID，明确禁止 `personal`。Hub 仅在精简项目上下文模式下根据任务 brief 调用 **search_knowledge_bank**，固定项目 bank_id、低预算、最多 1500 token，向 Worker 注入有限参考资料。没有写入、任意工具调用或主动访问其他库的能力。该版本为任务开始时一次只读检索，并非 Worker 持续查询 MCP；实际 Hindsight 服务联调待验证。优先使用仅具备该文档库读取权限的服务凭据。检索失败降级到仓库上下文。
 
-## v0.4.0 WorkBuddy 管理（仅 HTTPS）
+## WorkBuddy 管理（仅 HTTPS）
 
 原 12 个 MCP 工具名称、schema、说明和注解保持不变，第 13 个工具为 `manage_workbuddy`。仍是同一个 Hub / Worker 双容器，不增加常驻服务。普通任务不能伪装管理命令，也不能从任务附件安装 Skill。
 
-1. 在「管理」页核对固定 CLI 2.192.0、Hub/Worker 实际镜像 ID 和兼容状态。默认 **仅任务，管理已关闭**。确认后输入管理员密码开启管理。页面显示 **后台允许，MCP 需一次重新授权**。
-2. 对所需 MCP 连接重新授权一次，客户端明确请求 `worker.manage`，授权页自行勾选 WorkBuddy 管理（默认全部权限组、30 天，可改为指定权限组与 1 / 7 / 30 天；其他连接不提升权限）。页面显示 **管理已激活**；已审核 Skill 变更、读取/验证、暂停等按权限组、当前系统状态和策略处理。撤销特定管理权限或关闭总开关会永久降权为 jobs-only，不需要作废原 12 工具，重新开启也不会复活旧管理授权。Hub 不控制 ChatGPT 自己的工具确认。
-3. 如果目标客户端不支持新 scope，则不授管理权。新 jobs-only family 可提交无副作用提议，owner 核对实际差异并明确审批后才执行；旧 legacy token 仍可用原工具但不能自动识别为新提议身份。新/扩大模型、可能增费的设置、清理、解除健康锁须精确确认。每日任务数不是金额上限，目录倍率不是账单。
+1. 在「管理」页核对 CLI 2.192.0、Hub/Worker 兼容状态，输入管理员密码开启远程管理。全局开关不自动提升任何连接。
+2. 让需要授权的现有 MCP 连接调用 `manage_workbuddy(operation="status")`。尚未配对且具备有效 OAuth family 的连接返回 3 分钟有效的配对码和连接 ID，不返回管理状态或 revision。在「管理」页输入配对码，核对客户端与连接 ID，输入管理员密码确认（默认全部权限组、30 天，按需指定组及 1 / 7 / 30 天）。仅当前连接获得管理权限；同名客户端甚至同一 client ID 的其他连接不继承。配对不改变 OAuth scope，正常凭据刷新保留已授权限和原有效期。支持原 OAuth `worker.manage` 请求的客户端也可按原授权页直接授权。过旧、无 family 的旧令牌必须先正常重新授权一次，才能识别具体连接。
+   已配对的连接再次调用 `status` 可读取当前 revision（需有状态读取组）。撤销管理权限、关闭总开关、过期、恢复或升级不会复活旧授权；原任务权限继续有效，管理需重新配对。Hub 不控制 ChatGPT 自身的工具确认。
+3. 未配对的有效 jobs family 仅能提交无副作用提议，须由 owner 核对实际差异后批准。新/扩大模型、可能增费的设置、清理、解除健康锁仍须精确确认。每日任务数不是金额上限，目录倍率不是账单。
 4. 只允许两个内置批准包：`tdd` 与 `verification-before-completion`。安装、启停、经审核版本更新、可恢复移除和回滚受固定 manifest、digest、generation 校验；固定保护卷由 root supervisor 管理，UID10001 只读。禁用仅影响托管版本，不删除用户或项目同名 Skill。验证分别记录文件字节完整性、特定 ACP 会话的发现/来源证据及调用状态；仅文件存在、同名或模型自述不能证明选中准确来源。无可信发现或没有账号时报告 unknown/失败，不等同于真实调用。固定 CLI 下的原生加载及真实目标客户端验收仍以[验收记录](acceptance.md)为准。**本版没有 required Skill profile，不保证自动/实际调用，不将 ACP 发现推广为所有普通 `-p` 任务。** 安装时不会自动提交任务、模型调用或登录。
 
 MCP 管理写提供 `request_id`（同内容重试沿用，主动再做换新键）；使用当前 `expected_revision`（紧急暂停与 jobs-only 提议例外）。Skill 写另提供 `expected_generation` 与精确已审核包 digest，读取 `skills.list` 获取托管清单。操作状态用 `operation.status` 查询，`queued` 和 `running` 不是生效。维护/故障/待对账状态不会自动 resume。管理 API 不提供 shell、宿主机、Docker、凭据读取、任意 URL、外部脚本或未审核包安装。

@@ -15,7 +15,7 @@ from .admin_auth import (
     DEFAULT_SCOPES, VALID_SCOPES, MANAGE_SCOPE, MANAGE_GROUPS, MANAGE_TTL_MIN,
     MANAGE_TTL_MAX, JOBS_TTL, read_auth, current_meta, management_allowed,
     create_family, load_family, token_family_ok, valid_scopes, valid_groups,
-    revoke_family, AuthCapacityError, auth_row_json, reap_auth, audit_family,
+    revoke_family, AuthCapacityError, auth_row_json, reap_auth, audit_family, revoke_pair, invalidate_pair_challenge, pair_refresh_valid,
 )
 
 def hash_key(v): return hashlib.sha256(v.encode()).hexdigest()
@@ -196,7 +196,7 @@ class OAuth:
         save_auth(c,"access",akey,dict(client_id=client_id,scopes=scopes,expires_at=expires,
             resource=self.resource,subject="owner",paired=rkey,**attrs),expires)
         save_auth(c,"refresh",rkey,dict(client_id=client_id,scopes=scopes,expires_at=refresh_expires,
-            subject="owner",paired=akey,**attrs),refresh_expires)
+            subject="owner",paired=akey,resource=self.resource,access_expires_at=expires,**attrs),refresh_expires)
         return OAuthToken(access_token=access,refresh_token=refresh,expires_in=expires-t,scope=" ".join(scopes))
     @translate_errors
     def issue(self,client_id,scopes):
@@ -266,7 +266,11 @@ class OAuth:
             if family:
                 # Rotation keeps stable identity; any removed scope can never be
                 # recovered by a subsequent refresh. Management expiry is fixed.
+                invalidate_pair_challenge(c,family["family_id"])
+                if not pair_refresh_valid(c,family,key,t):
+                    revoke_pair(c,family["family_id"])
                 if set(scopes)!=set(family["scope"]):
+                    revoke_pair(c,family["family_id"])
                     if MANAGE_SCOPE in family["scope"]:
                         audit_family(c,"oauth.grant.scope_narrowed",family,remaining_scopes=scopes)
                     family["scope"]=list(scopes);family["grant_epoch"]+=1

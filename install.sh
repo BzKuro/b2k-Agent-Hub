@@ -16,6 +16,9 @@ while (( $# )); do
     --upgrade)
       [[ -z "$OPERATION" && "${2:-}" = /* ]] || { echo "Use --upgrade /absolute/sealed-backup.tar.gz"; exit 1; }
       OPERATION=upgrade; SNAPSHOT=$2; shift 2 ;;
+    --upgrade-auto)
+      [[ -z "$OPERATION" ]] || { echo "Only one maintenance operation is allowed."; exit 1; }
+      OPERATION=auto; shift ;;
     --recover)
       [[ -z "$OPERATION" ]] || { echo "Only one maintenance operation is allowed."; exit 1; }
       OPERATION=recover; shift ;;
@@ -23,6 +26,7 @@ while (( $# )); do
     --confirm-external-credentials) EXTERNAL=1; shift ;;
     --help|-h)
       echo "Usage: bash install.sh [--setup | --https]"
+      echo "Existing modern DB: --upgrade-auto --confirm-ingress-blocked [--https]"
       echo "Existing DB: --upgrade /absolute/final-sealed.tar.gz --confirm-ingress-blocked"
       echo "Prepared historical restore: --recover --confirm-ingress-blocked --confirm-external-credentials"
       exit 0 ;;
@@ -48,6 +52,7 @@ flock -n 9 || { echo "Another local maintenance process is active" >&2; exit 1; 
 stop_proof(){
   local ids id status
   ids=$(docker compose ps -a -q hub worker) || return 1
+  [[ $(wc -w <<< "$ids") == 2 || ( "${1:-}" == allow-missing && $(wc -w <<< "$ids") -le 2 ) || ( "$OPERATION" == recover && -z "$ids" ) ]] || return 1
   for id in $ids; do
     [[ "$id" =~ ^[0-9a-f]{12,64}$ ]] || return 1
     status=$(docker inspect --format '{{.State.Status}}' "$id") || return 1
@@ -64,24 +69,196 @@ observed_image(){
   [[ "$verified" == "$image" ]] || return 1
   printf '%s' "$image"
 }
+mounted_sources(){
+  local service=$1 id mounts expected destination path
+  id=$(docker compose ps -a -q "$service") || return 1
+  [[ "$id" =~ ^[0-9a-f]{12,64}$ ]] || return 1
+  mounts=$(docker inspect --format '{{range .Mounts}}{{println .Destination .Source}}{{end}}' "$id") || return 1
+  local bindings
+  if [[ "$service" == hub ]]; then bindings=(/data:data/hub); else bindings=(/home/buddy:data/worker /outbox:data/outbox /managed:data/managed); fi
+  for expected in "${bindings[@]}"; do
+    destination=${expected%%:*};path=$(realpath -e "${expected#*:}") || return 1
+    [[ $(grep -Fc "$destination " <<< "$mounts") == 1 ]] || return 1
+    grep -Fxq "$destination $path" <<< "$mounts" || return 1
+  done
+}
+fail(){ echo "$*" >&2; exit 1; }
 EXISTING=0
-if [[ -f data/hub/hub.sqlite3 ]]; then
+AUTOMATIC=0
+AUTO_MARKER=.agent-hub-backup.auto
+AUTO_COMPLETE=0
+source_digest(){
+  # Actual checkout bytes, not just git HEAD (tracked edits and untracked
+  # build input covered; generated data and private backup state excluded).
+  python3 - <<'PYCODE'
+import hashlib,os,subprocess
+from pathlib import Path
+files=set(subprocess.check_output(['git','ls-files','-z','--cached','--others','--exclude-standard']).split(b'\0'))-{b''}
+h=hashlib.sha256()
+h.update(subprocess.check_output(['git','rev-parse','HEAD']).strip())
+for raw in sorted(files):
+    p=Path(os.fsdecode(raw))
+    if p.is_symlink() or not p.is_file():raise SystemExit('Invalid candidate source member')
+    h.update(len(raw).to_bytes(4,'big'));h.update(raw)
+    with p.open('rb') as f:
+        filehash=hashlib.sha256()
+        for chunk in iter(lambda:f.read(1024*1024),b''):filehash.update(chunk)
+        d=filehash.digest()
+    h.update(d)
+print(h.hexdigest())
+PYCODE
+}
+# Match source bytes actually bundled into each built image, not only a
+# version tag or a mutable checkout fingerprint.
+PACKAGE_SHA_CODE=$(cat <<'PYCODE'
+import hashlib,os,sys
+from pathlib import Path
+paths=[Path(x) for x in sys.argv[1:]]
+files=[]
+for root in paths:
+    files.extend(p for p in (root.rglob('*') if root.is_dir() else [root]) if p.is_file() and '__pycache__' not in p.parts and p.suffix!='.pyc')
+h=hashlib.sha256()
+for p in sorted(files):
+    if p.is_symlink():raise SystemExit('Unexpected symlink in image source')
+    raw=os.fsencode(str(p));h.update(len(raw).to_bytes(4,'big'));h.update(raw)
+    with p.open('rb') as f:
+        for block in iter(lambda:f.read(1024*1024),b''):h.update(block)
+print(h.hexdigest())
+PYCODE
+)
+prove_candidate_packages(){
+  local candidate actual
+  candidate=$(python3 -c "$PACKAGE_SHA_CODE" hub requirements.txt) || return 1
+  actual=$(docker run --rm --network none --read-only --entrypoint python "$hi" -c "$PACKAGE_SHA_CODE" hub requirements.txt) || return 1
+  [[ "$candidate" == "$actual" ]] || return 1
+  local paths=(worker hub/__init__.py hub/options.py hub/usage.py hub/admin_protocol.py)
+  candidate=$(python3 -c "$PACKAGE_SHA_CODE" "${paths[@]}") || return 1
+  actual=$(docker run --rm --network none --read-only --entrypoint python3 "$wi" -c "$PACKAGE_SHA_CODE" "${paths[@]}") || return 1
+  [[ "$candidate" == "$actual" ]]
+}
+auto_proof(){
+  python3 - "$AUTO_NONCE" "$AUTO_TREE" "$TARGET_RELEASE" "$SNAPSHOT" <<'PYCODE'
+import hashlib,json,sys
+h=hashlib.sha256()
+with open(sys.argv[4],'rb') as f:
+    for chunk in iter(lambda:f.read(1024*1024),b''):h.update(chunk)
+d=h.hexdigest()
+print(json.dumps(dict(nonce=sys.argv[1],source=sys.argv[2],release=sys.argv[3],archive=d)))
+PYCODE
+}
+if [[ -e data/hub/hub.sqlite3 || -L data/hub/hub.sqlite3 ]]; then
   EXISTING=1
-  [[ $INGRESS == 1 && -n "$OPERATION" ]] || {
-    echo "Existing installation: close all ingress, drain, take final sealed snapshot; use --upgrade or --recover. No changes made." >&2; exit 1; }
-  stop_proof || { echo "Cannot prove Hub and Worker physically stopped." >&2; exit 1; }
-  command -v python3 >/dev/null || { echo "Cold migration requires trusted local Python 3." >&2; exit 1; }
-  if [[ "$OPERATION" == upgrade ]]; then
-    [[ "$(get_env RESTORE_EXTERNAL_UNVERIFIED)" != 1 ]] || { echo "Use --recover, not upgrade, for a historical restore" >&2; exit 1; }
-    oldhi=$(observed_image hub) || { echo "Cannot establish stopped Hub image" >&2; exit 1; }
-    oldwi=$(observed_image worker) || { echo "Cannot establish stopped Worker image" >&2; exit 1; }
-    python3 -m hub.recovery_admin prepare-upgrade "$(pwd)" "$SNAPSHOT" --hub-image-id "$oldhi" --worker-image-id "$oldwi" --confirm-offline
+  [[ -f data/hub/hub.sqlite3 && ! -L data/hub/hub.sqlite3 && -s data/hub/hub.sqlite3 && -f .env && ! -L .env ]] || fail "Existing installation database/config invalid; no fresh install permitted."
+  [[ $INGRESS == 1 && -n "$OPERATION" ]] || fail "Existing installation: isolate all ingress and use --upgrade-auto, --upgrade or --recover. No changes made."
+  command -v python3 >/dev/null || fail "Cold migration requires trusted local Python 3."
+  export HUB_DB="$(pwd)/data/hub/hub.sqlite3"
+  schema=$(python3 -m hub.maintenance protocol)
+  [[ -z "$(get_env RESTORE_EXTERNAL_UNVERIFIED)" || "$(get_env RESTORE_EXTERNAL_UNVERIFIED)" == 0 || "$OPERATION" == recover ]] || fail "Use --recover for a historical restore."
+  # Bundled ingress stays shut for all maintenance paths. Owner must
+  # separately block all external listeners, including localhost bypass.
+  caddy_running=$(docker compose --profile tls ps --services --status running caddy)
+  if [[ "$OPERATION" == auto ]]; then
+    AUTOMATIC=1
+    [[ "$schema" == v040 ]] || fail "Legacy and historical restores require reviewed manual maintenance."
+    TARGET_RELEASE=$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' hub/__init__.py)
+    [[ "$TARGET_RELEASE" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Invalid candidate release"
+    AUTO_TREE=$(source_digest)
+    AUTO_CLI=${CODEBUDDY_VERSION:-$(get_env CODEBUDDY_VERSION)}
+    if [[ -z "${CODEBUDDY_VERSION:-}" && ( -z "$AUTO_CLI" || "$AUTO_CLI" == latest ) ]]; then AUTO_CLI=2.192.0; fi
+    pinned_cli=$(python3 -c 'from hub.admin_protocol import CLI_PIN; print(CLI_PIN)')
+    [[ "$AUTO_CLI" == "$pinned_cli" ]] || fail "Automatic upgrade requires candidate pinned CLI $pinned_cli; use reviewed manual upgrade for custom CLI"
+    # Bind caller-supplied configuration overrides before any freeze. They
+    # are not credentials; absence remains distinct from a requested change.
+    auto_url=${HUB_BASE_URL:-};auto_port=${HUB_PORT:-};auto_tls=${ENABLE_CADDY:-0}
+    [[ "$auto_tls" == 0 || "$auto_tls" == 1 ]] || fail "ENABLE_CADDY must be 0 or 1"
+    if [[ -n "$auto_port" ]]; then
+      [[ "$auto_port" =~ ^[0-9]{1,5}$ ]] && ((10#$auto_port >= 1 && 10#$auto_port <= 65535)) || fail "Invalid explicit HUB_PORT"
+    fi
+    if [[ -n "$auto_url" ]]; then
+      if [[ "$REQUEST" == https || "$(get_env HUB_MODE)" == https ]]; then
+        [[ "$auto_url" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || fail "Invalid explicit HTTPS origin"
+      else
+        [[ "$auto_url" =~ ^http://[0-9.]+:[0-9]{1,5}$ ]] || fail "Invalid explicit setup origin"
+      fi
+    fi
+    AUTO_OPTIONS=$(python3 - "$auto_url" "$auto_port" "$auto_tls" <<'PYCODE'
+import json,sys
+url,port,tls=sys.argv[1:]
+print(json.dumps(dict(url=url,port=str(int(port)) if port else '',tls=tls),sort_keys=True))
+PYCODE
+)
+    state=$(python3 -m hub.maintenance state)
+    if [[ "$state" != recovery\ * ]]; then mounted_sources hub && mounted_sources worker || fail "Selected service volume mounts differ from the actual installation"; fi
+    if [[ ! -e "$AUTO_MARKER" && ! -L "$AUTO_MARKER" ]]; then
+      [[ "$state" == open\ * ]] || fail "Unrelated maintenance fence; use its reviewed recovery workflow."
+      AUTO_NONCE=$(openssl rand -hex 16)
+      SNAPSHOT="$(pwd)/.agent-hub-backup.$AUTO_NONCE.tar.gz"
+      python3 -m hub.recovery_admin preflight "$(pwd)" "$SNAPSHOT"
+      # Durable marker is private and no-clobber. Interrupted attempts keep
+      # identity, source bytes and archive name, never generate a blank DB.
+      python3 - "$AUTO_MARKER" "$AUTO_NONCE" "$AUTO_TREE" "$TARGET_RELEASE" "$AUTO_CLI" "$REQUEST" "$caddy_running" "$AUTO_OPTIONS" <<'PYCODE'
+import os,sys,json
+p,*args=sys.argv[1:]
+fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+with os.fdopen(fd,'w') as f:
+    json.dump(args,f);f.flush();os.fsync(f.fileno())
+fd=os.open('.',os.O_RDONLY|os.O_DIRECTORY);os.fsync(fd);os.close(fd)
+PYCODE
+    else
+      [[ -f "$AUTO_MARKER" && ! -L "$AUTO_MARKER" ]] || fail "Unsafe automatic upgrade marker"
+      marker=$(python3 - "$AUTO_MARKER" "$AUTO_TREE" "$TARGET_RELEASE" "$AUTO_CLI" "$REQUEST" "$AUTO_OPTIONS" <<'PYCODE'
+import json,os,re,stat,sys
+p,tree,release,cli,request,options=sys.argv[1:]
+st=os.stat(p,follow_symlinks=False)
+if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode)!=0o600 or st.st_uid!=os.geteuid():raise SystemExit('Unsafe auto marker')
+with open(p) as f:v=json.load(f)
+if len(v)!=7 or not re.fullmatch(r'[0-9a-f]{32}',v[0]) or v[1:5]!=[tree,release,cli,request] or v[5] not in ('','caddy') or v[6]!=options:
+    raise SystemExit('Interrupted upgrade source/options differ; keep ingress closed')
+print(v[0]); print(v[5] or '-')
+PYCODE
+)
+      AUTO_NONCE=$(head -n1 <<< "$marker")
+      caddy_running=$(tail -n1 <<< "$marker"); [[ "$caddy_running" != - ]] || caddy_running=""
+      SNAPSHOT="$(pwd)/.agent-hub-backup.$AUTO_NONCE.tar.gz"
+    fi
+    docker compose --profile tls stop caddy
+    [[ -z "$(docker compose --profile tls ps --services --status running caddy)" ]] || fail "Bundled ingress still running"
+    if [[ "$state" == open\ * && -f "$SNAPSHOT" ]]; then
+      # The same transaction may already have released; this branch only
+      # completes the ingress restoration and removes the durable marker.
+      AUTO_EPOCH=$(python3 -m hub.recovery_admin auto-resume "$(pwd)" "$SNAPSHOT" --auto-nonce "$AUTO_NONCE" --source-digest "$AUTO_TREE" --target-release "$TARGET_RELEASE")
+      AUTO_COMPLETE=1
+    elif [[ "$state" == recovery\ * ]]; then
+      AUTO_EPOCH=$(python3 -m hub.recovery_admin auto-resume "$(pwd)" "$SNAPSHOT" --auto-nonce "$AUTO_NONCE" --source-digest "$AUTO_TREE" --target-release "$TARGET_RELEASE")
+      # A matching interrupted candidate may be stopped and rebuilt, while
+      # admission remains closed. No old-image assumptions after prepare.
+      docker compose stop worker hub
+      stop_proof allow-missing || fail "Cannot prove interrupted services stopped."
+    else
+      [[ "$state" == open\ * || "$state" == "freezing $AUTO_NONCE" || "$state" == "sealed $AUTO_NONCE" ]] || fail "Automatic upgrade marker does not own the current fence."
+      if [[ ! -e "$SNAPSHOT" ]]; then
+        bash scripts/backup.sh --held-lock-fd9 --leave-stopped --resume-epoch "$AUTO_NONCE" "$SNAPSHOT"
+      fi
+      stop_proof || fail "Cannot prove sealed source services physically stopped."
+      oldhi=$(observed_image hub);oldwi=$(observed_image worker)
+      [[ "$(source_digest)" == "$AUTO_TREE" ]] || fail "Candidate source changed"
+      python3 -m hub.recovery_admin prepare-upgrade "$(pwd)" "$SNAPSHOT" --hub-image-id "$oldhi" --worker-image-id "$oldwi" --confirm-offline --auto-nonce "$AUTO_NONCE" --source-digest "$AUTO_TREE" --target-release "$TARGET_RELEASE"
+    fi
   else
-    [[ $EXTERNAL == 1 ]] || { echo "Verify current GitHub, WorkBuddy and other upstream credentials before starting Worker." >&2; exit 1; }
-    python3 -m hub.recovery_admin check-recovery "$(pwd)" --confirm-offline
+    docker compose --profile tls stop caddy
+    [[ -z "$(docker compose --profile tls ps --services --status running caddy)" ]] || fail "Bundled ingress still running"
+    stop_proof || fail "Cannot prove Hub and Worker physically stopped."
+    if [[ "$OPERATION" == upgrade ]]; then
+      oldhi=$(observed_image hub);oldwi=$(observed_image worker)
+      python3 -m hub.recovery_admin prepare-upgrade "$(pwd)" "$SNAPSHOT" --hub-image-id "$oldhi" --worker-image-id "$oldwi" --confirm-offline
+    else
+      [[ $EXTERNAL == 1 ]] || fail "Verify current GitHub, WorkBuddy and other upstream credentials before starting Worker."
+      python3 -m hub.recovery_admin check-recovery "$(pwd)" --confirm-offline
+    fi
   fi
-elif [[ -n "$OPERATION" ]]; then
-  echo "Maintenance operation requires a real existing database" >&2; exit 1
+  unset HUB_DB
+elif [[ -n "$OPERATION" || -e .env || -L .env || -e data || -L data || -e "$AUTO_MARKER" ]]; then
+  fail "Existing installation footprint has missing database; restore or inspect offline, never initialize fresh."
 fi
 
 ask(){ read -r -p "$1" "$2" </dev/tty || { echo "无法读取终端输入，请通过 HUB_BASE_URL、HUB_PORT 和 --setup/--https 指定配置。"; exit 1; }; }
@@ -152,6 +329,12 @@ else
   fail "未知部署模式。"
 fi
 
+if (( AUTO_COMPLETE )); then
+  cli_version=$AUTO_CLI
+  MODE=$OLD_MODE;URL=$OLD_URL;PORT=$(get_env HUB_PORT)
+  hi=$(observed_image hub);wi=$(observed_image worker)
+  prove_candidate_packages || fail "Completed candidate package bytes changed"
+else
 if [[ ! -e .env ]]; then
   cat > .env <<ENV
 HUB_BASE_URL=$URL
@@ -199,6 +382,7 @@ if [[ "$(get_env CODEBUDDY_VERSION)" != "$cli_version" ]]; then
   mv "$newenv" .env
   trap - EXIT
 fi
+if (( AUTOMATIC )); then [[ "$cli_version" == "$AUTO_CLI" ]] || fail "CLI selection changed"; fi
 unset CODEBUDDY_VERSION
 chmod 600 .env
 for volume in data data/hub data/worker data/outbox data/managed; do
@@ -215,12 +399,14 @@ if [[ "$MODE" == setup ]]; then echo "$EXTRA" >&2; fi
 unset HUB_BASE_URL HUB_MODE HUB_BIND HUB_PORT ADMIN_PASSWORD WORKER_TOKEN HUB_IMAGE_ID WORKER_IMAGE_ID RESTORE_EXTERNAL_UNVERIFIED
 # Build, create without running, then inspect the actual image attached to
 # each container. Never use a tag or a caller's string as provenance.
+if (( AUTOMATIC )); then [[ "$(source_digest)" == "$AUTO_TREE" ]] || fail "Candidate source changed before build"; fi
 docker compose build hub worker
 docker compose create --force-recreate hub worker
 
 hi=$(observed_image hub) || hi=""
 wi=$(observed_image worker) || wi=""
 if [[ -z "$hi" || -z "$wi" ]]; then
+  (( ! AUTOMATIC )) || fail "Automatic upgrade requires exact candidate image IDs"
   hi=""; wi=""
   echo "Actual image IDs not established; remote Worker management stays disabled." >&2
 fi
@@ -236,16 +422,35 @@ docker compose create --force-recreate hub worker
 if [[ -n "$hi" && ( "$(observed_image hub)" != "$hi" || "$(observed_image worker)" != "$wi" ) ]]; then
   fail "Image identity changed before start; services remain stopped."
 fi
+if (( AUTOMATIC )); then
+  mounted_sources hub && mounted_sources worker || fail "Candidate service volume mounts differ from the installation"
+  [[ "$(source_digest)" == "$AUTO_TREE" ]] || fail "Candidate source changed during build"
+  hv=$(docker run --rm --network none --read-only --entrypoint python "$hi" -c 'from hub import VERSION; print(VERSION)')
+  wv=$(docker run --rm --network none --read-only --entrypoint python3 "$wi" -c 'from hub import VERSION; print(VERSION)')
+  [[ "$hv" == "$TARGET_RELEASE" && "$wv" == "$TARGET_RELEASE" ]] || fail "Built image versions do not match target source"
+  prove_candidate_packages || fail "Built package bytes do not match candidate source"
+fi
 docker compose start hub worker
-if [[ "$TLS" == 1 ]]; then docker compose --profile tls up -d --no-deps caddy; fi
+fi # incomplete/new upgrade only
 release=$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' hub/__init__.py)
 [[ -n "$release" ]] || fail "无法确定本地源码版本。"
 worker_host=$(docker compose exec -T worker python3 -c 'import os; print(os.getenv("HOSTNAME", "worker"))')
-docker compose exec -T hub python -m hub.check "$release" "$cli_version" "$worker_host" || \
-  fail "自检未通过，请保持暂停并检查服务。凭据及配置保存在 $DEST/.env。"
-if (( EXISTING )); then
-  echo "迁移/恢复检查完成。持久写栅栏仍关闭；保持外部入口关闭，owner 核对后通过本机维护命令明确放行。"
+if (( AUTOMATIC )); then
+  mounted_sources hub && mounted_sources worker || fail "Runtime volume mounts differ from candidate installation"
+  [[ "$(observed_image hub)" == "$hi" && "$(observed_image worker)" == "$wi" && "$(source_digest)" == "$AUTO_TREE" ]] || fail "Candidate identity changed"
+  proof=$(auto_proof)
+  docker compose exec -T hub python -m hub.check "$release" "$cli_version" "$worker_host" "$proof" "$hi" "$wi" || fail "自动升级自检未通过，保持外部入口关闭；重试同一升级，不要重建数据库。"
+  # Release completed only for this exact proof; no Caddy start on failure.
+  if [[ "$TLS" == 1 || "$caddy_running" == caddy ]]; then docker compose --profile tls up -d --no-deps caddy; fi
+  rm -- "$AUTO_MARKER"
+  echo "自动升级通过。保留原任务、暂停/健康栅栏；备份: $SNAPSHOT。外部入口由 owner 核对后恢复。"
+else
+  docker compose exec -T hub python -m hub.check "$release" "$cli_version" "$worker_host" || fail "自检未通过，请保持暂停并检查服务。凭据及配置保存在 $DEST/.env。"
+  if (( EXISTING )); then
+    echo "迁移/恢复检查完成。持久写栅栏仍关闭；保持所有入口（包括 Caddy）关闭，owner 核对后通过本机维护命令明确放行。"
+  elif [[ "$TLS" == 1 ]]; then docker compose --profile tls up -d --no-deps caddy; fi
 fi
+
 echo "安装目录: $DEST"
 echo "管理后台: $URL"
 if [[ -z "$OLD_URL" || ( "$OLD_MODE" == setup && "$MODE" == https ) ]]; then
@@ -253,7 +458,7 @@ if [[ -z "$OLD_URL" || ( "$OLD_MODE" == setup && "$MODE" == https ) ]]; then
 fi
 if [[ "$MODE" == setup ]]; then
   echo "$EXTRA"
-  echo "MCP 暂停启用。配置域名时执行: cd $DEST && bash install.sh --https"
+  echo "MCP 暂停启用。正式 HTTPS 切换需先关闭入口，再执行: cd $DEST && bash install.sh --upgrade-auto --confirm-ingress-blocked --https"
 else
   echo "MCP 地址: $URL/mcp"
   echo "1Panel/Nginx: 反代 http://127.0.0.1:$PORT，启用 HTTPS，屏蔽 /worker/*。"

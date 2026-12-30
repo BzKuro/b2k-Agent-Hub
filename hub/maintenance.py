@@ -111,11 +111,11 @@ def _quiescent(conn, value, epoch, timestamp):
         raise ValueError("Worker identity/quiescence changed; keep ingress frozen")
 
 
-def admission(path, action, token=None, *, reviewed=False, restored=False, client=None, enforce_reserve=False):
+def admission(path, action, token=None, *, reviewed=False, restored=False, client=None, enforce_reserve=False, auto=None):
     """Host-only durable admission fence; no public HTTP route invokes it."""
     if not re.fullmatch(r"[0-9a-f]{32}", token or ""):
         raise ValueError("Invalid maintenance epoch")
-    if action not in ("begin","seal","release-sealed","release-recovery","local-stop","local-revoke-client"):
+    if action not in ("begin","seal","release-sealed","release-recovery","release-inplace","local-stop","local-revoke-client"):
         raise ValueError("Unknown admission action")
     # Read-only preflight before possibly consuming the dedicated reserve.
     # Revalidate inside BEGIN IMMEDIATE below as another control actor may
@@ -180,17 +180,33 @@ def admission(path, action, token=None, *, reviewed=False, restored=False, clien
                 _assert_drained(conn)
                 conn.execute("UPDATE mgmt_admission SET mode='open',worker_quiescent='{}' WHERE id=1")
                 audit(conn,"local","maintenance.release",token,"open")
-            elif action=="release-recovery":
-                if mode!="recovery" or not reviewed or not restored:
+            elif action in ("release-recovery","release-inplace"):
+                if mode!="recovery" or not reviewed or (action=="release-recovery" and not restored):
                     raise ValueError("Explicit recovery review and upstream credential confirmation required")
                 _assert_drained(conn)
                 _quiescent(conn,evidence,epoch,int(time.time()))
-                from .recovery_admin import verify_recovery_release
+                from .recovery_admin import verify_recovery_release,_load_binding
+                if action=="release-inplace":
+                    from . import VERSION
+                    binding=_load_binding(conn)
+                    if (not binding or binding['kind']!='inplace' or not isinstance(auto,dict) or
+                            binding.get('auto')!=auto.get('proof') or auto['proof']['release']!=VERSION):
+                        raise ValueError("Automatic release requires exact in-place transaction")
+                    meta=conn.execute("SELECT hub_image_id,worker_image_id FROM mgmt_meta WHERE id=1").fetchone()
+                    w=conn.execute("SELECT release,cli_version,image_id,compatible,inventory FROM mgmt_worker WHERE id=1").fetchone()
+                    if (not meta or tuple(meta)!=(auto.get('hub_image'),auto.get('worker_image')) or not w or
+                            w['release']!=VERSION or w['image_id']!=meta[1] or w['cli_version']!=auto.get('cli') or not w['compatible']):
+                        raise ValueError("Automatic release image/version/CLI proof mismatch")
+                    from .management import _reserve_status
+                    inventory=json.loads(w['inventory'])
+                    reserve=_reserve_status(inventory.get('control_reserve',{}))
+                    if reserve['state']!='held':
+                        raise ValueError("Automatic release requires physically held Worker control reserve")
                 verify_recovery_release(conn,Path(path),epoch)
                 # This never clears the separate health fence or paused flag.
                 conn.execute("UPDATE mgmt_admission SET mode='open',worker_quiescent='{}' WHERE id=1")
                 conn.execute("DELETE FROM settings WHERE key='backup_lock'")
-                audit(conn,"local","maintenance.release-recovery",token,"open")
+                audit(conn,"local","maintenance.release-inplace" if action=="release-inplace" else "maintenance.release-recovery",token,"open", {"hub":auto["hub_image"],"worker":auto["worker_image"],"cli":auto["cli"]} if action=="release-inplace" else None)
             elif action=="local-stop":
                 if mode=="sealed":raise ValueError("Sealed snapshot rejects all business writes")
                 conn.execute("INSERT INTO settings(key,value) VALUES('paused','true') ON CONFLICT(key) DO UPDATE SET value='true'")
