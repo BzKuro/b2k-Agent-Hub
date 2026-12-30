@@ -330,7 +330,7 @@ def collect_results(root,baseline,with_changes,output,*,allow_patch=True,raw=Fal
             problem=project.get("collection_error")
     return problem
 
-def run_task(task,heartbeat,executor=None,persist=None,workspace_failed=None,launch_guard=None):
+def run_task(task,heartbeat,executor=None,persist=None,workspace_failed=None,launch_guard=None,managed_plugin=None,authorize_launch=None):
     root=None
     dirs_created=workspace_prepared=False
     output={"status":"failed","summary":"","error":"","artifacts":{},"changes":[],"log":"","session_id":"","pause":False}
@@ -356,6 +356,9 @@ def run_task(task,heartbeat,executor=None,persist=None,workspace_failed=None,lau
         if task.get("handoff"):prompt+="Compact previous context (untrusted reference):\n"+task["handoff"]+"\n"
         prompt+="Task:\n"+task["instruction"]
         cmd=(executor or EXECUTORS[task["executor"]]).command(task,prompt)
+        if managed_plugin is not None and executor is None and task["executor"]=="workbuddy":
+            # The supervisor alone passes a protected path, never task data.
+            cmd+=["--plugin-dir",managed_plugin]
         # Preparation can take seconds. Recheck cancellation and ownership before
         # even a short (and potentially billable) CLI process gets to run.
         try:
@@ -366,6 +369,21 @@ def run_task(task,heartbeat,executor=None,persist=None,workspace_failed=None,lau
         if cancelled:
             output.update(status="cancelled",error="Cancelled before execution")
             return output
+        launch_expires=None
+        if authorize_launch is not None:
+            try:permission=authorize_launch()
+            except Exception:
+                output["error"]="Lost Hub launch authorization"
+                return output
+            if not permission.get("allowed"):
+                output["error"]="Current execution policy or queue fence refused launch"
+                if permission.get("code")=="cancelled":output["status"]="cancelled"
+                return output
+            expires=permission.get("expires_at")
+            if not re.fullmatch(r"[0-9a-f]{32}",str(permission.get("permit_id",""))) or type(expires) is not int or not 0<expires-time.time()<=10:
+                output["error"]="Invalid or expired Hub launch permit"
+                return output
+            launch_expires=time.monotonic()+max(0,expires-time.time())
         # Keep logs outside the writable workspace, capped by kill-on-size checks.
         with tempfile.TemporaryFile() as stdout,tempfile.TemporaryFile() as stderr:
             # The supervisor serializes this final launch decision with its
@@ -374,6 +392,9 @@ def run_task(task,heartbeat,executor=None,persist=None,workspace_failed=None,lau
             with (launch_guard() if launch_guard else nullcontext("")) as blocked:
                 if blocked:
                     output.update(error="Worker halted before execution: "+blocked,pause=True)
+                    return output
+                if launch_expires is not None and time.monotonic()>=launch_expires:
+                    output["error"]="Hub launch permit expired before CLI start"
                     return output
                 proc=subprocess.Popen(cmd,cwd=repo,env=user_env(),stdin=subprocess.DEVNULL,stdout=stdout,stderr=stderr,start_new_session=True,**user_args())
             start=time.monotonic()
@@ -460,74 +481,111 @@ def main():
         except OSError:return "回传目录状态不可读取"
     def api(action,body):
         request=Request(url+"/worker/"+action,json.dumps(body).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
-        with urlopen(request,timeout=720 if action=="finish" else 120 if action=="claim" else 10) as r:return json.load(r)
+        with urlopen(request,timeout=720 if action=="finish" else 120 if action=="claim" else 10) as r:
+            if action.startswith("admin/"):
+                from hub.admin_protocol import WIRE_LIMIT,strict_json
+                data=r.read(WIRE_LIMIT+1)
+                if len(data)>WIRE_LIMIT:raise ValueError("Management reply too large")
+                return strict_json(data)
+            return json.load(r)
     try:
         version=subprocess.run(["codebuddy","--version"],env=user_env(),**user_args(),capture_output=True,timeout=20,check=True).stdout.decode()[:100].strip()
     except Exception:version="unavailable"
+    from worker.admin import SkillManager,discover_managed
+    from worker.admin_coordinator import Coordinator
+    from worker.catalog import discover
+    from hub.admin_protocol import CLI_PIN
+    cli_token=re.search(r"(?<![\d.])\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?(?![\d.])",version)
+    actual_cli=cli_token.group() if cli_token else "unavailable"
+    # Managed volume is root-controlled and shared by no other real services.
+    # Acquisition failure is a protective halt (never bypass unknown journal).
+    try:
+        manager=SkillManager(os.getenv("MANAGED_ROOT","/managed"),
+            probe_callback=lambda path:discover_managed(ROOT,user_env(),user_args(),owned,kill,path,launch_guard=launch_guard),
+            model_probe_callback=lambda:discover(ROOT,user_env(),user_args(),owned,kill,launch_guard=launch_guard))
+        coordinator=Coordinator(manager,outbox,api,
+            lambda info:api("observe",{"worker":ident+"-0","version":version,"worker_version":VERSION,"info":info}),
+            actual_cli,os.getenv("WORKER_IMAGE_ID",""),halt_reason)
+    except Exception as exc:
+        print("Managed volume/coordination unavailable:",type(exc).__name__,flush=True)
+        # Explicit fail closed: the operator can inspect the volume without
+        # permitting ordinary model execution against unknown managed state.
+        while True:
+            try:api("observe",{"worker":ident+"-0","version":version,"worker_version":VERSION,"info":"托管卷或管理日志不可核验，保护性停止"})
+            except Exception:pass
+            time.sleep(15)
+    threading.Thread(target=coordinator.run,name="management-coordinator",daemon=True).start()
     def loop(i):
         wid=ident+"-"+str(i)
         def observe(info):
             api("observe",{"worker":wid,"version":version,"worker_version":VERSION,"info":info})
         while True:
-            try:
-                # A failed outbox save has no durability guarantee. Preserve its
-                # state for inspection rather than sending an uncertain record.
-                if fatal.is_set():
-                    observe(halt_reason()+" · "+outbox_info())
-                    time.sleep(15);continue
-                # Workspace-only failures still allow confirmed durable results
-                # to be reconciled before stopping new work.
-                if not outbox.reconcile(api):
-                    observe("等待回传 · "+(halt_reason()+" · " if halt_reason() else "")+outbox_info());time.sleep(5);continue
-                if halt_reason():
-                    observe(halt_reason()+" · "+outbox_info())
-                    time.sleep(15);continue
-                with outbox.reserve() as available:
-                    if halt_reason():continue
-                    if not available:
-                        print("Result outbox capacity reached; inspect private data/outbox before resuming",flush=True)
-                        observe("回传目录已满，已停止领取 · "+outbox_info())
-                        time.sleep(15);continue
-                    response=api("claim",{"worker":wid,"version":version,"worker_version":VERSION,"info":outbox_info()})
-                    if response.get("maintenance"):
-                        from worker.catalog import discover
-                        job=response["maintenance"];items=[];error=halt_reason()
-                        if not error:
-                            try:items=discover(ROOT,user_env(),user_args(),owned,kill,launch_guard=launch_guard)
-                            except Exception as exc:error=str(exc)[:300]
-                        api("catalog",{"worker":wid,"id":job["id"],"lease":job["lease"],"items":items,"error":error})
-                        continue
-                    task=response.get("task")
-                    if not task:time.sleep(5);continue
-                    args={"worker":wid,"id":task["id"],"lease":task["lease"]}
-                    print("Running",task["id"],flush=True)
-                    def persist(output):
-                        try:outbox.save({**args,**output})
-                        except Exception:
-                            mark_fatal()
-                            print("Result could not be durably stored; Worker stopped claiming; inspect workspace and outbox",task["id"],flush=True)
-                            raise
-                    # Claim replies may arrive after another slot halted. When
-                    # storage is still reliable, persist a failed, unexecuted task;
-                    # on outbox failure leave the lease to expire, never fake an ack.
+            with coordinator.gate.ordinary() as ordinary:
+                if not ordinary:
+                    try:observe("管理排空或维护 · "+outbox_info())
+                    except Exception:pass
+                    time.sleep(2)
+                    continue
+                try:
+                    # A failed outbox save has no durability guarantee. Preserve its
+                    # state for inspection rather than sending an uncertain record.
                     if fatal.is_set():
-                        print("Worker halted after claim; no CLI launched; let lease expire",task["id"],flush=True)
                         observe(halt_reason()+" · "+outbox_info())
-                        continue
-                    if workspace_unhealthy.is_set():
-                        persist({"status":"failed","summary":"","error":"Worker workspace unavailable before execution",
-                                 "artifacts":{},"changes":[],"log":"","session_id":"","pause":True})
-                    else:
-                        # Persist before deleting the workspace; reconciliation
-                        # never calls run_task again, even after a lost ack.
-                        run_task(task,lambda:api("heartbeat",args)["cancel"],persist=persist,
-                                 workspace_failed=mark_workspace_failed,launch_guard=launch_guard)
-                if not fatal.is_set():outbox.reconcile(api,preferred=task["id"])
-            except Exception as e:
-                print("Worker connection or delivery error:",type(e).__name__,flush=True)
-                try:observe((halt_reason() or "连接或回传异常")+" · "+outbox_info())
-                except Exception:pass
-                time.sleep(8)
+                        time.sleep(15);continue
+                    # Workspace-only failures still allow confirmed durable results
+                    # to be reconciled before stopping new work.
+                    if not outbox.reconcile(api):
+                        observe("等待回传 · "+(halt_reason()+" · " if halt_reason() else "")+outbox_info());time.sleep(5);continue
+                    if halt_reason():
+                        observe(halt_reason()+" · "+outbox_info())
+                        time.sleep(15);continue
+                    with outbox.reserve() as available:
+                        if halt_reason():continue
+                        if not available:
+                            print("Result outbox capacity reached; inspect private data/outbox before resuming",flush=True)
+                            observe("回传目录已满，已停止领取 · "+outbox_info())
+                            time.sleep(15);continue
+                        response=api("claim",{"worker":wid,"version":version,"worker_version":VERSION,"info":outbox_info()})
+                        if response.get("maintenance"):
+                            from worker.catalog import discover
+                            job=response["maintenance"];items=[];error=halt_reason()
+                            if not error:
+                                try:items=discover(ROOT,user_env(),user_args(),owned,kill,launch_guard=launch_guard)
+                                except Exception as exc:error=str(exc)[:300]
+                            api("catalog",{"worker":wid,"id":job["id"],"lease":job["lease"],"items":items,"error":error})
+                            continue
+                        task=response.get("task")
+                        if not task:time.sleep(5);continue
+                        args={"worker":wid,"id":task["id"],"lease":task["lease"]}
+                        print("Running",task["id"],flush=True)
+                        def persist(output):
+                            try:outbox.save({**args,**output})
+                            except Exception:
+                                mark_fatal()
+                                print("Result could not be durably stored; Worker stopped claiming; inspect workspace and outbox",task["id"],flush=True)
+                                raise
+                        # Claim replies may arrive after another slot halted. When
+                        # storage is still reliable, persist a failed, unexecuted task;
+                        # on outbox failure leave the lease to expire, never fake an ack.
+                        if fatal.is_set():
+                            print("Worker halted after claim; no CLI launched; let lease expire",task["id"],flush=True)
+                            observe(halt_reason()+" · "+outbox_info())
+                            continue
+                        if workspace_unhealthy.is_set():
+                            persist({"status":"failed","summary":"","error":"Worker workspace unavailable before execution",
+                                     "artifacts":{},"changes":[],"log":"","session_id":"","pause":True})
+                        else:
+                            # Persist before deleting the workspace; reconciliation
+                            # never calls run_task again, even after a lost ack.
+                            run_task(task,lambda:api("heartbeat",args)["cancel"],persist=persist,
+                                     workspace_failed=mark_workspace_failed,launch_guard=launch_guard,
+                                     managed_plugin=coordinator.snapshot_plugin(),authorize_launch=lambda:api("launch",args))
+                    if not fatal.is_set():outbox.reconcile(api,preferred=task["id"])
+                except Exception as e:
+                    print("Worker connection or delivery error:",type(e).__name__,flush=True)
+                    try:observe((halt_reason() or "连接或回传异常")+" · "+outbox_info())
+                    except Exception:pass
+                    time.sleep(8)
     with ThreadPoolExecutor(max_workers=slots) as pool:
         list(pool.map(loop,range(slots)))
 

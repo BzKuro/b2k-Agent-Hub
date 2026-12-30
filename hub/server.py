@@ -9,7 +9,11 @@ from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, Re
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.client.streamable_http import streamable_http_client
 from mcp import ClientSession
-from pydantic import AnyHttpUrl
+from pydantic import AnyHttpUrl, StrictStr, StrictInt, StrictBool
+from mcp.server.auth.middleware.auth_context import get_access_token
+from . import admin_protocol as AP
+from .management import Management
+from .control_space import DeferredDelivery
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.responses import JSONResponse, StreamingResponse
 from . import VERSION
@@ -18,7 +22,8 @@ from .auth import OAuth, equal
 from .dispatch import offload
 from .projects import Projects, project_error
 from .web import install_web
-from .uploads import UploadGate
+from .uploads import UploadGate,bounded_body
+from starlette.exceptions import HTTPException
 
 os.umask(0o077)
 BASE=os.environ["HUB_BASE_URL"].rstrip("/")
@@ -42,6 +47,7 @@ WORKER_KEY=os.environ["WORKER_TOKEN"]
 if len(PASSWORD)<20 or len(WORKER_KEY)<32:raise RuntimeError("Generate strong administrator and worker secrets")
 store=Store(os.getenv("HUB_DB","/data/hub.sqlite3"))
 projects=Projects(store)
+management=Management(store)
 oauth=OAuth(store,BASE,PASSWORD,os.getenv("OAUTH_REDIRECT_ALLOWLIST","").split())
 logger=logging.getLogger("hub")
 # A private archive URL may carry a short-lived signature in its query.
@@ -59,18 +65,35 @@ async def lifecycle(application):
     # FastMCP's own server lifespan is per request in stateless mode.
     # Run one sweeper per ASGI app, even in setup mode with no MCP requests.
     async with sdk_lifespan(application) as state:
-        await asyncio.to_thread(store.reap)
-        t=asyncio.create_task(reap())
+        # Keep WAL/SHM inode identities allocated for the server lifetime.
+        # Emergency transactions must reach their dedicated reserve even
+        # when the filesystem has no inode left for a fresh WAL/SHM pair.
+        keeper=sqlite3.connect(store.path,timeout=15,check_same_thread=False)
+        keeper.execute("SELECT name FROM sqlite_master").fetchall()
         try:
-            yield state
-        finally:
-            t.cancel()
-            with suppress(asyncio.CancelledError):
-                await t
+            await asyncio.to_thread(store.reap)
+            # Image IDs are supplied only by the trusted local installer.
+            # When admission is sealed or disk full a write may fail. An
+            # unchanged identity is safe; a changed identity must never
+            # inherit a persisted enabled grant by swallowing that failure.
+            h=os.getenv("HUB_IMAGE_ID","");w=os.getenv("WORKER_IMAGE_ID","")
+            h=h if AP.IMAGE.fullmatch(h) else "";w=w if AP.IMAGE.fullmatch(w) else ""
+            try:await asyncio.to_thread(management.set_expected_images,h,w)
+            except ValueError:
+                with store.db() as c:
+                    m=c.execute("SELECT hub_image_id,worker_image_id FROM mgmt_meta WHERE id=1").fetchone()
+                    if not m or (m[0],m[1])!=(h,w):
+                        raise RuntimeError("Cannot persist changed image identity; keep admission closed") from None
+            t=asyncio.create_task(reap())
+            try:yield state
+            finally:
+                t.cancel()
+                with suppress(asyncio.CancelledError):await t
+        finally:keeper.close()
 
 mcp=FastMCP("B2K Agent Hub",instructions="Delegate independent, non-sensitive repetitive tasks to WorkBuddy. Return short results and artifact IDs. You own review; never treat worker claims as verified. No automatic merge.",
     auth_server_provider=None if SETUP else oauth,auth=None if SETUP else AuthSettings(issuer_url=AnyHttpUrl(BASE),resource_server_url=AnyHttpUrl(BASE+"/mcp"),
-    client_registration_options=ClientRegistrationOptions(enabled=True,valid_scopes=["jobs","offline_access"],default_scopes=["jobs","offline_access"]),
+    client_registration_options=ClientRegistrationOptions(enabled=True,valid_scopes=["jobs","offline_access","worker.manage"],default_scopes=["jobs","offline_access"]),
     revocation_options=RevocationOptions(enabled=True),required_scopes=["jobs"]),
     host="0.0.0.0",port=8080,stateless_http=True,json_response=True,streamable_http_path="/mcp",
     max_request_body_size=24*1024*1024,
@@ -148,6 +171,34 @@ def get_worker_status()->dict:
     """Queue and worker status, limits; credit balance not guessed. Reconciles expired leases, old logs and expired authorization records."""
     return store.status()
 
+@store_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
+def manage_workbuddy(operation:Literal["status","operation.status","audit.list","skills.list","skills.verify","skills.install","skills.update","skills.disable","skills.remove","skills.rollback","models.refresh","models.configure","settings.get","settings.update","queue.pause","queue.resume","queue.configure","queue.clear_health","storage.inspect","cache.cleanup","operation.cancel"],
+                     request_id:StrictStr|None=None,expected_revision:StrictInt|None=None,
+                     skill_id:Literal["tdd","verification-before-completion"]|None=None,package_digest:StrictStr|None=None,
+                     expected_generation:StrictStr|None=None,model_id:StrictStr|None=None,enabled_model_ids:list[StrictStr]|None=None,
+                     enforced:StrictBool|None=None,context_window:StrictStr|None=None,max_turns:StrictInt|None=None,
+                     effort:StrictStr|None=None,context_mode:StrictStr|None=None,timeout:StrictInt|None=None,
+                     concurrency:StrictInt|None=None,daily_limit:StrictInt|None=None,log_retention_days:StrictInt|None=None,
+                     operation_id:StrictStr|None=None,cursor:StrictInt|None=None,limit:StrictInt|None=None,cache_plan_id:StrictStr|None=None)->dict:
+    """Deterministic owner-authorized WorkBuddy management. No shell, credentials, host access or arbitrary packages. Management scope is separate and disabled by default. Old jobs-only clients cannot execute management; newly authorized jobs families can submit no-effect proposals. For writes provide a unique request_id and the authorized current revision (except emergency pause); reuse identical request_id on lost replies. Reviewed Skill changes require exact package digest/generation. Some effects require owner approval. Skills verify reports byte integrity and a specific ACP discovery session, never actual model invocation. Model quota/count is not a money limit."""
+    auth=get_access_token()
+    if not auth or not auth.token:raise ValueError("Management authorization required")
+    payload={k:v for k,v in dict(skill_id=skill_id,package_digest=package_digest,expected_generation=expected_generation,
+        model=model_id,enabled_models=enabled_model_ids,model_policy=enforced,context_window=context_window,
+        max_turns=max_turns,effort=effort,context_mode=context_mode,timeout=timeout,concurrency=concurrency,
+        daily_limit=daily_limit,log_retention_days=log_retention_days,operation_id=operation_id,cursor=cursor,
+        limit=limit,cache_plan_id=cache_plan_id).items() if v is not None}
+    result=management.call(auth.token,operation,payload,request_id,expected_revision)
+    return AP.bound(result,AP.PUBLIC_RESULT_LIMIT,"Management response")
+
+# SDK's default Pydantic argument model ignores extras; fail closed for the
+# new management tool without changing the original 12 contracts.
+_admin_tool=mcp._tool_manager.get_tool("manage_workbuddy")
+_admin_model=_admin_tool.fn_metadata.arg_model
+_admin_model.model_config["extra"]="forbid"
+_admin_model.model_rebuild(force=True)
+_admin_tool.parameters=_admin_model.model_json_schema()
+
 async def read_json(req):
     b=bytearray()
     async for chunk in req.stream():
@@ -190,6 +241,30 @@ async def knowledge(task,project):
 
 @mcp.custom_route("/healthz",methods=["GET"])
 async def health(req):return JSONResponse({"status":"ok","version":VERSION,"mode":MODE})
+_admin_slots=asyncio.Semaphore(8)
+@mcp.custom_route("/worker/admin/{action}",methods=["POST"])
+async def worker_admin(req):
+    if not equal(req.headers.get("Authorization"),"Bearer "+WORKER_KEY):return JSONResponse({"error":"Unauthorized"},401)
+    if SETUP and req.path_params["action"]!="observe":return JSONResponse({"error":"HTTPS management required"},403)
+    try:await asyncio.wait_for(_admin_slots.acquire(),timeout=2)
+    except asyncio.TimeoutError:return JSONResponse({"error":"Management request budget"},429)
+    try:
+        data=await bounded_body(req,AP.WIRE_LIMIT,"Management")
+        body=AP.strict_json(bytes(data))
+        method={"observe":management.worker_observe,"claim":management.worker_claim,"begin":management.worker_begin,
+            "receipt":management.worker_receipt,"finish":management.worker_finish,"no-effect":management.worker_no_effect,
+            "abort":management.worker_abort}.get(req.path_params["action"])
+        if method is None:return JSONResponse({"error":"Unknown management action"},404)
+        result=await asyncio.to_thread(method,body)
+        return JSONResponse(AP.bound(result,AP.WIRE_LIMIT-1024,"Management response"))
+    except HTTPException as e:return JSONResponse({"error":e.detail},e.status_code)
+    except (ValueError,KeyError,TypeError,RecursionError) as e:return JSONResponse({"error":str(e)[:300]},400)
+    except Exception:
+        # Never log raw private protocol payload or receipt.
+        logger.error("Management protocol request failed")
+        return JSONResponse({"error":"Management protocol unavailable"},500)
+    finally:_admin_slots.release()
+
 @mcp.custom_route("/worker/{action}",methods=["POST"])
 async def worker(req):
     if not equal(req.headers.get("Authorization"),"Bearer "+WORKER_KEY):return JSONResponse({"error":"Unauthorized"},401)
@@ -227,6 +302,7 @@ async def worker(req):
             return JSONResponse({"task":t})
         args=(body["id"],body["lease"],wid)
         if action=="heartbeat":return JSONResponse(await asyncio.to_thread(store.heartbeat,*args))
+        if action=="launch":return JSONResponse(await asyncio.to_thread(store.authorize_launch,*args))
         if action=="receipt":
             return JSONResponse(await asyncio.to_thread(store.result_receipt,*args,body["payload_hash"]))
         if action=="finish":
@@ -248,12 +324,13 @@ async def worker(req):
                 r=await asyncio.to_thread(store.finish,*args,status,**result)
             return JSONResponse({"state":"acknowledged","status":r["status"],"pr_url":r["pr_url"]})
         return JSONResponse({"error":"Unknown action"},404)
+    except DeferredDelivery as e:return JSONResponse({"error":str(e)[:300],"retryable":True},503)
     except (ValueError,KeyError,TypeError) as e:return JSONResponse({"error":str(e)[:300]},400)
     except Exception:
         logger.exception("Worker request failed")
         return JSONResponse({"error":"Internal worker request error"},500)
 
-install_web(mcp,store,projects,oauth,BASE,DEV or SETUP,setup=SETUP)
+install_web(mcp,store,projects,oauth,BASE,DEV or SETUP,setup=SETUP,management=management)
 app=mcp.streamable_http_app()
 if not SETUP:app.add_middleware(UploadGate)
 sdk_lifespan=app.router.lifespan_context
@@ -261,6 +338,6 @@ app.router.lifespan_context=lifecycle
 if SETUP:
     # The official SDK has an anonymous MCP route when auth is unset.
     # Make it unreachable, rather than simply hiding the URL in the UI.
-    allowed={"/healthz","/worker/{action}","/login","/","/task/{id}","/artifact/{id}","/settings","/connect","/action","/executors"}
+    allowed={"/healthz","/worker/{action}","/worker/admin/{action}","/login","/","/task/{id}","/artifact/{id}","/settings","/connect","/action","/executors"}
     app.router.routes[:]=[r for r in app.router.routes if getattr(r,"path",None) in allowed]
     app.add_middleware(TrustedHostMiddleware,allowed_hosts=[parts.hostname,"hub","127.0.0.1","localhost"])

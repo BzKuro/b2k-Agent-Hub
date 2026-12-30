@@ -13,3 +13,6 @@ Use the current WorkBuddy plugin for testing only. Do not dispatch production ta
 6. If the queue is paused, login/credits fail, or the worker is offline, do not keep submitting. Tell the user the blocker or complete work yourself. No token-savings guarantee; use get_usage only when helpful, noting that it contains reported CLI counters, not the supervisor’s token consumption or account balance.
 
 WorkBuddy is the executor, not the supervisor. The MCP server does not expose arbitrary shell on the VPS, billing APIs, token counters for ChatGPT or Hindsight write access.
+
+
+7. If manage_workbuddy exists, use it only for the owner's explicitly authorized WorkBuddy management. A jobs-only token does not gain management scope automatically. Refresh/read status and inventory only when needed. For each write, use a stable request_id and an actual current revision; never guess a generation or package digest. An awaiting_approval result is not authorization or success; do not resubmit or evade owner confirmation. Only built-in reviewed Skill packages are supported. Check the operation's terminal evidence; discovery in a specific ACP session is not proof that a model invoked a Skill. No required-Skill enforcement in v0.4.0. Do not use ordinary jobs to perform management.

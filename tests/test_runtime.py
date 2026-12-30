@@ -1,4 +1,4 @@
-"""Offline v0.3.3 delivery, capacity, model-policy and CLI regressions."""
+"""Runtime reliability, upload limits, delivery and recovery regressions."""
 import asyncio
 import base64
 from contextlib import nullcontext
@@ -14,40 +14,27 @@ import tempfile
 import time
 import unittest
 from unittest.mock import patch
-
 import httpx
 from starlette.testclient import TestClient
-
-from test_hub import H
-from hub import VERSION, server
+from fixture_app import H
+from fixtures import OfflineCLI
+from fixtures import archive
+from hub import VERSION
+from hub import server
 from hub.projects import Projects
 from hub.store import Store
-from hub.uploads import UploadGate, LARGE_REQUEST
+from hub.uploads import UploadGate
+from hub.uploads import LARGE_REQUEST
 from worker import runner
 from worker.outbox import Outbox
 from worker.recovery import export_changes
 
+
 BASE = "http://localhost:8080"
 
 
-class OfflineCLI:
-    def __init__(self, script):
-        self.script = script
-
-    def command(self, task, prompt):
-        return [sys.executable, "-c", self.script + """
-import json
-print(json.dumps({'type':'result','result':'ok','usage':{'output_tokens':1}}))
-"""]
 
 
-def archive():
-    out = io.BytesIO()
-    with tarfile.open(fileobj=out, mode="w:gz") as tar:
-        info = tarfile.TarInfo("fixture/README.md")
-        info.size = 4
-        tar.addfile(info, io.BytesIO(b"old\n"))
-    return base64.b64encode(out.getvalue()).decode()
 
 
 class Audit(unittest.TestCase):

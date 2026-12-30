@@ -8,3 +8,5 @@ __pycache__/
 *.sqlite*
 *.tar.gz
 .pytest_cache/
+
+.agent-hub-maintenance.lock

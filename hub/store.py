@@ -13,6 +13,8 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 from . import VERSION
 from .maintenance import expire_catalog
+from . import management as mg
+from .control_space import ControlSpace
 from .options import DEFAULTS, validate, options, usage, clean_catalog, MODEL
 
 TERMINAL = {"succeeded", "failed", "cancelled", "interrupted"}
@@ -60,6 +62,7 @@ class Store:
     def __init__(self, path):
         self.path = Path(path); self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.db() as c:
+            had_management=bool(c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mgmt_meta'").fetchone())
             c.executescript("""
             PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS tasks(
@@ -89,6 +92,13 @@ class Store:
             CREATE TABLE IF NOT EXISTS submission_keys(
               request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, task_id TEXT NOT NULL,
               FOREIGN KEY(task_id) REFERENCES tasks(id));
+            CREATE TABLE IF NOT EXISTS task_policy_snapshots(
+              task_id TEXT PRIMARY KEY,model_id TEXT NOT NULL,catalog_digest TEXT NOT NULL,
+              source TEXT NOT NULL DEFAULT 'submission',FOREIGN KEY(task_id) REFERENCES tasks(id));
+            CREATE TABLE IF NOT EXISTS task_launch_permits(
+              task_id TEXT PRIMARY KEY,permit_id TEXT NOT NULL UNIQUE,worker TEXT NOT NULL,
+              lease_hash TEXT NOT NULL,issued INTEGER NOT NULL,expires INTEGER NOT NULL,
+              policy_digest TEXT NOT NULL,revision INTEGER NOT NULL,FOREIGN KEY(task_id) REFERENCES tasks(id));
             CREATE TABLE IF NOT EXISTS result_receipts(
               task_id TEXT PRIMARY KEY, worker TEXT NOT NULL, lease_hash TEXT NOT NULL, payload_hash TEXT NOT NULL,
               FOREIGN KEY(task_id) REFERENCES tasks(id));
@@ -103,12 +113,26 @@ class Store:
                     if name not in existing:c.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
             for k,v in SETTINGS.items():
                 c.execute("INSERT OR IGNORE INTO settings VALUES (?,?)",(k,json.dumps(v)))
+            mg.init_schema(c)
+            if "source" not in {r["name"] for r in c.execute("PRAGMA table_info(task_policy_snapshots)")}:
+                c.execute("ALTER TABLE task_policy_snapshots ADD COLUMN source TEXT NOT NULL DEFAULT 'submission'")
+            # A legacy queued job has no recorded historical price. Baseline
+            # what is observable at migration, explicitly NOT at submission.
+            st=self.settings(c)
+            for row in c.execute("SELECT id,options FROM tasks WHERE status='queued' AND id NOT IN (SELECT task_id FROM task_policy_snapshots)").fetchall():
+                stored=json.loads(row["options"])
+                model=stored.get("model",st.get("model",""))
+                c.execute("INSERT INTO task_policy_snapshots VALUES(?,?,?,?)",(row["id"],model,self._catalog_fingerprint(st,model),"migration_baseline"))
+        self.control=ControlSpace(self.path,allow_init=not had_management)
     @contextmanager
-    def db(self, write=False):
+    def db(self, write=False, kind='new'):
         c=sqlite3.connect(self.path,timeout=15); c.row_factory=sqlite3.Row
         c.execute("PRAGMA foreign_keys=ON"); c.execute("PRAGMA busy_timeout=15000")
         try:
-            if write: c.execute("BEGIN IMMEDIATE")
+            if write:
+                c.execute("BEGIN IMMEDIATE")
+                mg.admit(c,kind)
+                self.control.guard(kind)
             yield c
             c.commit()
         except BaseException:
@@ -122,41 +146,26 @@ class Store:
             with self.db() as c: return self.settings(c)
         return {r["key"]:json.loads(r["value"]) for r in c.execute("SELECT * FROM settings")}
     def configure(self, **values):
-        for k,v in values.items():
-            if k in DEFAULTS: validate(k,v)
-            elif k in ("paused","model_policy"):
-                if type(v) is not bool: raise ValueError("Invalid boolean")
-            elif k=="enabled_models":
-                if not isinstance(v,list) or len(v)>200 or any(not isinstance(x,str) or not MODEL.fullmatch(x) for x in v):raise ValueError("Invalid model list")
-            else:
-                if k not in ("concurrency","daily_limit","timeout","log_retention_days"):raise ValueError("Unknown setting")
-                lo,hi={"concurrency":(1,4),"daily_limit":(1,100),"timeout":(30,7200),"log_retention_days":(1,90)}[k]
-                if type(v) is not int or not lo<=v<=hi:raise ValueError(f"Invalid {k}")
-        with self.db(True) as c:
-            st=self.settings(c)
-            policy_change=bool(values.keys() & {"model","enabled_models","model_policy"})
-            effort_change="effort" in values and st["effort"]!=values["effort"]
-            window_change="context_window" in values and st["context_window"]!=values["context_window"]
-            st.update(values)
-            # A changed account catalog must never prevent an emergency pause.
-            if policy_change and st["model_policy"]:
-                if not st["enabled_models"] or not set(st["enabled_models"]) <= {x["id"] for x in st["catalog"]}:
-                    raise ValueError("Enable at least one discovered model")
-            # Permit clearing an obsolete capability even while the old default
-            # is unavailable. Submissions and claims still verify the full policy.
-            if policy_change or (window_change and st["context_window"]!="default") or (effort_change and st["effort"]):
-                options(st)
-            for k,v in values.items():c.execute("UPDATE settings SET value=? WHERE key=?",(json.dumps(v),k))
+        with self.db(True,kind="stoploss" if values=={"paused":True} else "new") as c:
+            if values.get("paused") is False and (mg.ordinary_blocked(c) or self.settings(c).get("backup_lock")):
+                raise ValueError("Independent queue or health fence remains active")
+            mg.apply_config(self,c,values,"local","legacy.configure")
         return self.settings()
     def catalog_request(self):
-        with self.db(True) as c:
-            st=self.settings(c);j=st["catalog_job"]
-            if j.get("status") in ("queued","running") and j.get("expires",0)>=now():return
-            c.execute("UPDATE settings SET value=? WHERE key='catalog_job'",(json.dumps({"id":uid(),"status":"queued","expires":now()+86400}),))
+        with self.db(True) as c:self._catalog_request(c,"local")
+    def _catalog_request(self,c,actor):
+        st=self.settings(c);j=st["catalog_job"]
+        if st.get("backup_lock") or mg.active(c):raise ValueError("Management operation in progress")
+        if mg.admission(c)["health_fence"]:raise ValueError("Health recovery fence active; verify Worker and clear the fence before refreshing the catalog")
+        if j.get("status") in ("queued","running") and j.get("expires",0)>=now():return
+        c.execute("UPDATE settings SET value=? WHERE key='catalog_job'",(json.dumps({"id":uid(),"status":"queued","expires":now()+86400}),))
+        mg.bump(c);mg.audit(c,actor,"legacy.catalog.request","","queued")
     def catalog_claim(self,worker,version,info,worker_version=""):
-        with self.db(True) as c:
+        with self.db() as c:
+            if mg.admission(c)["mode"]!="open":return None
+        with self.db(True,kind="claim") as c:
             st=self.settings(c);j=st["catalog_job"]
-            if st.get("backup_lock"):return None
+            if st.get("backup_lock") or mg.active(c) or mg.admission(c)["health_fence"]:return None
             j=expire_catalog(c,j,now())
             if j.get("status")!="queued" or c.execute("SELECT 1 FROM tasks WHERE status IN ('running','publishing')").fetchone():return None
             self.worker_seen(c,worker,version,"catalog",worker_version)
@@ -164,7 +173,7 @@ class Store:
             c.execute("UPDATE settings SET value=? WHERE key='catalog_job'",(json.dumps(j),))
             return j
     def catalog_finish(self,worker,job,lease,items,error):
-        with self.db(True) as c:
+        with self.db(True,kind="delivery") as c:
             j=self.settings(c)["catalog_job"]
             if j.get("status")!="running" or j.get("id")!=job or j.get("worker")!=worker or not secrets.compare_digest(j.get("lease",""),lease) or j["expires"]<now():raise ValueError("Stale catalog request")
             if not error:
@@ -173,6 +182,7 @@ class Store:
             if not error:c.execute("UPDATE settings SET value=? WHERE key='catalog'",(json.dumps(items,ensure_ascii=False),))
             j={"status":"failed" if error else "succeeded","finished":now(),"error":str(error)[:300]}
             c.execute("UPDATE settings SET value=? WHERE key='catalog_job'",(json.dumps(j),))
+            mg.bump(c,not error);mg.audit(c,"worker","legacy.catalog.finish",job,j["status"])
     def catalog_status(self):
         st=self.settings();j=st["catalog_job"]
         ids={m["id"] for m in st["catalog"]}
@@ -205,6 +215,19 @@ class Store:
             (uid(),task_id,kind,name,data,len(data),digest(data)))
     def _files(self,c,task_id,kind):
         return [dict(r) for r in c.execute("SELECT id,name,size,sha256 FROM files WHERE task_id=? AND kind=? ORDER BY name",(task_id,kind))]
+    @staticmethod
+    def _catalog_fingerprint(st,model):
+        # Observable directory facts, never an assumption of actual cost or
+        # account balance. Default/alias routing may remain unknown.
+        selected=next((x for x in st.get("catalog",[]) if x.get("id")==model),None)
+        # Unknown/default routing remains unknown, not a known free price.
+        # Compare the selected observable model row; an unrelated discovery
+        # must not invalidate a previously accepted CLI-default task.
+        return json_digest({"model":model,"directory":selected})
+    def _check_model_snapshot(self,c,task_id,st,model):
+        snapshot=c.execute("SELECT model_id,catalog_digest FROM task_policy_snapshots WHERE task_id=?",(task_id,)).fetchone()
+        if not snapshot or snapshot["model_id"]!=model or snapshot["catalog_digest"]!=self._catalog_fingerprint(st,model):
+            raise ValueError("Account model directory or advertised cost/capability changed; resubmit after review")
     def submit(self,title,instruction,mode="workspace",origin="chatgpt",files=None,artifact_ids=None,
                parent_id=None,project_id=None,executor="workbuddy",execution=None,request_id=None,operation="submit"):
         title=bounded(title,240,"Title"); instruction=bounded(instruction,32000,"Instruction")
@@ -262,6 +285,7 @@ class Store:
             c.execute("""INSERT INTO tasks(id,title,instruction,mode,executor,origin,parent_id,project_id,status,created,timeout,options,handoff)
                          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                       (task_id,title,instruction,mode,executor,origin,parent_id,project_id,"queued",now(),self.settings(c)["timeout"],json.dumps(opts),handoff[:6000]))
+            c.execute("INSERT INTO task_policy_snapshots VALUES(?,?,?,?)",(task_id,opts["model"],self._catalog_fingerprint(self.settings(c),opts["model"]),"submission"))
             for name,data in files.items(): self._file(c,task_id,"input",name,data)
             for aid in refs.values():
                 c.execute("""INSERT INTO files(id,task_id,kind,name,data,size,sha256)
@@ -295,12 +319,20 @@ class Store:
             c.execute("UPDATE tasks SET status='interrupted',finished=?,error='Worker lost or publish interrupted; inspect before retry',lease=NULL WHERE id=?",(now(),r["id"]))
             self._event(c,"task.interrupted",r["id"],{})
         settings=self.settings(c)
-        expire_catalog(c,settings["catalog_job"],now())
+        old_catalog=settings["catalog_job"]
+        if expire_catalog(c,old_catalog,now())!=old_catalog:mg.bump(c);mg.audit(c,"system","legacy.catalog.expired","","failed")
+        mg.sweep(c)
         expire=now()-settings["log_retention_days"]*86400
         c.execute("UPDATE tasks SET log='' WHERE finished<? AND log<>''",(expire,))
         c.execute("DELETE FROM auth WHERE expires>0 AND expires<?",(now(),))
     def reap(self):
-        with self.db(True) as c: self._sweep(c)
+        with self.db() as c:
+            if mg.admission(c)["mode"] not in ("open","freezing"):return
+        try:
+            with self.db(True,kind="sweep") as c:self._sweep(c)
+        except ValueError:
+            # Seal may win between the read and write transactions.
+            return
     def worker_seen(self,c,worker,version,info,worker_version):
         # Keep the four-column workers table compatible with a v0.2.0 rollback.
         c.execute("""INSERT INTO workers(id,seen,version,info) VALUES(?,?,?,?)
@@ -311,7 +343,7 @@ class Store:
                      WHERE release<>excluded.release""",(worker,worker_version[:32]))
     def observe_worker(self,worker,version="",info="",worker_version=""):
         worker=bounded(worker,100,"Worker")
-        with self.db(True) as c:self.worker_seen(c,worker,version,info,worker_version)
+        with self.db(True,kind="recovery_observe") as c:self.worker_seen(c,worker,version,info,worker_version)
 
     def storage_status(self):
         with self.db() as c:
@@ -323,9 +355,11 @@ class Store:
 
     def claim(self,worker,version="",info="",worker_version=""):
         worker=bounded(worker,100,"Worker")
-        with self.db(True) as c:
+        with self.db() as c:
+            if mg.admission(c)["mode"]!="open":return None
+        with self.db(True,kind="claim") as c:
             self.worker_seen(c,worker,version,info,worker_version); self._sweep(c); s=self.settings(c)
-            if s.get("backup_lock") or s["paused"] or s["catalog_job"].get("status") in ("queued","running"): return None
+            if s.get("backup_lock") or s["paused"] or mg.ordinary_blocked(c) or s["catalog_job"].get("status") in ("queued","running"): return None
             active=c.execute("SELECT COUNT(*) FROM tasks WHERE status IN ('running','publishing')").fetchone()[0]
             today=c.execute("SELECT COUNT(*) FROM tasks WHERE started>=?",(day_start(),)).fetchone()[0]
             if active>=s["concurrency"] or today>=s["daily_limit"]: return None
@@ -335,6 +369,7 @@ class Store:
             if not opts:opts={k:s.get(k,v) for k,v in DEFAULTS.items()}
             try:
                 opts=options(s,override=opts)
+                self._check_model_snapshot(c,r["id"],s,opts["model"])
                 if r["project_id"] and not c.execute("SELECT 1 FROM projects WHERE id=? AND enabled=1",(r["project_id"],)).fetchone():
                     raise ValueError("Project disabled")
             except ValueError as exc:
@@ -356,14 +391,36 @@ class Store:
             raise ValueError("Stale or invalid lease")
         return r
     def heartbeat(self,task_id,lease,worker):
-        with self.db(True) as c:
+        with self.db(True,kind="heartbeat") as c:
             r=self._lease(c,task_id,lease,worker)
             c.execute("UPDATE tasks SET lease_until=? WHERE id=?",(now()+90,task_id))
             c.execute("UPDATE workers SET seen=?,info=? WHERE id=?",(now(),"running",worker))
             return {"cancel":bool(r["cancel"])}
+    def authorize_launch(self,task_id,lease,worker):
+        # Durable, at-most-once short launch capability. Its transaction is
+        # the cutoff for competing cancel/pause/policy writes. A lost reply
+        # is never replayed and cannot produce a second CLI process.
+        with self.db(True,kind="claim") as c:
+            r=self._lease(c,task_id,lease,worker)
+            if r["cancel"]:return {"allowed":False,"code":"cancelled"}
+            st=self.settings(c)
+            if st["paused"] or st.get("backup_lock") or mg.ordinary_blocked(c):return {"allowed":False,"code":"queue_or_maintenance_fence"}
+            try:
+                opts=options(st,override=json.loads(r["options"]))
+                self._check_model_snapshot(c,task_id,st,opts["model"])
+            except ValueError:return {"allowed":False,"code":"execution_policy_changed"}
+            if r["project_id"] and not c.execute("SELECT 1 FROM projects WHERE id=? AND enabled=1",(r["project_id"],)).fetchone():return {"allowed":False,"code":"project_disabled"}
+            if c.execute("SELECT 1 FROM task_launch_permits WHERE task_id=?",(task_id,)).fetchone():
+                return {"allowed":False,"code":"launch_permit_already_issued"}
+            permit=uid();issued=now();expires=issued+10
+            c.execute("INSERT INTO task_launch_permits VALUES(?,?,?,?,?,?,?,?)",
+                      (task_id,permit,worker,digest(lease.encode()),issued,expires,self._catalog_fingerprint(st,opts["model"]),mg.meta(c)["revision"]))
+            self._event(c,"task.launch_authorized",task_id,{"expires":expires})
+            return {"allowed":True,"permit_id":permit,"expires_at":expires}
     def cancel(self,task_id):
-        with self.db(True) as c:
+        with self.db(True,kind="stoploss_check") as c:
             r=self._task(c,task_id)
+            if r["status"] in ("queued","running"):self.control.guard("stoploss")
             if r["status"]=="queued":
                 c.execute("UPDATE tasks SET status='cancelled',finished=? WHERE id=?",(now(),task_id))
                 self._event(c,"task.cancelled",task_id,{})
@@ -393,7 +450,7 @@ class Store:
         if status not in ("succeeded","failed","cancelled"): raise ValueError("Invalid result status")
         artifacts=artifacts or {}
         check_files(artifacts)
-        with self.db(True) as c:
+        with self.db(True,kind="delivery") as c:
             expected=("publishing",) if publication is not None else ("running",)
             r=self._lease(c,task_id,lease,worker,expected)
             if r["cancel"]:status="cancelled"
@@ -408,7 +465,9 @@ class Store:
             if receipt_digest is not None:
                 if not DIGEST_RE.fullmatch(receipt_digest):raise ValueError("Invalid result digest")
                 c.execute("INSERT INTO result_receipts VALUES(?,?,?,?)",(task_id,worker,digest(lease.encode()),receipt_digest))
-            if pause: c.execute("UPDATE settings SET value='true' WHERE key='paused'")
+            if pause:
+                c.execute("UPDATE settings SET value='true' WHERE key='paused'")
+                mg.health_stop(c,"task_failure")
             self._event(c,"task."+status,task_id,{"summary":summary[:500]})
         return self.get(task_id)
     def review(self,task_id,verdict,note=""):
@@ -451,7 +510,7 @@ class Store:
             workers=[dict(r) for r in c.execute("""SELECT w.*,coalesce(b.release,'') AS worker_version
                     FROM workers w LEFT JOIN worker_builds b USING(id)
                     WHERE seen>? ORDER BY seen DESC""",(now()-120,))]
-            return {"hub_version":VERSION,"maintenance":bool(self.settings(c).get("backup_lock")),"settings":{k:v for k,v in self.settings(c).items() if k not in ("catalog","catalog_job","backup_lock")},"counts":counts,"workers":workers,
+            return {"hub_version":VERSION,"maintenance":bool(self.settings(c).get("backup_lock")),"settings":{k:v for k,v in self.settings(c).items() if k not in ("catalog","catalog_job","backup_lock","restore_recovery_proof")},"counts":counts,"workers":workers,
                     "today_started":c.execute("SELECT COUNT(*) FROM tasks WHERE started>=?",(day_start(),)).fetchone()[0],
                     "credit_balance":None,"credit_note":"Check your WorkBuddy account; no verified balance API"}
     def events(self,after=0,limit=50):
@@ -465,9 +524,10 @@ class Store:
                 clients.append({"id":r["key"],"name":v.get("client_name") or "MCP client","active":n})
             return clients
     def revoke_client(self,client_id):
-        with self.db(True) as c:
-            c.execute("DELETE FROM auth WHERE kind IN ('access','refresh','code','pending') AND json_extract(value,'$.client_id')=?",(client_id,))
-            c.execute("DELETE FROM auth WHERE kind='client' AND key=?",(client_id,))
+        from .admin_auth import revoke_client
+        with self.db(True,kind="stoploss") as c:
+            revoke_client(c,client_id)
+            mg.audit(c,"owner","client.revoke",client_id,"committed")
     def auth_put(self,kind,key,value,expires=0):
         with self.db(True) as c:c.execute("INSERT OR REPLACE INTO auth VALUES(?,?,?,?)",(kind,key,json.dumps(value),expires))
     def auth_get(self,kind,key,pop=False):
@@ -477,4 +537,4 @@ class Store:
             if pop:c.execute("DELETE FROM auth WHERE kind=? AND key=?",(kind,key))
             return json.loads(r[0]) if (not r[1] or r[1]>now()) else None
     def auth_del(self,kind,key):
-        with self.db(True) as c:c.execute("DELETE FROM auth WHERE kind=? AND key=?",(kind,key))
+        with self.db(True,kind="stoploss") as c:c.execute("DELETE FROM auth WHERE kind=? AND key=?",(kind,key))

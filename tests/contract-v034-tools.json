@@ -1,0 +1,490 @@
+{
+  "cancel_task": {
+    "annotations": {
+      "destructiveHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Cancel queued/running job. Does not roll back published PR.",
+    "inputSchema": {
+      "properties": {
+        "task_id": {
+          "title": "Task Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_id"
+      ],
+      "title": "cancel_taskArguments",
+      "type": "object"
+    },
+    "name": "cancel_task"
+  },
+  "follow_up": {
+    "annotations": {
+      "destructiveHint": true,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "Start a fresh job with the previous summary, inherited execution options (unless absent in a legacy task), and selected parent outputs. Pass [] for no parent outputs; omitted selects all for non-project jobs. Prior inputs remain. Project follow-ups reuse an unchanged open draft PR. Reuse request_id with identical content to retry a lost response.",
+    "inputSchema": {
+      "properties": {
+        "artifact_ids": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Artifact Ids"
+        },
+        "instruction": {
+          "title": "Instruction",
+          "type": "string"
+        },
+        "request_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Request Id"
+        },
+        "task_id": {
+          "title": "Task Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_id",
+        "instruction"
+      ],
+      "title": "follow_upArguments",
+      "type": "object"
+    },
+    "name": "follow_up"
+  },
+  "get_artifact": {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Read a requested artifact slice only. Use text (UTF-8; utf8 and utf-8 are aliases) or base64 for bytes. Offset and length count characters in text mode, bytes in base64 mode; use next_offset for pagination.",
+    "inputSchema": {
+      "properties": {
+        "artifact_id": {
+          "title": "Artifact Id",
+          "type": "string"
+        },
+        "encoding": {
+          "default": "text",
+          "enum": [
+            "text",
+            "base64",
+            "utf8",
+            "utf-8"
+          ],
+          "title": "Encoding",
+          "type": "string"
+        },
+        "length": {
+          "default": 6000,
+          "title": "Length",
+          "type": "integer"
+        },
+        "offset": {
+          "default": 0,
+          "title": "Offset",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "artifact_id"
+      ],
+      "title": "get_artifactArguments",
+      "type": "object"
+    },
+    "name": "get_artifact"
+  },
+  "get_task": {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Read compact task status, result summary, artifact metadata, draft PR. Request log only when debugging.",
+    "inputSchema": {
+      "properties": {
+        "include_log": {
+          "default": false,
+          "title": "Include Log",
+          "type": "boolean"
+        },
+        "task_id": {
+          "title": "Task Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_id"
+      ],
+      "title": "get_taskArguments",
+      "type": "object"
+    },
+    "name": "get_task"
+  },
+  "get_usage": {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "CLI-reported usage for tasks started today (Asia/Shanghai). Totals cover reported counters only; unknown credits or usage are not zero. Account balance is unknown. Actual model fields are reported facts, not requested IDs.",
+    "inputSchema": {
+      "properties": {},
+      "title": "get_usageArguments",
+      "type": "object"
+    },
+    "name": "get_usage"
+  },
+  "get_worker_status": {
+    "annotations": {
+      "destructiveHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Queue and worker status, limits; credit balance not guessed. Reconciles expired leases, old logs and expired authorization records.",
+    "inputSchema": {
+      "properties": {},
+      "title": "get_worker_statusArguments",
+      "type": "object"
+    },
+    "name": "get_worker_status"
+  },
+  "list_models": {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Use only currently enabled model IDs. If default_available is false, check warning and ask the owner to update the policy. Null means the CLI default or catalog is unverified.",
+    "inputSchema": {
+      "properties": {},
+      "title": "list_modelsArguments",
+      "type": "object"
+    },
+    "name": "list_models"
+  },
+  "list_projects": {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "List explicitly registered GitHub projects; never returns credentials.",
+    "inputSchema": {
+      "properties": {},
+      "title": "list_projectsArguments",
+      "type": "object"
+    },
+    "name": "list_projects",
+    "outputSchema": {
+      "properties": {
+        "result": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "title": "Result",
+          "type": "array"
+        }
+      },
+      "required": [
+        "result"
+      ],
+      "title": "list_projectsOutput",
+      "type": "object"
+    }
+  },
+  "list_tasks": {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "List tasks without full logs or prompts.",
+    "inputSchema": {
+      "properties": {
+        "limit": {
+          "default": 20,
+          "title": "Limit",
+          "type": "integer"
+        },
+        "offset": {
+          "default": 0,
+          "title": "Offset",
+          "type": "integer"
+        },
+        "status": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Status"
+        }
+      },
+      "title": "list_tasksArguments",
+      "type": "object"
+    },
+    "name": "list_tasks",
+    "outputSchema": {
+      "properties": {
+        "result": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "title": "Result",
+          "type": "array"
+        }
+      },
+      "required": [
+        "result"
+      ],
+      "title": "list_tasksOutput",
+      "type": "object"
+    }
+  },
+  "review_task": {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Record supervisor review: accepted or changes_requested. No merge.",
+    "inputSchema": {
+      "properties": {
+        "note": {
+          "default": "",
+          "title": "Note",
+          "type": "string"
+        },
+        "task_id": {
+          "title": "Task Id",
+          "type": "string"
+        },
+        "verdict": {
+          "title": "Verdict",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_id",
+        "verdict"
+      ],
+      "title": "review_taskArguments",
+      "type": "object"
+    },
+    "name": "review_task"
+  },
+  "submit_task": {
+    "annotations": {
+      "destructiveHint": true,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "Queue an independent task, including goal, constraints, and acceptance criteria. Text/workspace/project modes; files are base64. Project mode requires an approved project ID and creates a draft PR only for changes. Returns task ID immediately. For retrying a lost response, reuse the same request_id and content; use a new ID for intentional repetition.",
+    "inputSchema": {
+      "properties": {
+        "artifact_ids": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Artifact Ids"
+        },
+        "context_mode": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Context Mode"
+        },
+        "context_window": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Context Window"
+        },
+        "effort": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Effort"
+        },
+        "executor": {
+          "default": "workbuddy",
+          "title": "Executor",
+          "type": "string"
+        },
+        "input_files": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Input Files"
+        },
+        "instruction": {
+          "title": "Instruction",
+          "type": "string"
+        },
+        "max_turns": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Turns"
+        },
+        "mode": {
+          "default": "workspace",
+          "title": "Mode",
+          "type": "string"
+        },
+        "model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Model"
+        },
+        "origin": {
+          "default": "chatgpt",
+          "title": "Origin",
+          "type": "string"
+        },
+        "project_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Project Id"
+        },
+        "request_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Request Id"
+        },
+        "title": {
+          "title": "Title",
+          "type": "string"
+        }
+      },
+      "required": [
+        "title",
+        "instruction"
+      ],
+      "title": "submit_taskArguments",
+      "type": "object"
+    },
+    "name": "submit_task"
+  },
+  "wait_task": {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Wait at most 20 seconds for a task; do not repeatedly poll if other useful work is possible.",
+    "inputSchema": {
+      "properties": {
+        "seconds": {
+          "default": 18,
+          "title": "Seconds",
+          "type": "integer"
+        },
+        "task_id": {
+          "title": "Task Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_id"
+      ],
+      "title": "wait_taskArguments",
+      "type": "object"
+    },
+    "name": "wait_task"
+  }
+}
