@@ -663,6 +663,88 @@ fi
         self.assertNotEqual(result.returncode,0);self.assertEqual((home/'.env').read_bytes(),before)
         self.assertNotIn('compose build',calls.read_text())
 
+    def test_automatic_release_requires_exact_transaction_and_fresh_identity(self):
+        from hub.recovery_admin import auto_resume
+        import hashlib
+        self.seal();images={'hub':'sha256:'+'a'*64,'worker':'sha256:'+'1'*64}
+        archive(self.root,self.target,'0.4.0',images=images)
+        seed=dict(nonce=EPOCH,source='d'*64,release=VERSION)
+        prepare_upgrade(self.root,self.target,images,auto=seed)
+        epoch=auto_resume(self.root,self.target,EPOCH,'d'*64,VERSION)
+        self.assertEqual(mode(self.db),('recovery',epoch))
+        with self.assertRaises(ValueError):auto_resume(self.root,self.target,EPOCH,'e'*64,VERSION)
+        proof={**seed,'archive':hashlib.sha256(self.target.read_bytes()).hexdigest()}
+        auto=dict(proof=proof,hub_image=images['hub'],worker_image=images['worker'],cli='2.192.0')
+        with sqlite3.connect(self.db) as c:
+            c.execute("UPDATE mgmt_meta SET hub_image_id=?,worker_image_id=?",tuple(images.values()))
+            c.execute("INSERT INTO settings(key,value) VALUES('paused','true') ON CONFLICT(key) DO UPDATE SET value='true'")
+            c.execute("UPDATE mgmt_admission SET health_fence='fixture'")
+        evidence(self.db,epoch,age=31)
+        with self.assertRaises(ValueError):admission(self.db,'release-inplace',epoch,reviewed=True,auto=auto)
+        evidence(self.db,epoch)
+        with self.assertRaises(ValueError):admission(self.db,'release-inplace',epoch,reviewed=True,auto={**auto,'proof':{**proof,'source':'e'*64}})
+        with self.assertRaises(ValueError):admission(self.db,'release-inplace',epoch,reviewed=True,auto={**auto,'cli':'2.192.1'})
+        with self.assertRaises(ValueError):admission(self.db,'release-inplace',epoch,reviewed=True,auto={**auto,'hub_image':'sha256:'+'f'*64})
+        with sqlite3.connect(self.db) as c:
+            correct=json.loads(c.execute("SELECT inventory FROM mgmt_worker WHERE id=1").fetchone()[0])
+        held=correct['control_reserve']
+        for bad in (None,{**held,'state':'released','allocated_bytes':0,'allocated_inodes':0},
+                    {**held,'state':'missing_unknown'},{**held,'state':'invalid'},
+                    {**held,'allocated_bytes':held['required_bytes']-1},{**held,'allocated_inodes':31}):
+            incorrect=dict(correct)
+            if bad is None:incorrect.pop('control_reserve')
+            else:incorrect['control_reserve']=bad
+            with sqlite3.connect(self.db) as c:
+                c.execute("UPDATE mgmt_worker SET inventory=?",(json.dumps(incorrect),))
+            with self.assertRaises(ValueError):admission(self.db,'release-inplace',epoch,reviewed=True,auto=auto)
+            self.assertEqual(mode(self.db),('recovery',epoch))
+        evidence(self.db,epoch)
+        admission(self.db,'release-inplace',epoch,reviewed=True,auto=auto)
+        self.assertEqual(mode(self.db),('open',epoch));self.assertTrue(self.store.settings()['paused'])
+        with sqlite3.connect(self.db) as c:self.assertEqual(c.execute('SELECT health_fence FROM mgmt_admission').fetchone()[0],'fixture')
+        with self.assertRaises(ValueError):admission(self.db,'release-inplace',epoch,reviewed=True,auto=auto)
+
+    def test_interrupted_private_archive_not_candidate_source_or_docker_context(self):
+        # Real Git ignore behavior plus the actual installer digest function;
+        # leave the unknown private partial archive untouched.
+        home=self.temp/'checkout';home.mkdir()
+        shutil.copyfile(ROOT/'.gitignore',home/'.gitignore')
+        shutil.copyfile(ROOT/'.dockerignore',home/'.dockerignore')
+        (home/'source.txt').write_text('fixture source')
+        def git(*args):return subprocess.check_output(['git',*args],cwd=home,text=True).strip()
+        git('init','-q');git('add','.');git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','fixture')
+        script=(ROOT/'install.sh').read_text();start=script.index('source_digest(){');end=script.index('# Match source bytes',start)
+        command=script[start:end]+'\nsource_digest'
+        def digest():return subprocess.check_output(['bash','-c',command],cwd=home,text=True).strip()
+        before=digest()
+        partial=home/'.agent-hub-sealed-killed-fixture';partial.write_bytes(b'private interrupted archive')
+        self.assertEqual(git('check-ignore',partial.name),partial.name)
+        self.assertIn('.agent-hub-sealed-*',(home/'.dockerignore').read_text().splitlines())
+        self.assertEqual(digest(),before)
+        self.assertEqual(partial.read_bytes(),b'private interrupted archive')
+        (home/'source.txt').write_text('changed fixture')
+        self.assertNotEqual(digest(),before)
+
+    def test_auto_preflight_rejects_archive_pressure_before_freeze(self):
+        from hub.recovery_admin import preflight
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        result=preflight(self.root,self.target)
+        self.assertGreater(result['archive_bound'],self.db.stat().st_size)
+        for bytes_free,inodes in ((1024,100000),(1024**3,1)):
+            with patch('hub.recovery_admin.os.statvfs',return_value=SimpleNamespace(f_bavail=bytes_free//1024,f_frsize=1024,f_favail=inodes)):
+                with self.assertRaisesRegex(ValueError,'before freeze'):preflight(self.root,self.target)
+            self.assertEqual(mode(self.db)[0],'open')
+            self.assertFalse(self.target.exists())
+
+    def test_auto_release_refuses_manual_inplace_and_historical(self):
+        self.seal();archive(self.root,self.target,VERSION)
+        prepare_upgrade(self.root,self.target)
+        epoch=mode(self.db)[1];evidence(self.db,epoch)
+        fake=dict(proof=dict(nonce=EPOCH,source='d'*64,release=VERSION,archive='e'*64))
+        with self.assertRaisesRegex(ValueError,'exact in-place'):admission(self.db,'release-inplace',epoch,reviewed=True,auto=fake)
+        self.assertEqual(mode(self.db)[0],'recovery')
+
     def test_image_mismatch_prevents_upgrade(self):
         self.seal();ids={'hub':'sha256:'+'a'*64,'worker':'sha256:'+'b'*64}
         archive(self.root,self.target,VERSION,images=ids)

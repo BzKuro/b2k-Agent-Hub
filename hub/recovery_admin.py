@@ -364,7 +364,7 @@ def prepare_legacy(root, token):
         con.close();_preserve_db_ownership(path,before)
 
 
-def prepare_upgrade(root, path, images=None):
+def prepare_upgrade(root, path, images=None, auto=None):
     """Verify exact cold source, then put existing modern DB into migration.
     Caller has independently stopped old containers and closed all ingress.
     The old token remains intact for legitimate in-place upgrade.
@@ -372,7 +372,15 @@ def prepare_upgrade(root, path, images=None):
     payload=verify_source(root,path)
     if images is not None and payload.get('images')!=images:
         raise ValueError('Actual stopped service image identities differ from final snapshot')
+    archive_path=Path(path)
     path=Path(root)/'data/hub/hub.sqlite3'
+    if auto is not None:
+        if (payload['legacy'] or not TOKEN.fullmatch(auto.get('nonce','')) or
+                not re.fullmatch(r'[0-9a-f]{64}',auto.get('source','')) or
+                not VERSION.fullmatch(auto.get('release','')) or
+                payload['epoch']!=auto['nonce']):
+            raise ValueError('Invalid automatic in-place upgrade binding')
+        with open(archive_path,'rb') as f: auto={**auto,'archive':_sha(f)}
     if payload['legacy']:
         # Write a reviewed legacy in-place binding to the existing settings
         # table, while physically stopped. This is not historical restore;
@@ -405,7 +413,7 @@ def prepare_upgrade(root, path, images=None):
             con.execute("UPDATE mgmt_admission SET mode='recovery',epoch=?,worker_quiescent='{}' WHERE id=1",(next_epoch,))
             con.execute("UPDATE mgmt_meta SET enabled=0,revision=revision+1 WHERE id=1")
             restore_epoch=con.execute('SELECT restore_epoch FROM mgmt_meta WHERE id=1').fetchone()[0]
-            _save_binding(con,{'kind':'inplace','epoch':next_epoch,'restore_epoch':restore_epoch,'inventory':_active_anchor(payload.get('managed'))})
+            _save_binding(con,{'kind':'inplace','epoch':next_epoch,'restore_epoch':restore_epoch,'inventory':_active_anchor(payload.get('managed')),**({'auto':auto} if auto is not None else {})})
             from .management import audit
             audit(con,"local","maintenance.migrate",payload['epoch'],"recovery")
     finally:
@@ -441,6 +449,73 @@ def _save_binding(conn,binding):
                  (RECOVERY_BINDING_KEY,json.dumps(binding,sort_keys=True)))
 
 
+def _validate_auto(auto):
+    if (not isinstance(auto,dict) or set(auto)!={'nonce','source','release','archive'} or
+            not TOKEN.fullmatch(auto['nonce']) or not VERSION.fullmatch(auto['release']) or
+            any(not re.fullmatch(r'[0-9a-f]{64}',auto[k]) for k in ('source','archive'))):
+        raise ValueError('Invalid automatic upgrade proof')
+
+
+def preflight(root,target):
+    """Conservative actual filesystem estimate, without hashing live files."""
+    root=Path(root).resolve();target=Path(target)
+    db=_require_source(root)
+    with _connect(db,True) as con:
+        if con.execute('PRAGMA quick_check(1)').fetchone()!=('ok',):
+            raise ValueError('Invalid existing database')
+        protocol(db)
+    if target.parent.resolve().is_relative_to(root/'data'):
+        raise ValueError('Backup target must be outside data')
+    size=0;count=0
+    def walk(p):
+        nonlocal size,count
+        st=p.lstat();count+=1
+        # GNU/PAX headers and manifest metadata bounded conservatively.
+        size+=4096+len(os.fsencode(str(p)))*4
+        if stat.S_ISREG(st.st_mode):size+=st.st_size
+        elif stat.S_ISDIR(st.st_mode):
+            for child in p.iterdir():walk(child)
+        elif not stat.S_ISLNK(st.st_mode):raise ValueError('Unsupported backup source object')
+    walk(root/'.env')
+    for name in VOLUMES:
+        p=root/name
+        if p.is_symlink() or (p.exists() and not p.is_dir()):raise ValueError('Unsafe backup volume')
+        if p.exists():walk(p)
+    # Raw tar (including padding, manifest and gzip worst-case expansion), one
+    # archive inode (hardlink publishing does not duplicate allocated bytes).
+    needed=size+size//50+MAX_MANIFEST+1024*1024
+    headroom=64*1024*1024
+    dest=target.parent.resolve();ds=os.statvfs(dest);hs=os.statvfs(db.parent)
+    shared=dest.stat().st_dev==db.parent.stat().st_dev
+    if (ds.f_bavail*ds.f_frsize<needed+(headroom if shared else 0) or
+            ds.f_favail < (65 if shared else 1) or
+            hs.f_bavail*hs.f_frsize<headroom or hs.f_favail<64):
+        raise ValueError('Insufficient archive/control bytes or inodes before freeze')
+    for name in ('data/worker','data/outbox','data/managed'):
+        v=root/name
+        if not v.exists():continue
+        vs=os.statvfs(v)
+        if vs.f_bavail*vs.f_frsize<8*1024*1024 or vs.f_favail<32:
+            raise ValueError('Insufficient Worker control headroom before freeze')
+    return {'archive_bound':needed,'entries':count,'headroom':headroom}
+
+
+def auto_resume(root,archive_path,nonce,source,release):
+    """A prepared retry must match its original durable binding and archive."""
+    root=Path(root);payload=verify(archive_path)
+    with open(archive_path,'rb') as f:
+        auto={'nonce':nonce,'source':source,'release':release,'archive':_sha(f)}
+    _validate_auto(auto)
+    with _connect(_require_source(root),True) as con:
+        b=_load_binding(con)
+        mode,epoch=con.execute('SELECT mode,epoch FROM mgmt_admission WHERE id=1').fetchone()
+        if (not b or b['kind']!='inplace' or b.get('auto')!=auto or
+                b['epoch']!=epoch or mode not in ('recovery','open') or payload['legacy'] or payload['epoch']!=nonce or
+                mode=='open' and not con.execute("SELECT 1 FROM mgmt_audit WHERE effect='maintenance.release-inplace' AND target=? AND state='open'",(epoch,)).fetchone()):
+            raise ValueError('No matching interrupted automatic upgrade; keep ingress closed')
+        return epoch
+
+
 def _load_binding(conn):
     row=conn.execute("SELECT value FROM settings WHERE key=?",(RECOVERY_BINDING_KEY,)).fetchone()
     if not row:return None
@@ -453,6 +528,8 @@ def _load_binding(conn):
             raise ValueError('Invalid durable historical recovery binding')
     elif value.get('kind') in ('inplace','inplace_legacy'):
         keys={'kind','epoch','restore_epoch'}|({'inventory'} if value['kind']=='inplace' else set())
+        if value['kind']=='inplace' and 'auto' in value:
+            keys.add('auto');_validate_auto(value['auto'])
         if (set(value)!=keys or not TOKEN.fullmatch(value.get('epoch','')) or
                 (value['restore_epoch']!='' if value['kind']=='inplace_legacy' else not TOKEN.fullmatch(value.get('restore_epoch','')))):
             raise ValueError('Invalid durable in-place recovery binding')
@@ -828,10 +905,11 @@ def restore(path,target,*,offline=False):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action',choices=('archive','verify','verify-source','prepare-legacy','prepare-upgrade','check-recovery','restore'))
+    p.add_argument('action',choices=('archive','verify','verify-source','prepare-legacy','prepare-upgrade','check-recovery','restore','preflight','auto-resume'))
     p.add_argument('path');p.add_argument('other',nargs='?');p.add_argument('--version')
     p.add_argument('--legacy',action='store_true');p.add_argument('--confirm-offline',action='store_true')
     p.add_argument('--hub-image-id');p.add_argument('--worker-image-id')
+    p.add_argument('--auto-nonce');p.add_argument('--source-digest');p.add_argument('--target-release')
     a=p.parse_args()
     try:
         images=None
@@ -839,11 +917,15 @@ def main():
             if not IMAGE.fullmatch(a.hub_image_id or '') or not IMAGE.fullmatch(a.worker_image_id or ''):
                 raise ValueError('Actual immutable service image IDs are required')
             images={'hub':a.hub_image_id,'worker':a.worker_image_id}
-        if a.action=='verify':result=verify(a.path)
+        if a.action=='preflight':
+            print(json.dumps(preflight(a.path,a.other)));return 0
+        elif a.action=='auto-resume':
+            print(auto_resume(a.path,a.other,a.auto_nonce,a.source_digest,a.target_release));return 0
+        elif a.action=='verify':result=verify(a.path)
         elif a.action=='verify-source':result=verify_source(a.path,a.other)
         elif a.action=='prepare-upgrade':
             if not a.confirm_offline:raise ValueError('Confirm physical service stop and ingress isolation')
-            result=prepare_upgrade(a.path,a.other,images)
+            result=prepare_upgrade(a.path,a.other,images,{'nonce':a.auto_nonce,'source':a.source_digest,'release':a.target_release} if a.auto_nonce else None)
         elif a.action=='check-recovery':
             if not a.confirm_offline:raise ValueError('Confirm recovery installation is offline')
             check_recovery(a.path);print('Verified isolated recovery gate');return 0

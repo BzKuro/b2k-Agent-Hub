@@ -2,6 +2,7 @@
 .env.*
 !.env.example
 .agent-hub-backup.*
+.agent-hub-sealed-*
 data/
 __pycache__/
 *.pyc

@@ -257,6 +257,9 @@ def _consume_nonce(c,actor,scope,nonce,before_write=None):
     c.execute("INSERT INTO mgmt_owner_nonce VALUES(?,?)",(key,expiry))
 def _grant_still_valid(c,r,group):
     if r["actor_kind"]=="owner":return r["restore_epoch"]==meta(c)["restore_epoch"]
+    if r["actor_kind"]=="paired":
+        from .admin_auth import paired_authority_valid
+        return paired_authority_valid(c,r,group)
     # Only grant families that were authorized for this effect can receive an H.
     g=c.execute("SELECT * FROM mgmt_grants WHERE family_id=?",(r["family_id"],)).fetchone()
     if not g or g["revoked"] or g["expires"]<=now() or g["grant_epoch"]!=r["grant_epoch"] or g["restore_epoch"]!=r["restore_epoch"]:return False
@@ -362,12 +365,26 @@ class Management:
                 if actor and actor["kind"]=="jobs":actor={**actor,"key":"jobs:"+actor["key"]}
                 if not actor:raise ValueError("New explicit authorization required")
                 if actor["kind"]=="jobs":
-                    if operation!="operation.status":raise ValueError("Management grant required")
-                    p=c.execute("SELECT * FROM mgmt_proposals WHERE proposal_id=? AND actor_key=?",(payload["operation_id"],actor["key"])).fetchone()
-                    if not p:raise ValueError("Unknown proposal")
-                    # Jobs-only must never read resolved management result or revision.
-                    return {"proposal_id":p["proposal_id"],"state":p["state"],"approval_required":p["state"]=="awaiting_approval"}
-                return P.bound(self._read(c,actor,operation,payload),P.PUBLIC_RESULT_LIMIT,"Management response")
+                    if operation=="status":
+                        # Pairing is a bounded write, never a disclosure of
+                        # private status/revision/other families. Resolve again
+                        # under the same write gate used to issue the challenge.
+                        if not meta(c)["enabled"]:raise ValueError("Management grant required")
+                    elif operation=="operation.status":
+                        p=c.execute("SELECT * FROM mgmt_proposals WHERE proposal_id=? AND actor_key=?",(payload["operation_id"],actor["key"])).fetchone()
+                        if not p:raise ValueError("Unknown proposal")
+                        return {"proposal_id":p["proposal_id"],"state":p["state"],"approval_required":p["state"]=="awaiting_approval"}
+                    else:raise ValueError("Management grant required")
+                else:return P.bound(self._read(c,actor,operation,payload),P.PUBLIC_RESULT_LIMIT,"Management response")
+            from .admin_auth import issue_pair_challenge
+            with self.store.db(True) as c:
+                actor=resolve_actor(c,token)
+                if not actor:raise ValueError("New explicit authorization required")
+                if actor["kind"]!="jobs":return P.bound(self._read(c,actor,operation,payload),P.PUBLIC_RESULT_LIMIT,"Management response")
+                if not meta(c)["enabled"]:raise ValueError("Management grant required")
+                code=issue_pair_challenge(c,token)
+                return P.bound({"state":"pairing_required",**code,
+                    "instruction":"在 HTTPS 管理面板输入配对码，核对当前连接并确认授权。现有任务权限保持不变。"},P.PUBLIC_RESULT_LIMIT,"Pairing response")
         P.pattern(request_id,P.REQUEST,"request ID")
         kind="stoploss_check" if operation=="queue.pause" else "new"
         with self.store.db(True,kind=kind) as c:
@@ -548,8 +565,8 @@ class Management:
             if not hmac.compare_digest(pre["effect_digest"],effect_digest) or not hmac.compare_digest(pre["signature"],signature):raise ValueError("Approval effect changed")
             # If management grant created the proposal, revocation before owner
             # approval cancels it; an owner may create an independent new request.
-            if p["actor_kind"]=="grant":
-                t={"actor_kind":"grant","family_id":p["family_id"],"grant_epoch":p["grant_epoch"],"restore_epoch":m["restore_epoch"]}
+            if p["actor_kind"] in ("grant","paired"):
+                t={"actor_kind":p["actor_kind"],"actor_key":p["actor_key"],"family_id":p["family_id"],"grant_epoch":p["grant_epoch"],"restore_epoch":m["restore_epoch"]}
                 if not _grant_still_valid(c,t,_scope_for(p["operation"])):raise ValueError("Grant revoked before approval")
             if p["operation"]=="owner.config":
                 values=dec(p["payload"]);_limit(self.store,c)
@@ -561,8 +578,8 @@ class Management:
                 r=_op(c.execute("SELECT * FROM mgmt_ops WHERE op_id=?",(oid,)).fetchone())
             else:
                 actor=a;rid="proposal:"+pid
-                if p["actor_kind"]=="grant":
-                    actor={"kind":"grant","key":p["actor_key"],"family_id":p["family_id"],"grant_epoch":p["grant_epoch"],"restore_epoch":m["restore_epoch"]}
+                if p["actor_kind"] in ("grant","paired"):
+                    actor={"kind":p["actor_kind"],"key":p["actor_key"],"family_id":p["family_id"],"grant_epoch":p["grant_epoch"],"restore_epoch":m["restore_epoch"]}
                     rid=p["request_id"]
                 r=self._create(c,actor,p["operation"],dec(p["payload"]),rid,m["revision"],pid)
             c.execute("INSERT INTO mgmt_approvals VALUES(?,?,?,?,?,?)",(uid(),pid,effect_digest,a["key"],expires,now()))
@@ -581,8 +598,29 @@ class Management:
             status=self._read(c,a,"status",{})
             props=[_proposal(x,True) for x in c.execute("SELECT * FROM mgmt_proposals WHERE state='awaiting_approval' AND expires>=? ORDER BY created DESC LIMIT 40",(now(),))]
             ops=[_op(x) for x in c.execute("SELECT * FROM mgmt_ops ORDER BY created DESC,rowid DESC LIMIT 30")]
-            grants=[{k:x[k] for k in ("family_id","client_id","created","expires","revoked","groups")} for x in c.execute("SELECT * FROM mgmt_grants WHERE revoked=0 AND groups!='[]' AND expires>strftime('%s','now') ORDER BY created DESC LIMIT 30")]
+            from .admin_auth import list_pairs,read_auth
+            grants=[{**{k:x[k] for k in ("family_id","client_id","created","expires","revoked","groups")},"authorization":"oauth"} for x in c.execute("SELECT * FROM mgmt_grants WHERE revoked=0 AND groups!='[]' AND expires>strftime('%s','now') ORDER BY created DESC")]
+            grants.extend({**x,"authorization":"paired"} for x in list_pairs(c))
+            for g in grants:
+                client=read_auth(c,"client",g["client_id"])
+                g["client_name"]=(client or {}).get("client_name") or "MCP client"
             return {"status":status,"proposals":props,"operations":ops,"grants":grants,"inventory":self._read(c,a,"skills.list",{})}
+    def owner_pair_preview(self,session_key,csrf,challenge):
+        from .admin_auth import pair_challenge_details
+        with self.store.db() as c:
+            c.execute("BEGIN")
+            a=_actor_owner(c,session_key,csrf)
+            details=pair_challenge_details(c,challenge)
+            if not details or admission(c)["mode"]!="open":raise ValueError("配对码无效或已过期")
+            return {"details":details,"nonce":owner_nonce(a["csrf"],"pair:"+digest(details))}
+    def owner_pair_approve(self,session_key,csrf,challenge,nonce,groups,ttl):
+        from .admin_auth import approve_pair,pair_challenge_details
+        with self.store.db(True) as c:
+            a=_actor_owner(c,session_key,csrf)
+            details=pair_challenge_details(c,challenge)
+            if not details:raise ValueError("配对连接已变更或过期，请重新获取配对码")
+            _consume_nonce(c,a,"pair:"+digest(details),nonce)
+            return approve_pair(c,challenge,groups,ttl)
     def owner_enable(self,session_key,csrf,enabled,nonce):
         P.boolean(enabled,"enabled")
         with self.store.db(True,kind="new" if enabled else "stoploss_check") as c:

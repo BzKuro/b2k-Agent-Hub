@@ -506,11 +506,14 @@ class Store:
     def status(self):
         self.reap()
         with self.db() as c:
+            c.execute("BEGIN")
             counts={r[0]:r[1] for r in c.execute("SELECT status,COUNT(*) FROM tasks GROUP BY status")}
             workers=[dict(r) for r in c.execute("""SELECT w.*,coalesce(b.release,'') AS worker_version
                     FROM workers w LEFT JOIN worker_builds b USING(id)
                     WHERE seen>? ORDER BY seen DESC""",(now()-120,))]
-            return {"hub_version":VERSION,"maintenance":bool(self.settings(c).get("backup_lock")),"settings":{k:v for k,v in self.settings(c).items() if k not in ("catalog","catalog_job","backup_lock","restore_recovery_proof")},"counts":counts,"workers":workers,
+            settings=self.settings(c)
+            maintenance=mg.admission(c)["mode"]!="open" or bool(settings.get("backup_lock"))
+            return {"hub_version":VERSION,"maintenance":maintenance,"settings":{k:v for k,v in settings.items() if k not in ("catalog","catalog_job","backup_lock","restore_recovery_proof")},"counts":counts,"workers":workers,
                     "today_started":c.execute("SELECT COUNT(*) FROM tasks WHERE started>=?",(day_start(),)).fetchone()[0],
                     "credit_balance":None,"credit_note":"Check your WorkBuddy account; no verified balance API"}
     def events(self,after=0,limit=50):

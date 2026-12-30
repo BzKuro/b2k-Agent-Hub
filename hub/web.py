@@ -25,6 +25,13 @@ LABEL={"queued":"排队中","running":"执行中","publishing":"发布中","succ
 def e(v):return escape(str(v if v is not None else ""),quote=True)
 def dt(t):return datetime.fromtimestamp(t,ZoneInfo("Asia/Shanghai")).strftime("%m-%d %H:%M:%S") if t else "—"
 def status(v):return '<span class="pill '+e(v)+'">'+e(LABEL.get(v,v))+'</span>'
+def task_credits(value):
+    # Same sanitized CLI evidence as task detail and aggregate usage;
+    # zero is a reported value, not a placeholder for missing accounting.
+    recorded=usage(value)
+    if "credits" not in recorded:return "未知"
+    amount=recorded["credits"]
+    return ("0" if amount==0 else str(amount))+("（部分）" if recorded["credit_status"]=="partial" else "")
 def page(title,body,nav=True,httpcode=200,setup=False):
     # In browser form POSTs, no-referrer can turn Origin into "null".
     # strict-origin preserves same-origin CSRF protection and omits paths/query data.
@@ -127,6 +134,16 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False,management=None):
         return hash_key(req.cookies.get("b2k_session",""))
     def input_hidden(name,value):
         return '<input type="hidden" name="'+e(name)+'" value="'+e(value)+'">'
+    def management_fields():
+        labels={"admin.read":"状态与操作记录","skills.read":"Skill 清单与核验","skills.write":"审核 Skill 管理","models.write":"模型目录与策略","config.read":"读取设置","config.write":"修改设置","queue.write":"队列管理","maintenance.read":"存储状态","maintenance.write":"清理缓存"}
+        return '<details><summary>权限范围与期限（默认全部，30 天）</summary>'+select("manage_mode","管理权限",[("all","全部管理权限"),("custom","仅勾选的权限组")],"all")+select("manage_days","有效期",[("1","1 天"),("7","7 天"),("30","30 天")],"30")+''.join('<label><input type="checkbox" name="manage_group" value="'+e(g)+'"> '+e(labels[g])+'</label>' for g in AP.GROUPS)+'</details>'
+    def management_choices(f):
+        days=int(f.get("manage_days","30"))
+        if days not in (1,7,30):raise ValueError("无效的管理授权期限")
+        mode=f.get("manage_mode","all")
+        groups=list(AP.GROUPS) if mode=="all" else f.getlist("manage_group") if mode=="custom" else []
+        if not groups or len(set(groups))!=len(groups) or not set(groups)<=set(AP.GROUPS):raise ValueError("请选择有效的权限组")
+        return groups,days*86400
     def mg_redirect(result,default="/manage"):
         if result.get("proposal_id") and result.get("state")=="awaiting_approval":
             return RedirectResponse("/manage/approve/"+result["proposal_id"],303)
@@ -178,12 +195,7 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False,management=None):
                         AP.ID.fullmatch(parts[1]) and hmac.compare_digest(parts[2],oauth_nonce(request_id,details,int(parts[0]),parts[1])))
                     if not ok:return render("拒绝","<section>管理授权已过期或来源不符，请重新打开授权页。</section>",False,403)
                     try:
-                        days=int(f.get("manage_days","30"))
-                        if days not in (1,7,30):raise ValueError()
-                        mode=f.get("manage_mode","all")
-                        groups=list(AP.GROUPS) if mode=="all" else f.getlist("manage_group") if mode=="custom" else []
-                        if not groups or len(set(groups))!=len(groups) or not set(groups)<=set(AP.GROUPS):raise ValueError()
-                        ttl=days*86400
+                        groups,ttl=management_choices(f)
                     except (TypeError,ValueError):
                         return render("拒绝","<section>请选择有效的权限组和期限。</section>",False,400)
                 redirect=await oauth.approve(request_id,f.get("password"),groups,ttl)
@@ -202,10 +214,7 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False,management=None):
             if https_management and details["manage_allowed"]:
                 expires=now()+180;random=secrets.token_hex(16)
                 nonce=str(expires)+"."+random+"."+oauth_nonce(request_id,details,expires,random)
-                extra+=input_hidden("manage_nonce",nonce)+'<label><input type="checkbox" name="manage_all" value="yes"> 同时授予 WorkBuddy 管理权限（默认全部，30 天）</label><p class="muted">只管理审核 Skill、模型、执行设置、队列、存储及审计，不可执行任意 Shell、操作宿主机或读登录凭据。高风险操作仍需确认；可在管理面板撤销。</p>'
-                extra+='<details><summary>高级：按组授权及期限</summary>'+select("manage_mode","管理权限",[("all","全部管理权限"),("custom","仅勾选的权限组")],"all")+select("manage_days","有效期",[("1","1 天"),("7","7 天"),("30","30 天")],"30")
-                labels={"admin.read":"状态与操作记录","skills.read":"Skill 清单与核验","skills.write":"审核 Skill 管理","models.write":"模型目录与策略","config.read":"读取设置","config.write":"修改设置","queue.write":"队列管理","maintenance.read":"存储状态","maintenance.write":"清理缓存"}
-                extra+=''.join('<label><input type="checkbox" name="manage_group" value="'+e(g)+'"> '+e(labels[g])+'</label>' for g in AP.GROUPS)+'</details>'
+                extra+=input_hidden("manage_nonce",nonce)+'<label><input type="checkbox" name="manage_all" value="yes"> 同时授予 WorkBuddy 管理权限</label><p>高风险操作仍需确认；可随时撤销。</p>'+management_fields()
         response=render("授权",'<div class="login"><section><h1>授权 MCP 客户端</h1>'+notice+'<p>授权后，该客户端可提交任务、读取成果及操作已登记的项目。不会获得宿主机权限。</p><form method="post" action="/oauth/approve"><input type="hidden" name="request" value="'+e(request_id)+'">'+extra+field("password","管理员密码",kind="password",required=True)+'<button>确认授权</button></form></section></div>',False,httpcode)
         if nonce:response.set_cookie("b2k_manage_nonce",nonce,max_age=180,httponly=True,secure=True,samesite="strict",path="/oauth/approve")
         return response
@@ -227,8 +236,8 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False,management=None):
         u=s.usage_totals();tot=u["totals"]
         cc=u["credit_status_counts"];nc=u["counter_reported_tasks"]
         usage_line='<p class="muted">今日 CLI 已报告：'+str(u["reported_tasks"])+' / '+str(u["tasks"])+' 个任务 · 输入 '+e(tot.get("input_tokens","未知"))+' ('+str(nc["input_tokens"])+' 单有记录) · 输出 '+e(tot.get("output_tokens","未知"))+' ('+str(nc["output_tokens"])+' 单有记录) token</p><p class="muted">已报告积分合计 '+e(tot.get("credits","未知"))+'（完整 '+str(cc["known"])+' · 部分 '+str(cc["partial"])+' · 未知 '+str(cc["unknown"])+' 单）；账户余额未知，非完整账单</p>'
-        rows=''.join('<tr><td><a href="/task/'+e(x["id"])+'">'+e(x["title"])+'</a></td><td>'+status(x["status"])+'</td><td>'+e(x["options"].get("model") or "CLI 默认")+'</td><td>'+e(x["origin"])+'</td><td>'+dt(x["created"])+'</td></tr>' for x in s.list(50,filter_status or None,offset,pid or None,q or None))
-        return render("任务",'<div class="align"><h1>任务</h1><a href="/">刷新</a></div>'+metrics+usage_line+('<div class="error">队列已暂停。可在设置中恢复。</div>' if settings["paused"] else '')+('<div class="error">备份维护锁生效，任务暂不可提交或领取。</div>' if r["maintenance"] else '')+'<section><details><summary>新建任务</summary>'+submit+'</details></section><section><h2>任务记录</h2>'+filters+'<div class="scroll"><table><thead><tr><th>任务</th><th>状态</th><th>请求模型</th><th>来源</th><th>创建时间</th></tr></thead><tbody>'+ (rows or '<tr><td colspan="5" class="muted">暂无任务</td></tr>')+'</tbody></table></div><p><a href="/?'+e('q='+quote(q)+'&status='+quote(filter_status)+'&project='+quote(pid)+'&offset='+str(max(0,offset-50)))+'">上一页</a> · <a href="/?'+e('q='+quote(q)+'&status='+quote(filter_status)+'&project='+quote(pid)+'&offset='+str(offset+50))+'">下一页</a></p></section>')
+        rows=''.join('<tr><td><a href="/task/'+e(x["id"])+'">'+e(x["title"])+'</a></td><td>'+status(x["status"])+'</td><td>'+e(x["options"].get("model") or "CLI 默认")+'</td><td>'+e(task_credits(x["usage"]))+'</td><td>'+e(x["origin"])+'</td><td>'+dt(x["created"])+'</td></tr>' for x in s.list(50,filter_status or None,offset,pid or None,q or None))
+        return render("任务",'<div class="align"><h1>任务</h1><a href="/">刷新</a></div>'+metrics+usage_line+('<div class="error">队列已暂停。可在设置中恢复。</div>' if settings["paused"] else '')+('<div class="error">备份维护锁生效，任务暂不可提交或领取。</div>' if r["maintenance"] else '')+'<section><details><summary>新建任务</summary>'+submit+'</details></section><section><h2>任务记录</h2>'+filters+'<div class="scroll"><table><thead><tr><th>任务</th><th>状态</th><th>请求模型</th><th>消耗积分</th><th>来源</th><th>创建时间</th></tr></thead><tbody>'+ (rows or '<tr><td colspan="6" class="muted">暂无任务</td></tr>')+'</tbody></table></div><p><a href="/?'+e('q='+quote(q)+'&status='+quote(filter_status)+'&project='+quote(pid)+'&offset='+str(max(0,offset-50)))+'">上一页</a> · <a href="/?'+e('q='+quote(q)+'&status='+quote(filter_status)+'&project='+quote(pid)+'&offset='+str(offset+50))+'">下一页</a></p></section>')
     @mcp.custom_route("/task/{id}",methods=["GET"])
     @offload
     def detail(req):
@@ -257,8 +266,7 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False,management=None):
             meta+='<p>交付分支 <code>'+e(t["delivery_branch"])+'</code> · 提交 <code>'+e(t["delivery_commit"][:12])+'</code></p>'
         if raw["handoff"]:meta+='<details><summary>上下文快照</summary><pre>'+e(raw["handoff"])+'</pre></details>'
         recorded=usage(t["usage"])
-        labels={"known":"完整","partial":"部分","unknown":"未知"}
-        meta+='<h2>CLI 已报告用量</h2><p>实际报告模型：'+e(", ".join(recorded.get("actual_models",[])) or "未知")+'；已报告积分 '+e(recorded.get("credits","未知"))+'（'+labels[recorded.get("credit_status","unknown")]+'）</p>'
+        meta+='<h2>CLI 已报告用量</h2><p>实际报告模型：'+e(", ".join(recorded.get("actual_models",[])) or "未知")+'；已报告积分 '+e(task_credits(recorded))+'</p>'
         if recorded:meta+='<details><summary>计量详情</summary><pre>'+e(json.dumps(recorded,ensure_ascii=False,indent=2))+'</pre></details>'
         else:meta+='<p class="muted">该任务尚无可验证的用量记录。</p>'
         if t["parent_id"]:meta+='<p><a href="/task/'+e(t["parent_id"])+'">查看前序任务</a></p>'
@@ -293,7 +301,7 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False,management=None):
         if any(w["worker_version"]!=VERSION for w in r["workers"]):
             workers+='</p><p class="error">请核对 Hub 与 Worker 版本，升级时需同时重建两个服务。'
         refresh=catalog["refresh"]
-        body='<h1>执行器</h1><section><div class="align"><h2>WorkBuddy CLI</h2>'+('<span class="pill succeeded">在线</span>' if r["workers"] else '<span class="pill failed">离线</span>')+'</div><p>'+workers+'</p><p>在线表示 Worker 已连接。账号登录和积分状态需通过模型读取和实际调用核对。</p><details><summary>登录 / 重新登录</summary><pre>cd /opt/b2k-agent-hub\ndocker compose exec --user 10001:10001 -e HOME=/home/buddy worker env -u WORKER_TOKEN -u HUB_INTERNAL_URL codebuddy</pre><p>按 CLI 官方提示完成登录，再刷新模型。</p></details>'+form(a["csrf"],"/action",hidden("catalog")+request_field(),"刷新账户模型（不发起推理）")+'<p class="muted">'+e(refresh.get("status","尚未刷新"))+' '+e(refresh.get("error",""))+' '+dt(refresh.get("finished"))+'</p>'+form(a["csrf"],"/action",hidden("test")+request_field(),"提交最小调用测试（消耗积分）")+'</section>'
+        body='<h1>执行器</h1><section><div class="align"><h2>WorkBuddy CLI</h2>'+('<span class="pill succeeded">在线</span>' if r["workers"] else '<span class="pill failed">离线</span>')+'</div><p>'+workers+'</p><p>在线仅表示 Worker 已连接。</p><details><summary>登录 / 重新登录</summary><pre>cd /opt/b2k-agent-hub\ndocker compose exec --user 10001:10001 -e HOME=/home/buddy worker env -u WORKER_TOKEN -u HUB_INTERNAL_URL codebuddy</pre><p>按 CLI 官方提示完成登录，再刷新模型。</p></details>'+form(a["csrf"],"/action",hidden("catalog")+request_field(),"刷新账户模型（不发起推理）")+'<p class="muted">'+e(refresh.get("status","尚未刷新"))+' '+e(refresh.get("error",""))+' '+dt(refresh.get("finished"))+'</p>'+form(a["csrf"],"/action",hidden("test")+request_field(),"提交最小调用测试（消耗积分）")+'</section>'
         checkboxes=''.join('<label><input name="enabled_models" type="checkbox" value="'+e(m["id"])+'" '+("checked" if m["id"] in st["enabled_models"] else "")+'><span>'+e(m["name"])+' <small>'+e(m["id"])+' · '+e(m.get("max_input","未知"))+' token · '+e(m.get("credits") or "倍率未报告")+' · '+e(", ".join(m.get("efforts",[])))+'</small></span></label>' for m in catalog["models"])
         defaults=[("","CLI 默认")]+[(m["id"],m["name"]+" · "+m["id"]) for m in catalog["models"]]
         if st["model"] and st["model"] not in {key for key,_ in defaults}:
@@ -323,9 +331,9 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False,management=None):
     def connect(req):
         a=session(req)
         if not a:return RedirectResponse("/login",303)
-        if setup:return render("连接",'<h1>MCP 接入</h1><section><h2>暂未启用</h2><p>当前可以正常测试 WorkBuddy。准备好 HTTPS 域名后，先关闭入口、完成最终密封冷备份，在安装目录执行：</p><pre>bash install.sh --upgrade /绝对路径/final.tar.gz --confirm-ingress-blocked --https</pre><p>任务和 WorkBuddy 登录目录保留；管理员密码将重新生成。</p></section>')
+        if setup:return render("连接",'<h1>MCP 接入</h1><section><h2>暂未启用</h2><p>准备好 HTTPS 域名并关闭外部及本机入站入口后，在安装目录执行：</p><pre>bash install.sh --upgrade-auto --confirm-ingress-blocked --https</pre><p>任务和 WorkBuddy 登录目录保留；管理员密码将重新生成。</p></section>')
         clients=''.join('<tr><td>'+e(x["name"])+'<br><small>'+e(x["id"])+'</small></td><td>'+str(x["active"])+'</td><td>'+form(a["csrf"],"/action",hidden("revoke_client",x["id"]),"撤销授权")+'</td></tr>' for x in s.clients())
-        return render("连接",'<h1>MCP 接入</h1><section><h2>Streamable HTTP</h2><pre>'+e(base+'/mcp')+'</pre><p>在支持自定义 MCP 的客户端添加此地址，按 OAuth 提示输入管理员密码授权。</p><p>Worker 登录与真实积分验收见 GitHub README。积分余额不由本服务估算。</p></section><section><h2>已注册 MCP 客户端</h2><p>撤销后，该客户端需要重新连接；已提交任务不会被取消。</p><div class="scroll"><table><thead><tr><th>客户端</th><th>有效刷新令牌</th><th>操作</th></tr></thead><tbody>'+(clients or '<tr><td colspan="3">暂无客户端</td></tr>')+'</tbody></table></div></section>')
+        return render("连接",'<h1>MCP 接入</h1><section><h2>Streamable HTTP</h2><pre>'+e(base+'/mcp')+'</pre><p>在支持自定义 MCP 的客户端添加此地址，按 OAuth 提示输入管理员密码授权。</p><p>积分余额请在 WorkBuddy 查询。</p></section><section><h2>已注册 MCP 客户端</h2><p>撤销后，该客户端需要重新连接；已提交任务不会被取消。</p><div class="scroll"><table><thead><tr><th>客户端</th><th>有效刷新令牌</th><th>操作</th></tr></thead><tbody>'+(clients or '<tr><td colspan="3">暂无客户端</td></tr>')+'</tbody></table></div></section>')
     def mg_form(a,operation,payload,label):
         b=input_hidden("do","request")+input_hidden("operation",operation)+request_field()
         for k,v in payload.items():b+=input_hidden(k,v)
@@ -340,15 +348,17 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False,management=None):
         except ValueError:return RedirectResponse("/login",303)
         st=v["status"];w=st["worker"] or {};enabled=st["enabled"]
         nonce=owner_nonce(a["csrf"],"enable:"+str(int(not enabled)))
-        label="管理已激活" if enabled and v["grants"] else "后台允许 · MCP 需一次重新授权" if enabled else "仅任务 · 管理已关闭"
+        label="远程管理已开启" if enabled else "远程管理已关闭"
         toggle=form(a["csrf"],"/manage/action",input_hidden("do","enable")+input_hidden("enabled",int(not enabled))+input_hidden("nonce",nonce)+field("password","管理员密码",kind="password",required=True),"关闭远程管理" if enabled else "启用远程管理")
-        body='<h1>WorkBuddy 管理</h1><section><div class="align"><h2>管理权限</h2><span class="pill '+("succeeded" if enabled else "failed")+'">'+e(label)+'</span></div><p>开启后，MCP 客户端重新授权一次并勾选管理权限即可操作。旧令牌不会自动获得权限；不支持新授权的客户端仅能提交待确认提议。</p><p>Hub '+e(st["hub_version"])+' · Worker '+e(w.get("release","未知"))+' · CLI '+e(w.get("cli_version","未知"))+' · '+("固定镜像已核验" if w.get("compatible") else "管理能力未核验")+'</p>'+toggle+'</section>'
+        body='<h1>WorkBuddy 管理</h1><section><div class="align"><h2>管理权限</h2><span class="pill '+("succeeded" if enabled else "failed")+'">'+e(label)+'</span></div><p>全局开关不会自动授予任何连接管理权限。</p><p>Hub '+e(st["hub_version"])+' · Worker '+e(w.get("release","未知"))+' · CLI '+e(w.get("cli_version","未知"))+' · '+("固定镜像已核验" if w.get("compatible") else "管理能力未核验")+'</p>'+toggle+'</section>'
         grants=[]
         for g in v["grants"]:
             revoke_nonce=owner_nonce(a["csrf"],"revoke:"+g["family_id"])
             revoke=form(a["csrf"],"/manage/action",input_hidden("do","revoke")+input_hidden("family_id",g["family_id"])+input_hidden("nonce",revoke_nonce)+field("password","管理员密码",kind="password",required=True),"撤销管理权限（保留任务）")
-            grants.append('<tr><td>'+e(g["client_id"])+'</td><td>'+e(" · ".join(json.loads(g["groups"])))+'</td><td>'+dt(g["expires"])+'</td><td>'+revoke+'</td></tr>')
-        body+='<section><h2>管理授权</h2><table><thead><tr><th>客户端 ID</th><th>已授予权限</th><th>到期时间</th><th>操作</th></tr></thead><tbody>'+("".join(grants) or '<tr><td colspan="4">暂无管理授权</td></tr>')+'</tbody></table></section>'
+            groups=g["groups"] if isinstance(g["groups"],list) else json.loads(g["groups"])
+            grants.append('<tr><td><strong>'+e(g["client_name"])+'</strong><br>连接 '+e(g["family_id"])+'<br>客户端 '+e(g["client_id"])+'</td><td>'+("已配对" if g["authorization"]=="paired" else "OAuth 管理授权")+'<br>'+e(" · ".join(groups))+'</td><td>'+dt(g["expires"])+'</td><td>'+revoke+'</td></tr>')
+        pairing=form(a["csrf"],"/manage/action",input_hidden("do","pair_preview")+field("challenge","当前 MCP 连接的配对码",required=True),"核对连接") if enabled else ""
+        body+='<section><div class="align"><h2>连接管理授权</h2><span class="pill">'+("管理已激活："+str(len(v["grants"]))+" 个连接" if v["grants"] else "暂无管理连接")+'</span></div>'+('<p>让当前 MCP 连接调用 manage_workbuddy(status)，输入返回的配对码。无需重新连接。</p>'+pairing if enabled else '')+'<table><thead><tr><th>连接</th><th>已授予权限</th><th>到期时间</th><th>操作</th></tr></thead><tbody>'+("".join(grants) or '<tr><td colspan="4">暂无管理授权</td></tr>')+'</tbody></table></section>'
         inv=v["inventory"].get("inventory") or {};g=inv.get("generation","");skillrows=[]
         for item in inv.get("skills",[]):
             name=item["skill_id"];pkg=AP.PACKAGE_DIGESTS[name]
@@ -359,8 +369,8 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False,management=None):
                 if item["enabled"]:actions+=mg_form(a,"skills.disable",fields,"禁用")
                 if item["installed"]:actions+=mg_form(a,"skills.update",{**fields,"package_digest":pkg},"核准更新")+mg_form(a,"skills.remove",fields,"移除")
                 actions+=mg_form(a,"skills.rollback",{**fields,"package_digest":pkg},"回滚")
-            skillrows.append('<tr><td><strong>'+e(name)+'</strong><br><small>'+e(pkg[:12])+'</small></td><td>'+("已启用" if item["enabled"] else "已禁用" if item["installed"] else "未安装")+'</td><td>'+actions+'</td></tr>')
-        body+='<section><h2>托管 Skills</h2><p class="muted">仅两个审核包。字节校验、特定 ACP 发现与模型实际调用是独立状态；不保证普通任务调用，也不删除项目/用户同名 Skill。</p><p>'+("清单已过期，请核对 Worker" if v["inventory"]["stale"] else "已读取 Worker 清单")+'</p><table><thead><tr><th>Skill</th><th>状态</th><th>操作</th></tr></thead><tbody>'+("".join(skillrows) or '<tr><td colspan="3">等待兼容 Worker 上报</td></tr>')+'</tbody></table></section>'
+            skillrows.append('<tr><td><strong>'+e(name)+'</strong></td><td>'+("已启用" if item["enabled"] else "已禁用" if item["installed"] else "未安装")+'</td><td>'+actions+'</td></tr>')
+        body+='<section><h2>托管 Skills</h2>'+('<p class="error">Worker 清单已过期</p>' if v["inventory"]["stale"] else '')+'<p>核验范围：托管包字节与 ACP 发现，不代表模型调用。</p><table><thead><tr><th>Skill</th><th>状态</th><th>操作</th></tr></thead><tbody>'+("".join(skillrows) or '<tr><td colspan="3">等待兼容 Worker 上报</td></tr>')+'</tbody></table></section>'
         body+='<section><h2>队列与维护</h2><p>操作员暂停：'+("是" if st["operator_paused"] else "否")+' · 写栅栏 '+e(st["admission"])+'</p>'+mg_form(a,"queue.pause",{},"暂停队列")+mg_form(a,"queue.resume",{},"恢复队列")
         if st.get("health_fence"):body+='<p class="error">独立健康锁仍生效，请确认故障已修复。</p>'+mg_form(a,"queue.clear_health",{},"申请解除健康锁")
         body+=mg_form(a,"models.refresh",{},"刷新模型目录")+mg_form(a,"storage.inspect",{},"检查托管存储")+'<p><a href="/executors">模型策略</a> · <a href="/settings">运行设置</a> · <a href="/manage/audit">审计记录</a></p></section>'
@@ -403,12 +413,26 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False,management=None):
         a=await asyncio.to_thread(session,req)
         if not a:return RedirectResponse("/login",303)
         f=await bounded_form(req,AUTH_FORM_LIMIT)
-        if not csrf(req,f,a) or any(len(f.getlist(k))!=1 for k in f.keys()):return Response("Invalid management form",403)
+        do=f.get("do")
+        if not csrf(req,f,a) or any(len(f.getlist(k))!=1 for k in f.keys() if not (do=="pair_approve" and k=="manage_group")):return Response("Invalid management form",403)
         try:
-            key=owner_key(req);do=f.get("do")
-            if do in ("enable","revoke","approve"):
+            key=owner_key(req)
+            if do in ("enable","revoke","approve","pair_approve"):
                 if not allowed() or not equal(f.get("password"),oauth.password):return render("拒绝","<section>管理员确认失败。</section>",True,403)
-            if do=="enable":
+            if do=="pair_preview":
+                if set(f.keys())!={"csrf","do","challenge"}:raise ValueError("Invalid pairing form")
+                challenge=str(f["challenge"]).strip()
+                v=await asyncio.to_thread(management.owner_pair_preview,key,f["csrf"],challenge)
+                detail=v["details"]
+                b=input_hidden("do","pair_approve")+input_hidden("challenge",challenge)+input_hidden("nonce",v["nonce"])
+                b+=management_fields()+field("password","管理员密码",kind="password",required=True)
+                body='<h1>确认当前连接</h1><section><p>客户端：'+e(detail.get("client_name") or "MCP client")+'</p><p>客户端 ID：<code>'+e(detail["client_id"])+'</code></p><p>连接 ID：<code>'+e(detail["family_id"])+'</code></p><p>授权只适用于上方连接。高风险操作仍需确认。</p>'+form(a["csrf"],"/manage/action",b,"授予管理权限")+'</section><a href="/manage">取消</a>'
+                return render("确认连接",body)
+            elif do=="pair_approve":
+                if not {"csrf","do","challenge","nonce","password"}<=set(f.keys()) or set(f.keys())-{"csrf","do","challenge","nonce","password","manage_mode","manage_days","manage_group"}:raise ValueError("Invalid pairing form")
+                groups,ttl=management_choices(f)
+                await asyncio.to_thread(management.owner_pair_approve,key,f["csrf"],f["challenge"],f["nonce"],groups,ttl)
+            elif do=="enable":
                 if f.get("enabled") not in ("0","1"):raise ValueError("Invalid management toggle")
                 await asyncio.to_thread(management.owner_enable,key,f["csrf"],f["enabled"]=="1",f["nonce"])
             elif do=="revoke":await asyncio.to_thread(management.owner_revoke,key,f["csrf"],f["family_id"],f["nonce"])

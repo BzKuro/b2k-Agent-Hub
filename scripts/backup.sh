@@ -6,6 +6,8 @@ leave=0
 legacy_cold=0
 resume=""
 version=""
+held=0
+if [[ "${1:-}" == --held-lock-fd9 ]]; then held=1; shift; fi
 case "${1:-}" in
   --leave-stopped) leave=1; shift ;;
   --legacy-cold)
@@ -25,16 +27,25 @@ data=$(realpath -e -- data)
 [[ "$dest" != "$data" && "$dest" != "$data/"* ]] || { echo "Choose a location outside data/"; exit 1; }
 # Serialize local maintenance scripts. The durable DB admission fence also
 # controls service mutations; this host lock is not a replacement for it.
-exec 9>.agent-hub-maintenance.lock
+if (( held )); then
+    # Explicit trusted-host caller, same inherited locked open-file-description.
+    [[ -e /proc/$$/fd/9 && /proc/$$/fd/9 -ef .agent-hub-maintenance.lock ]] || exit 1
+else
+    exec 9>.agent-hub-maintenance.lock
+fi
 flock -n 9 || { echo "Another local maintenance process is active" >&2; exit 1; }
 
 # Acquire a database gate before any service is stopped. A one-off Hub
 # container uses only the local DB and does not start HTTP or WorkBuddy.
-gate(){ docker compose run -T --rm --no-deps --pull never --entrypoint python hub -m hub.maintenance "$@"; }
+gate(){
+    if (( held )); then docker compose exec -T hub python -m hub.maintenance "$@"
+    else docker compose run -T --rm --no-deps --pull never --entrypoint python hub -m hub.maintenance "$@"; fi
+}
 # Trusted local source and Docker control plane; no credentials/log contents are printed.
 stop_proof(){
     local ids id status
     ids=$(docker compose ps -a -q hub worker) || return 1
+    [[ $(wc -w <<< "$ids") == 2 ]] || return 1
     for id in $ids; do
         [[ "$id" =~ ^[0-9a-f]{12,64}$ ]] || return 1
         status=$(docker inspect --format '{{.State.Status}}' "$id") || return 1
@@ -62,6 +73,7 @@ source_images(){
 }
 export HUB_DB="$(pwd)/data/hub/hub.sqlite3"
 schema=$(python3 -m hub.maintenance protocol)
+if (( held )); then python3 -m hub.recovery_admin preflight "$(pwd)" "$out"; fi
 if (( legacy_cold )); then
     [[ "$schema" == legacy ]] || { echo "Expected legacy database" >&2; exit 1; }
     stop_proof || { echo "Hub/Worker must already be physically stopped" >&2; exit 1; }
@@ -100,6 +112,7 @@ if [[ "$schema" == v040 ]]; then
     if (( ${#running[@]} )); then docker compose stop "${running[@]}"; fi
     stop_proof || { echo "Cannot prove services stopped; keep sealed" >&2; exit 1; }
     source_images || { echo "Cannot establish stopped source images; keep sealed" >&2; exit 1; }
+    if (( held )); then python3 -m hub.recovery_admin preflight "$(pwd)" "$out"; fi
     python3 -m hub.recovery_admin archive "$(pwd)" "$out" --version "$hv" --hub-image-id "$hi" --worker-image-id "$wi" --confirm-offline
     if (( leave )); then
         echo "Cold snapshot complete. Admission sealed; services remain stopped."

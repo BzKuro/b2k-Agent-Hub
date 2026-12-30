@@ -239,10 +239,32 @@ class CLIPinTests(unittest.TestCase):
             self.assertIn("CODEBUDDY_VERSION=2.192.0",initial)
             self.assertEqual((home/"data/outbox").stat().st_mode & 0o777,0o700)
             (home/".env").write_text(initial.replace("CODEBUDDY_VERSION=2.192.0","CODEBUDDY_VERSION=latest"))
-            self.assertIn("CODEBUDDY_VERSION=2.192.0",run())
-            self.assertIn("CODEBUDDY_VERSION=latest",run({"CODEBUDDY_VERSION":"latest"}))
-            self.assertIn("CODEBUDDY_VERSION=2.191.8",run({"CODEBUDDY_VERSION":"2.191.8"}))
-            self.assertIn("CODEBUDDY_VERSION=2.191.8",run())
+            before=(home/".env").read_bytes()
+            refused=subprocess.run(["bash",str(ROOT/"install.sh"),"--setup"],cwd=home,env=env,capture_output=True,text=True,timeout=15)
+            self.assertNotEqual(refused.returncode,0)
+            self.assertEqual((home/".env").read_bytes(),before)
+            # Exercise the actual automatic installer's legacy pin resolver.
+            # The stopped-source Docker upgrade itself is a separate integration
+            # gate; a stub without a database cannot prove that migration.
+            installer=(ROOT/"install.sh").read_text()
+            start=installer.index("    AUTO_CLI=")
+            end=installer.index("    # Bind caller-supplied",start)
+            resolver='get_env(){ sed -n "s/^$1=//p" .env | tail -n 1; }\nfail(){ echo "$*" >&2; exit 1; }\n'+installer[start:end]+'\nprintf "%s" "$AUTO_CLI"'
+            for member in ("admin_protocol.py","options.py"):
+                shutil.copyfile(ROOT/"hub"/member,home/"hub"/member)
+            resolver_env=dict(env,PYTHONPATH=str(ROOT))
+            pinned=subprocess.run(["bash","-c",resolver],cwd=home,env=resolver_env,capture_output=True,text=True,timeout=15)
+            self.assertEqual(pinned.returncode,0,pinned.stderr)
+            self.assertEqual(pinned.stdout,"2.192.0")
+            custom=subprocess.run(["bash","-c",resolver],cwd=home,env=dict(resolver_env,CODEBUDDY_VERSION="2.191.8"),capture_output=True,text=True,timeout=15)
+            self.assertNotEqual(custom.returncode,0)
+            self.assertEqual((home/".env").read_bytes(),before)
+            # New isolated installations may explicitly configure CLI versions;
+            # the automatic upgrade requires an exact semantic version.
+            for version in ("latest","2.191.8"):
+                shutil.rmtree(home/"data");(home/".env").unlink()
+                self.assertIn("CODEBUDDY_VERSION="+version,run({"CODEBUDDY_VERSION":version}))
+
 
 
 class ImagePermissionsTests(unittest.TestCase):
@@ -339,24 +361,27 @@ if [ "$4" = hub ]; then exit "${CHECK_EXIT:-0}"; fi
                                    env=dict(env,HUB_BASE_URL="",CHECK_EXIT="1"),capture_output=True,text=True,timeout=15)
             self.assertNotEqual(failure.returncode,0)
             self.assertNotIn(values()["ADMIN_PASSWORD"],failure.stdout+failure.stderr)
-            (home/".env").write_text((home/".env").read_text().replace("HUB_BIND=127.0.0.1","HUB_BIND=0.0.0.0"))
-            r=subprocess.run(["bash",str(ROOT/"install.sh")],cwd=home,env=dict(env,HUB_BASE_URL=""),capture_output=True,text=True,timeout=15)
-            self.assertEqual(r.returncode,0,r.stderr)
-            self.assertEqual(values()["HUB_BIND"],"127.0.0.1")
-            r=invoke("--setup","http://203.0.113.10:18888")
-            self.assertEqual(r.returncode,0,r.stderr+r.stdout)
-            old=values();self.assertEqual(old["HUB_BIND"],"0.0.0.0");self.assertEqual(old["HUB_PORT"],"18888");self.assertEqual(old["HUB_MODE"],"setup")
+            # A stub Docker never initializes SQLite. Existing footprint
+            # must not be treated as a fresh install or mutate its credentials.
+            before=(home/".env").read_bytes()
             (home/"data/worker/session").write_text("login")
             (home/"data/hub/db").write_text("tasks")
-            r=invoke("--https","https://hub.example.com")
-            self.assertEqual(r.returncode,0,r.stderr+r.stdout)
-            new=values()
-            self.assertEqual(new["HUB_BIND"],"127.0.0.1");self.assertEqual(new["HUB_MODE"],"https");self.assertEqual(new["HUB_PORT"],"18888")
-            self.assertEqual(new["WORKER_TOKEN"],old["WORKER_TOKEN"])
-            self.assertNotEqual(new["ADMIN_PASSWORD"],old["ADMIN_PASSWORD"])
+            for flag,url in (("--setup","http://203.0.113.10:18888"),("--https","https://hub.example.com")):
+                r=invoke(flag,url)
+                self.assertNotEqual(r.returncode,0)
+                self.assertIn("missing database",r.stderr)
+                self.assertEqual((home/".env").read_bytes(),before)
             self.assertEqual((home/"data/worker/session").read_text(),"login")
             self.assertEqual((home/"data/hub/db").read_text(),"tasks")
-            self.assertNotEqual(invoke("--setup","http://203.0.113.10:18888").returncode,0)
+            # Separately prove initial public-IP binding on a fresh fixture;
+            # never use a missing DB as a substitute for a legitimate upgrade.
+            shutil.rmtree(home/"data");(home/".env").unlink()
+            r=invoke("--setup","http://203.0.113.10:18888")
+            self.assertEqual(r.returncode,0,r.stderr)
+            self.assertEqual(values()["HUB_BIND"],"0.0.0.0")
+            self.assertEqual(values()["HUB_PORT"],"18888")
+            self.assertEqual(values()["HUB_MODE"],"setup")
+
 
 
 class ReleaseTests(unittest.TestCase):

@@ -485,6 +485,155 @@ class AdminAuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await self.o.load_access_token(issued.access_token))
 
 
+class PairLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp=self.enterContext(tempfile.TemporaryDirectory())
+        self.s=AuthDB(Path(self.tmp)/"pair.db")
+        self.o=OAuth(self.s,BASE,PASSWORD)
+        self.cid=OAuthClientInformationFull(client_id="pair-client",redirect_uris=[REDIRECT],
+            token_endpoint_auth_method="none",scope="jobs offline_access")
+        await self.o.register_client(self.cid)
+    def issue(self):
+        return self.o.issue(self.cid.client_id,["jobs","offline_access"])
+    def actor(self,token):
+        with self.s.db() as c:return resolve_actor(c,token)
+    def challenge(self,token):
+        from hub.admin_auth import issue_pair_challenge
+        with self.s.db(True) as c:return issue_pair_challenge(c,token)["challenge"]
+    def approve(self,code):
+        from hub.admin_auth import approve_pair
+        with self.s.db(True) as c:return approve_pair(c,code,["skills.read"],3600)
+    async def test_pair_has_separate_fixed_authority_preserves_oauth_jobs(self):
+        from hub.admin_auth import paired_authority_valid,revoke_pair
+        token=self.issue();before=self.actor(token.access_token)
+        code=self.challenge(token.access_token);pair=self.approve(code)
+        a=self.actor(token.access_token)
+        self.assertEqual(a["kind"],"paired")
+        self.assertNotEqual(a["key"],before["key"])
+        access=await self.o.load_access_token(token.access_token)
+        self.assertEqual(access.scopes,["jobs","offline_access"])
+        r={"actor_key":a["key"],"family_id":a["family_id"],"grant_epoch":a["grant_epoch"],"restore_epoch":a["restore_epoch"]}
+        with self.s.db() as c:self.assertTrue(paired_authority_valid(c,r,"skills.read"))
+        refresh=await self.o.load_refresh_token(self.cid,token.refresh_token)
+        renewed=await self.o.exchange_refresh_token(self.cid,refresh,refresh.scopes)
+        self.assertEqual(self.actor(renewed.access_token),a)
+        with self.s.db(True) as c:revoke_pair(c,a["family_id"])
+        self.assertEqual(self.actor(renewed.access_token)["kind"],"jobs")
+        self.approve(self.challenge(renewed.access_token))
+        self.assertNotEqual(self.actor(renewed.access_token)["key"],a["key"])
+        with self.s.db() as c:self.assertFalse(paired_authority_valid(c,r,"skills.read"))
+    async def test_invalid_replaced_expired_rotated_and_cross_family_challenges(self):
+        from hub.admin_auth import pair_challenge_details
+        one=self.issue();two=self.issue()
+        old=self.challenge(one.access_token)
+        with self.assertRaisesRegex(ValueError,"retry in 3 seconds"):self.challenge(one.access_token)
+        with self.s.db(True) as c:
+            c.execute("UPDATE mgmt_pair_challenges SET expires=expires-3")
+        new=self.challenge(one.access_token)
+        other=self.challenge(two.access_token)
+        for bad in (old,"x"*43,"wrong"):
+            with self.assertRaises(ValueError):self.approve(bad)
+        with self.s.db() as c:
+            self.assertEqual(pair_challenge_details(c,new)["family_id"],self.actor(one.access_token)["family_id"])
+            self.assertEqual(pair_challenge_details(c,other)["family_id"],self.actor(two.access_token)["family_id"])
+        rt=await self.o.load_refresh_token(self.cid,one.refresh_token)
+        renewed=await self.o.exchange_refresh_token(self.cid,rt,rt.scopes)
+        with self.assertRaises(ValueError):self.approve(new)
+        with self.s.db(True) as c:c.execute("UPDATE mgmt_pair_challenges SET expires=0")
+        with self.assertRaises(ValueError):self.approve(other)
+        fresh=self.challenge(renewed.access_token);self.approve(fresh)
+        with self.assertRaises(ValueError):self.approve(fresh)
+        self.assertEqual(self.actor(two.access_token)["kind"],"jobs")
+    async def test_disable_restore_and_scope_narrowing_do_not_revive(self):
+        from hub.admin_auth import downgrade_management,invalidate_restored_auth
+        tok=self.issue();self.approve(self.challenge(tok.access_token))
+        rt=await self.o.load_refresh_token(self.cid,tok.refresh_token)
+        narrow=await self.o.exchange_refresh_token(self.cid,rt,["jobs"])
+        self.assertEqual(self.actor(narrow.access_token)["kind"],"jobs")
+        self.approve(self.challenge(narrow.access_token))
+        waiting=self.issue();pending=self.challenge(waiting.access_token)
+        with self.s.db(True) as c:
+            downgrade_management(c);c.execute("UPDATE mgmt_meta SET enabled=0")
+        self.assertEqual(self.actor(narrow.access_token)["kind"],"jobs")
+        with self.s.db(True) as c:c.execute("UPDATE mgmt_meta SET enabled=1")
+        with self.assertRaises(ValueError):self.approve(pending)
+        self.approve(self.challenge(narrow.access_token))
+        with self.s.db(True) as c:invalidate_restored_auth(c)
+        self.assertIsNone(self.actor(narrow.access_token))
+    async def test_no_legacy_invalid_or_expired_pairing(self):
+        from hub.admin_auth import issue_pair_challenge
+        tok=self.issue();self.approve(self.challenge(tok.access_token))
+        with self.s.db(True) as c:c.execute("UPDATE mgmt_pairs SET expires=0")
+        self.assertEqual(self.actor(tok.access_token)["kind"],"jobs")
+        with self.assertRaises(ValueError):self.challenge("not-a-token")
+        with self.s.db(True) as c:
+            d=json.loads(c.execute("SELECT value FROM auth WHERE kind='access' AND key=?",(hash_key(tok.access_token),)).fetchone()[0])
+            for k in ("family_id","grant_epoch","restore_epoch"):d.pop(k)
+            c.execute("UPDATE auth SET value=? WHERE kind='access' AND key=?",(json.dumps(d),hash_key(tok.access_token)))
+        self.assertIsNotNone(await self.o.load_access_token(tok.access_token))
+        with self.assertRaises(ValueError):self.challenge(tok.access_token)
+
+    async def test_pair_requires_unique_mutual_credentials_and_legacy_upgrade(self):
+        from hub.admin_auth import paired_authority_valid
+        tok=self.issue();ak,rk=hash_key(tok.access_token),hash_key(tok.refresh_token)
+        with self.s.db(True) as c:
+            original=dict(c.execute("SELECT * FROM auth WHERE kind='refresh' AND key=?",(rk,)).fetchone())
+            legacy=json.loads(original["value"])
+            legacy.pop("resource");legacy.pop("access_expires_at")
+            c.execute("UPDATE auth SET value=? WHERE kind='refresh' AND key=?",(json.dumps(legacy),rk))
+        for fault in ("wrong-link","wrong-resource","wrong-epoch","wrong-scope","missing","duplicate"):
+            with self.subTest(fault=fault):
+                with self.s.db(True) as c:
+                    c.execute("DELETE FROM auth WHERE kind='refresh'")
+                    bad=dict(legacy)
+                    if fault=="wrong-link":bad["paired"]="f"*64
+                    if fault=="wrong-resource":bad["resource"]="https://other.invalid/mcp"
+                    if fault=="wrong-epoch":bad["grant_epoch"]+=1
+                    if fault=="wrong-scope":bad["scopes"]=["jobs"]
+                    if fault!="missing":
+                        c.execute("INSERT INTO auth VALUES(?,?,?,?)",("refresh",rk,json.dumps(bad),original["expires"]))
+                    if fault=="duplicate":
+                        c.execute("INSERT INTO auth VALUES(?,?,?,?)",("refresh","e"*64,json.dumps(bad),original["expires"]))
+                with self.assertRaises(ValueError):self.challenge(tok.access_token)
+                self.assertEqual(self.actor(tok.access_token)["kind"],"jobs")
+        with self.s.db(True) as c:
+            c.execute("DELETE FROM auth WHERE kind='refresh'")
+            c.execute("INSERT INTO auth VALUES(?,?,?,?)",("refresh",rk,json.dumps(legacy),original["expires"]))
+        self.approve(self.challenge(tok.access_token));actor=self.actor(tok.access_token)
+        r={"actor_key":actor["key"],"family_id":actor["family_id"],"grant_epoch":actor["grant_epoch"],"restore_epoch":actor["restore_epoch"]}
+        with self.s.db() as c:
+            self.assertTrue(paired_authority_valid(c,r,"skills.read"))
+            upgraded=json.loads(c.execute("SELECT value FROM auth WHERE kind='refresh' AND key=?",(rk,)).fetchone()[0])
+            self.assertIn("resource",upgraded);self.assertIn("access_expires_at",upgraded)
+        with self.s.db(True) as c:
+            c.execute("DELETE FROM auth WHERE kind='access' AND key=?",(ak,))
+            self.assertFalse(paired_authority_valid(c,r,"skills.read"))
+            upgraded["access_expires_at"]=1
+            c.execute("UPDATE auth SET value=? WHERE kind='refresh' AND key=?",(json.dumps(upgraded),rk))
+            self.assertTrue(paired_authority_valid(c,r,"skills.read"))
+        refresh=await self.o.load_refresh_token(self.cid,tok.refresh_token)
+        new=await self.o.exchange_refresh_token(self.cid,refresh,refresh.scopes)
+        self.assertEqual(self.actor(new.access_token),actor)
+        with self.s.db(True) as c:
+            c.execute("DELETE FROM auth WHERE kind='refresh'")
+            self.assertFalse(paired_authority_valid(c,r,"skills.read"))
+        self.assertEqual(self.actor(new.access_token)["kind"],"jobs")
+
+    async def test_inconsistent_refresh_rotation_cannot_revive_pair(self):
+        tok=self.issue();self.approve(self.challenge(tok.access_token));actor=self.actor(tok.access_token)
+        rk=hash_key(tok.refresh_token)
+        with self.s.db(True) as c:
+            row=c.execute("SELECT value FROM auth WHERE kind='refresh' AND key=?",(rk,)).fetchone()
+            d=json.loads(row[0]);d["resource"]="https://other.invalid/mcp"
+            c.execute("UPDATE auth SET value=? WHERE kind='refresh' AND key=?",(json.dumps(d),rk))
+        self.assertEqual(self.actor(tok.access_token)["kind"],"jobs")
+        refresh=await self.o.load_refresh_token(self.cid,tok.refresh_token)
+        new=await self.o.exchange_refresh_token(self.cid,refresh,refresh.scopes)
+        self.assertEqual(self.actor(new.access_token)["kind"],"jobs")
+        self.approve(self.challenge(new.access_token))
+        self.assertNotEqual(self.actor(new.access_token)["key"],actor["key"])
+
+
 class RegistrationTests(unittest.IsolatedAsyncioTestCase):
     async def register(self, chunks, headers=(), method="POST"):
         scope = dict(type="http", method=method, path="/register", scheme="http",

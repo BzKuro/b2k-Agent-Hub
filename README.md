@@ -63,11 +63,18 @@ https://YOUR_DOMAIN/mcp
 | 状态 | `get_worker_status`、`list_models`、`get_usage` |
 | 管理 | `manage_workbuddy` |
 
-远程管理默认关闭，须通过 HTTPS 后台开启并明确授权后使用。普通任务没有管理接口权限；托管 Skill 只读，管理工具不提供任意 Shell、宿主机或凭据访问。详细操作见[使用指南](docs/usage.md)。
+远程管理默认关闭。在 HTTPS 后台开启后，现有 MCP 连接可通过 `manage_workbuddy(status)` 返回的配对码单独授权，无需重新连接。未授予管理权限的连接仍只能处理普通任务；托管 Skill 只读，管理工具不提供任意 Shell、宿主机或凭据访问。详细操作见[使用指南](docs/usage.md)。
 
 ## 升级与备份
 
-已有部署必须先按[升级与恢复流程](docs/operations.md#运维与迁移)完成冻结、最终密封快照与版本核对。不要直接使用新安装命令覆盖正在运行的实例。
+已有 v0.4.0+ 部署：先关闭 1Panel/Nginx 等所有外部及本机绕行写入口，再执行：
+
+```bash
+git pull --ff-only
+bash install.sh --upgrade-auto --confirm-ingress-blocked
+```
+
+自动完成冻结、最终密封备份、双端重建与核验，仅在核验成功后解除本次维护栅栏。确认新版本后恢复外部入口。旧版本迁移、历史恢复及故障处理见[部署与运维](docs/operations.md#运维与迁移)。
 
 ## 文档
 

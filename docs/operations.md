@@ -24,14 +24,14 @@ HUB_BASE_URL=http://203.0.113.10:8765 bash <(curl -fsSL https://raw.githubuserco
 
 ### 2. HTTPS 域名（正式 MCP 接入）
 
-安装时选 **2**，输入 HTTPS 域名。已有 IP 测试部署切换 HTTPS 时，先关闭所有外部及本机绕行入口，按照[运维与迁移](#运维与迁移)执行最终密封冷备份，再在升级命令增加 `--https`，明确 HTTPS 域名。保留已有 SQLite、任务成果及 WorkBuddy 登录目录；从 HTTP 切换会生成新管理员密码，原 HTTP 会话不能继续用于管理。不得把已有正式 HTTPS 安装降级为 HTTP 测试模式。
+安装时选 **2**，输入 HTTPS 域名。已有 IP 测试部署切换 HTTPS 时，先关闭所有外部及本机绕行入口，按[运维与迁移](#运维与迁移)使用 `bash install.sh --upgrade-auto --confirm-ingress-blocked --https`，明确 HTTPS 域名。旧版和历史恢复须走手工流程。保留已有 SQLite、任务成果及 WorkBuddy 登录目录；从 HTTP 切换会生成新管理员密码，原 HTTP 会话不能继续用于管理。不得把已有正式 HTTPS 安装降级为 HTTP 测试模式。
 
 - **已有 1Panel / Nginx**：在面板建站，反代 `http://127.0.0.1:8765`（如果安装时修改了端口，使用该端口），保留原始 Host 头、启用 HTTPS、禁止外部访问 `/worker/*`，请求体上限建议 48 MiB、超时至少 60 秒。不需要另起反代。
 - **空白 VPS**：80/443 无占用且 DNS 已生效，可使用内置 Caddy 自动 TLS。安装时：
   ```bash
   ENABLE_CADDY=1 bash <(curl -fsSL https://raw.githubusercontent.com/BzKuro/b2k-Agent-Hub/main/install.sh) --https
   ```
-  从已安装测试模式切换时必须先完成密封冷备份，并在 `--upgrade ... --confirm-ingress-blocked --https` 命令前添加 `ENABLE_CADDY=1`。
+  从已安装 v0.4.0+ 测试模式切换时，关闭所有入站入口，执行 `ENABLE_CADDY=1 bash install.sh --upgrade-auto --confirm-ingress-blocked --https`。
 
 打开域名并使用安装器输出的随机密码登录后台。健康检查：`curl -fsS https://你的域名/healthz`。
 
@@ -41,7 +41,7 @@ HUB_BASE_URL=http://203.0.113.10:8765 bash <(curl -fsSL https://raw.githubuserco
 
 **重要：暂停队列不等于冻结全部写入口。** 升级 / 回滚 / 恢复必须先关闭所有外部和本机入站写（包括直接端口、反代、其它 MCP 客户端），核对执行中/发布中/目录刷新、普通回执 outbox 和管理 journal；不要删除待核对内容。
 
-### 已运行 v0.3.4 等旧版本 → v0.4.0
+### v0.3.4 等旧版本迁移
 
 旧版本没有新版全写栅栏，最终快照前必须在外部停止**全部**入口，新旧服务不可并行写。先完成旧任务/发布/回执对账，停止 Hub 与 Worker，再取新版安装文件（勿先启动新版）：
 
@@ -55,9 +55,23 @@ bash scripts/backup.sh --legacy-cold --confirm-ingress-blocked --confirm-reconci
 bash install.sh --upgrade /root/agent-hub-final.tar.gz --confirm-ingress-blocked
 ```
 
-安装器核对归档的每个文件、实际停止的旧镜像 ID、SQLite；不允许普通 `bash install.sh` 重建已有数据库。原地升级只在恢复态验证，管理默认禁用，不自动解除栅栏。新服务启动后核对实际版本/digest、任务、成果、模型与旧 jobs token；使用下方本机放行办法。CLI override 未核验则远程管理关闭。
+安装器核对归档的每个文件、实际停止的旧镜像 ID、SQLite；不允许普通 `bash install.sh` 重建已有数据库。旧版本手工升级只在恢复态验证，管理默认禁用，不自动解除栅栏。新服务启动后核对实际版本/digest、任务、成果、模型与旧 jobs token；使用下方本机放行办法。CLI override 未核验则远程管理关闭。
 
-### v0.4.0 起普通备份和后续最终升级快照
+### v0.4.0+ 正常原地升级
+
+先由 owner 关闭所有外部及本机绕行入口（1Panel/Nginx、直接端口及其他 MCP 客户端）。在原安装目录：
+
+```bash
+cd /opt/b2k-agent-hub
+git pull --ff-only
+bash install.sh --upgrade-auto --confirm-ingress-blocked
+```
+
+在同一本机维护锁下检查归档目标空间、冻结写入、排空并密封冷快照（私有 `.agent-hub-backup.<epoch>.tar.gz`），重建 Hub/Worker，核对当前源码、实际镜像、CLI、SQLite、Worker 身份与持久管理证据。只有本次原地升级的持久绑定通过核验才自动解除维护栅栏，保留操作员暂停和独立健康锁。外部入口由 owner 核对实际新服务后恢复，内置 Caddy 在验证完成前保持关闭。管理开关、旧管理授权和待配对码在升级后失效；现有 jobs 授权保留，可按使用指南重新配对。
+
+失败时保持外部入口关闭；检查错误，使用同一源码和完全相同的升级选项重试。若有不匹配的维护栅栏、源身份、归档或故障证据，停止并按手工恢复流程处理。不要删除数据库、重建空实例或用旧快照覆盖当前数据。
+
+### 普通备份及手工最终升级快照
 
 ```bash
 cd /opt/b2k-agent-hub
@@ -95,7 +109,7 @@ bash scripts/restore.sh --confirm-isolated-offline /root/agent-hub-final.tar.gz 
 
 恢复工具核对归档清单、哈希、SQLite、托管数据与日志，重新产生管理员密码和内部 Worker Token、恢复 epoch 与 Worker 身份，旧 OAuth access/refresh/code、网页 session、nonce 和管理 grant 失效。原 GitHub/WorkBuddy 等外部凭据是否仍有效必须人工确认：本应用不能保证撤销外部服务凭据。确认只有指定恢复实例可运行，按源码与该隔离目录部署，使用 `bash install.sh --recover --confirm-ingress-blocked --confirm-external-credentials`，在实际镜像/账号、任务和结果验收前保持恢复栅栏。
 
-在可信本机检查证据，确认上游凭据及结果无未决后，才可明确放行：
+历史恢复与手工升级必须在可信本机检查证据，确认上游凭据及结果无未决后，才可明确放行：
 
 ```bash
 docker compose run -T --rm --no-deps --pull never --entrypoint python hub -m hub.maintenance state
@@ -103,7 +117,7 @@ docker compose run -T --rm --no-deps --pull never --entrypoint python hub -m hub
 docker compose run -T --rm --no-deps --pull never --entrypoint python hub -m hub.maintenance release-recovery EPOCH --confirm-reviewed --confirm-restored
 ```
 
-放行不会解除独立健康锁/操作者暂停。若恢复未决或无法确定原操作生效，保留保护门，不重做、不手工编辑回执、不自动回滚未知效果。回退版本必须以最新已确认写的密封快照为基础，不能将早期快照直接覆盖新数据；旧镜像不得在新版恢复态直接开放写入口。
+放行不会解除独立健康锁/操作者暂停。如果原部署使用内置 Caddy，确认放行成功后再执行 `docker compose --profile tls up -d --no-deps caddy`，并核对外部入口。若恢复未决或无法确定原操作生效，保留保护门，不重做、不手工编辑回执、不自动回滚未知效果。回退版本必须以最新已确认写的密封快照为基础，不能将早期快照直接覆盖新数据；旧镜像不得在新版恢复态直接开放写入口。
 
 **归档含 SQLite、.env、WorkBuddy 登录、回传及托管日志，是敏感凭据资料。** 私自保存、不上传仓库、不并行运行旧账号副本。Hub 和 Worker 各自的专用控制写余量与磁盘/台账预算会阻止低空间时的新工作；确需释放专用 reserve 的止损/对账后，冷维护核对，恢复空间与专用保留文件后再放行。普通任务的大成果回传不使用止损或管理回执保留空间；低空间时返回可重试错误，Worker 保留原回传证据。预留组一旦消耗，新管理/任务写入停止，直到冷维护恢复。不可手工清理 journal、receipt/guard 或未知文件。仅在双端已物理停止、全入口关闭、无未决证据且已有验证快照时，可信本机可重新武装专属控制预留：
 
@@ -122,7 +136,7 @@ python3 -c 'from worker.admin_store import rearm_control_reserve; print(rearm_co
 
 ### 安全边界
 
-单用户系统，jobs OAuth 客户端只有原 Hub 任务权限；远程管理独立非默认 scope 和明确 owner 授权，普通任务不具备管理权限。管理员密码、worker 密钥和项目 token 用于独立权限边界；数据库和备份是私有敏感数据（项目 token 在 SQLite 中明文，靠文件权限保护）。Worker 容器运行非特权 CLI，允许联网、普通用户 Shell；无 Docker socket、无通用宿主机文件挂载；持久化 Worker Home、监督进程专用结果目录（0700）和受保护托管目录（公开技能只读，管理私有 journal 0700）。不要传生产凭据、公司机密或未经允许的代码。Worker 可访问其自身 WorkBuddy 账号授权数据，宿主机与其他容器的隔离不是网络防火墙；应使用无生产服务的专用 VPS 或独立网络。并发任务也不相互隔离。不要设置 CLI 全权限沙箱环境变量（本 Worker 允许网络）；官方 CLI 仍可能拒绝高危命令，无人值守时将按错误/超时处理。
+单用户系统，jobs OAuth 客户端只有原 Hub 任务权限；远程管理须独立的明确 owner 授权（当前 jobs family 配对或显式非默认 OAuth scope），普通任务不具备管理权限。管理员密码、worker 密钥和项目 token 用于独立权限边界；数据库和备份是私有敏感数据（项目 token 在 SQLite 中明文，靠文件权限保护）。Worker 容器运行非特权 CLI，允许联网、普通用户 Shell；无 Docker socket、无通用宿主机文件挂载；持久化 Worker Home、监督进程专用结果目录（0700）和受保护托管目录（公开技能只读，管理私有 journal 0700）。不要传生产凭据、公司机密或未经允许的代码。Worker 可访问其自身 WorkBuddy 账号授权数据，宿主机与其他容器的隔离不是网络防火墙；应使用无生产服务的专用 VPS 或独立网络。并发任务也不相互隔离。不要设置 CLI 全权限沙箱环境变量（本 Worker 允许网络）；官方 CLI 仍可能拒绝高危命令，无人值守时将按错误/超时处理。
 
 ### 手动找回未发布的改动
 

@@ -32,11 +32,13 @@ def call(c,token,name,arguments,ok=True):
     r=rpc(c,token,"tools/call",{"name":name,"arguments":arguments})
     assert not r.get("isError",False) if ok else r.get("isError",False),r
     return r.get("structuredContent") or (json.loads(r["content"][0]["text"]) if ok else r)
-def authorize(c,scope,manage=False,custom=False):
-    reg=c.post("/register",json={"client_name":"synthetic-client","redirect_uris":[callback],
-        "grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"none","scope":scope})
-    assert reg.status_code in (200,201),reg.text
-    cid=reg.json()["client_id"];verifier="v"*64
+def authorize(c,scope,manage=False,custom=False,cid=None):
+    if not cid:
+        reg=c.post("/register",json={"client_name":"synthetic-client","redirect_uris":[callback],
+            "grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"none","scope":scope})
+        assert reg.status_code in (200,201),reg.text
+        cid=reg.json()["client_id"]
+    verifier="v"*64
     challenge=base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
     r=c.get("/authorize",params={"client_id":cid,"redirect_uri":callback,"response_type":"code","scope":scope,"state":"fixture",
         "code_challenge":challenge,"code_challenge_method":"S256","resource":base+"/mcp"},follow_redirects=False)
@@ -57,7 +59,75 @@ def authorize(c,scope,manage=False,custom=False):
     code=parse_qs(urlsplit(url).query)["code"][0]
     t=c.post("/token",data={"client_id":cid,"grant_type":"authorization_code","code":code,"redirect_uri":callback,"code_verifier":verifier})
     assert t.status_code==200,t.text
-    return t.json()
+    return {**t.json(),"client_id":cid}
+
+def pairing_wire():
+    with TestClient(app,base_url=base) as c:
+        a=authorize(c,"jobs offline_access");jobs=a["access_token"]
+        b=authorize(c,"jobs offline_access",cid=a["client_id"]);other=b["access_token"]
+        assert "worker.manage" not in a["scope"].split()
+        assert c.get("/manage",follow_redirects=False).status_code==303
+        assert c.post("/login",headers=origin,data={"password":password},follow_redirects=False).status_code==303
+        ident={"instance_id":mgr.instance_id,"boot_id":mgr.boot_id}
+        obs={"protocol":1,"release":VERSION,"cli_version":P.CLI_PIN,"image_id":"sha256:"+"b"*64,
+             "epoch":"","quiescent":True,"ordinary_outbox_empty":True,"management_unresolved":False,"inventory":mgr.snapshot(),**ident}
+        r=c.post("/worker/admin/observe",headers=private,json=obs);assert r.status_code==200
+        obs["epoch"]=r.json()["epoch"];assert c.post("/worker/admin/observe",headers=private,json=obs).status_code==200
+        page=c.get("/manage")
+        csrf=hidden(page.text,"csrf")
+        assert c.post("/manage/action",headers=origin,data={"csrf":csrf,"do":"enable","enabled":"1","nonce":hidden(page.text,"nonce"),"password":password},follow_redirects=False).status_code==303
+        pair=call(c,jobs,"manage_workbuddy",{"operation":"status"})
+        assert pair["state"]=="pairing_required" and "revision" not in pair and "worker" not in pair
+        call(c,jobs,"manage_workbuddy",{"operation":"settings.get"},ok=False)
+        fields={"csrf":csrf,"do":"pair_preview","challenge":pair["challenge"]}
+        assert c.post("/manage/action",headers={"Origin":"https://wrong.invalid"},data=fields).status_code==403
+        assert c.post("/manage/action",headers=origin,data={**fields,"csrf":"wrong"}).status_code==403
+        assert c.post("/manage/action",headers=origin,data={**fields,"challenge":"wrong"},follow_redirects=False).status_code==400
+        preview=c.post("/manage/action",headers=origin,data=fields)
+        assert preview.status_code==200 and pair["family_id"] in preview.text and pair["client_id"] in preview.text
+        approve={"csrf":csrf,"do":"pair_approve","challenge":pair["challenge"],"nonce":hidden(preview.text,"nonce"),"password":password}
+        assert c.post("/manage/action",headers=origin,data={**approve,"password":"bad"},follow_redirects=False).status_code==403
+        assert c.post("/manage/action",headers=origin,data={**approve,"nonce":"bad"},follow_redirects=False).status_code==400
+        assert c.post("/manage/action",headers=origin,data=approve,follow_redirects=False).status_code==303
+        assert c.post("/manage/action",headers=origin,data=approve,follow_redirects=False).status_code==400
+        assert "已配对" in c.get("/manage").text
+        st=call(c,jobs,"manage_workbuddy",{"operation":"status"});assert st["enabled"]
+        # Same OAuth client ID, different family: never inherits a local grant.
+        call(c,other,"manage_workbuddy",{"operation":"settings.get"},ok=False)
+        other_pair=call(c,other,"manage_workbuddy",{"operation":"status"})
+        assert other_pair["state"]=="pairing_required" and other_pair["family_id"]!=pair["family_id"]
+        # Pairing survives standard refresh with unchanged OAuth scope.
+        refreshed=c.post("/token",data={"client_id":a["client_id"],"grant_type":"refresh_token","refresh_token":a["refresh_token"]})
+        assert refreshed.status_code==200,refreshed.text
+        assert "worker.manage" not in refreshed.json()["scope"].split()
+        assert c.post("/mcp",headers={"Authorization":"Bearer "+jobs,"Accept":"application/json, text/event-stream"},json={"jsonrpc":"2.0","id":1,"method":"tools/list"}).status_code==401
+        jobs=refreshed.json()["access_token"]
+        st=call(c,jobs,"manage_workbuddy",{"operation":"status"})
+        gen=mgr.snapshot()["generation"]
+        r=call(c,jobs,"manage_workbuddy",{"operation":"skills.install","request_id":"paired-install","expected_revision":st["revision"],"skill_id":"tdd","package_digest":P.PACKAGE_DIGESTS["tdd"],"expected_generation":gen})
+        assert r["state"]=="queued"
+        assert c.post("/worker/admin/observe",headers=private,json=obs).status_code==200
+        claim=c.post("/worker/admin/claim",headers=private,json={**ident,"epoch":obs["epoch"]}).json()["operation"]
+        body={**ident,**{k:claim[k] for k in ("op_id","claim_id","fingerprint")}}
+        intent=mgr.prepare(claim["operation"],claim["payload"],claim["op_id"],claim["fingerprint"])
+        permit=c.post("/worker/admin/begin",headers=private,json={**body,"before":intent["before"],"after":intent["after"]}).json()["permit"]
+        receipt=mgr.apply(intent,permit)
+        assert c.post("/worker/admin/finish",headers=private,json={**body,"receipt":receipt}).json()["state"]=="committed_confirmed"
+        assert call(c,jobs,"manage_workbuddy",{"operation":"operation.status","operation_id":r["operation_id"]})["state"]=="succeeded"
+        view=c.get("/manage").text
+        revoke_nonce=re.search(r'name="family_id" value="'+pair["family_id"]+r'"><input type="hidden" name="nonce" value="([^"]+)"',view)
+        assert revoke_nonce
+        revoke={"csrf":csrf,"do":"revoke","family_id":pair["family_id"],"nonce":unescape(revoke_nonce[1]),"password":password}
+        assert c.post("/manage/action",headers=origin,data=revoke,follow_redirects=False).status_code==303
+        call(c,jobs,"manage_workbuddy",{"operation":"skills.list"},ok=False)
+        assert len(rpc(c,jobs,"tools/list")["tools"])==13
+        job=call(c,jobs,"submit_task",{"title":"after revoke","instruction":"fixture only","request_id":"paired-after-revoke"})
+        assert job["status"]=="queued"
+        assert call(c,jobs,"manage_workbuddy",{"operation":"status"})["state"]=="pairing_required"
+    mgr.close();temp.cleanup()
+    print("pairing-wire:PASS")
+if "--pairing" in sys.argv:
+    pairing_wire();sys.exit(0)
 
 with TestClient(app,base_url=base) as c:
     # New jobs-only authorization can never execute management. The original
@@ -151,6 +221,7 @@ with TestClient(app,base_url=base) as c:
     fresh=c.post("/worker/admin/observe",headers=private,json=obs);assert fresh.status_code==200,fresh.text
     page=c.get("/manage");data={"csrf":hidden(page.text,"csrf"),"do":"enable","enabled":"1","nonce":hidden(page.text,"nonce"),"password":password}
     on=c.post("/manage/action",headers=origin,data=data,follow_redirects=False);assert on.status_code==303,on.text
-    call(c,token,"manage_workbuddy",{"operation":"status"},ok=False)
+    response=call(c,token,"manage_workbuddy",{"operation":"status"})
+    assert response["state"]=="pairing_required" and "revision" not in response
 mgr.close();temp.cleanup()
 print("wire:PASS")
