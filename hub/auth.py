@@ -116,7 +116,7 @@ class OAuth:
         with self.store.db() as c:
             receipt=read_auth(c,"approved",key)
             if receipt:
-                return "approved" if read_auth(c,"code",receipt["code_key"]) else "completed"
+                return ("approved_management" if receipt.get("groups") else "approved") if read_auth(c,"code",receipt["code_key"]) else "completed"
             return "pending" if read_auth(c,"pending",key) else "expired"
     def approval_details(self,request_id):
         """Safe display-only data; never return code, credentials, state or PKCE challenge."""

@@ -704,6 +704,36 @@ class WebFormTests(unittest.TestCase):
         self.assertEqual(got["instruction"],body)
         self.assertEqual(json.loads(got["options"])["max_turns"],1)
 
+    def test_utf8_byte_limits_exact_and_server_preserves_rejected_draft(self):
+        self.assertEqual(self.c.post("/login",data={"password":self.password},follow_redirects=False).status_code,303)
+        csrf=re.search(r'name="csrf" value="([^"]+)"',self.c.get("/").text)[1]
+        page=self.c.get("/task/new").text
+        self.assertIn('data-byte-limit="240"',page)
+        self.assertIn('data-byte-limit="32000"',page)
+        self.assertIn('TextEncoder',page)
+        for title,body in (("中"*80,"中"*10666),("a"*240,"a"*32000),("😀"*60,"😀"*8000)):
+            got=self.c.post("/action",data={"csrf":csrf,"do":"submit","title":title,"instruction":body,"mode":"text"},follow_redirects=False)
+            self.assertEqual(got.status_code,303)
+        form={"csrf":csrf,"do":"submit","title":"中"*81,"instruction":"keep","mode":"text","request_id":"draft-byte-limit"}
+        for field,value,limit in (("title","中"*81,240),("title","a"*241,240),("title","😀"*61,240),
+                                  ("instruction","中"*10667,32000),("instruction","a"*32001,32000),("instruction","😀"*8001,32000)):
+            data={**form,"title":"valid","instruction":"keep",field:value}
+            got=self.c.post("/action",data=data,follow_redirects=False)
+            self.assertEqual(got.status_code,400)
+            self.assertIn(value,got.text)
+            self.assertIn("draft-byte-limit",got.text)
+            self.assertIn("UTF-8 最多 "+str(limit)+" 字节",got.text)
+    def test_approved_management_callback_does_not_offer_wrong_password_retry(self):
+        # Render the exact safe state through real HTTP while approval state
+        # itself is verified by the OAuth integration tests.
+        with patch.object(OAuth,"approval_status",return_value="approved_management"):
+            reply=self.c.get("/oauth/approve",params={"request":"fixture-request"})
+        self.assertEqual(reply.status_code,200)
+        self.assertIn("管理授权已确认",reply.text)
+        self.assertIn("重新发起连接",reply.text)
+        self.assertNotIn('name="password"',reply.text)
+        self.assertNotIn("重试回跳",reply.text)
+
     def test_text_only_multipart_remains_compatible(self):
         r=self.c.post("/login",files={"password":(None,self.password)},follow_redirects=False)
         self.assertEqual(r.status_code,303,r.text)

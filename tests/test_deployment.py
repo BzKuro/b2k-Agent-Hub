@@ -510,7 +510,7 @@ exit 0
             for k in ('HUB_BASE_URL','HUB_PORT','ENABLE_CADDY','CODEBUDDY_VERSION'):env.pop(k,None)
             for bad in ({'HUB_PORT':'0'},{'HUB_BASE_URL':'https://-bad.invalid'},
                         {'HUB_BASE_URL':'https://good.invalid:65536'},{'HUB_BASE_URL':'https://999.1.1.1'},
-                        {'ENABLE_CADDY':'invalid'},{'CODEBUDDY_VERSION':'2.191.8'}):
+                        {'ENABLE_CADDY':'invalid'},{'ENABLE_CADDY':'1','HUB_BASE_URL':'https://good.invalid:8443'},{'CODEBUDDY_VERSION':'2.191.8'}):
                 calls.write_text('')
                 r=subprocess.run(['bash',str(ROOT/'install.sh'),'--upgrade-auto','--confirm-ingress-blocked'],cwd=home,
                                  env=dict(env,**bad),capture_output=True,text=True,timeout=15)

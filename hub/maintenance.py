@@ -185,7 +185,7 @@ def admission(path, action, token=None, *, reviewed=False, restored=False, clien
                     raise ValueError("Explicit recovery review and upstream credential confirmation required")
                 _assert_drained(conn)
                 _quiescent(conn,evidence,epoch,int(time.time()))
-                from .recovery_admin import verify_recovery_release,_load_binding
+                from .recovery_admin import verify_recovery_release,_load_binding,_save_binding,_validate_completion
                 if action=="release-inplace":
                     from . import VERSION
                     binding=_load_binding(conn)
@@ -203,6 +203,10 @@ def admission(path, action, token=None, *, reviewed=False, restored=False, clien
                     if reserve['state']!='held':
                         raise ValueError("Automatic release requires physically held Worker control reserve")
                 verify_recovery_release(conn,Path(path),epoch)
+                if action=='release-inplace':
+                    receipt={'hub':auto['hub_image'],'worker':auto['worker_image'],'cli':auto['cli']}
+                    _validate_completion(receipt)
+                    _save_binding(conn,{**binding,'completion':receipt})
                 # This never clears the separate health fence or paused flag.
                 conn.execute("UPDATE mgmt_admission SET mode='open',worker_quiescent='{}' WHERE id=1")
                 conn.execute("DELETE FROM settings WHERE key='backup_lock'")

@@ -77,6 +77,7 @@ class Store:
             CREATE INDEX IF NOT EXISTS task_status ON tasks(status,created);
             CREATE INDEX IF NOT EXISTS task_created ON tasks(created);
             CREATE INDEX IF NOT EXISTS task_started ON tasks(started);
+            CREATE INDEX IF NOT EXISTS task_log_retention ON tasks(finished) WHERE log<>'';
             CREATE INDEX IF NOT EXISTS task_project_created ON tasks(project_id,created);
             CREATE TABLE IF NOT EXISTS files(
               id TEXT PRIMARY KEY,task_id TEXT NOT NULL,kind TEXT NOT NULL,
@@ -576,6 +577,7 @@ class Store:
             counts=status["counts"];reasons=[]
             if status["maintenance"]:reasons.append("maintenance")
             if status["health_fence"]:reasons.append("health")
+            if status["workers"] and not any(w["worker_version"]==VERSION for w in status["workers"]):reasons.append("worker_version")
             if st["paused"]:reasons.append("paused")
             if mg.active(c):reasons.append("management")
             if st["catalog_job"].get("status") in ("queued","running"):reasons.append("catalog")
@@ -603,7 +605,52 @@ class Store:
                 managed=c.execute("""SELECT MAX(finished) FROM mgmt_ops
                       WHERE operation='models.refresh' AND state='committed_confirmed'""").fetchone()[0]
                 result["catalog"]["observed_at"]=max((t for t in (legacy,recorded,managed) if type(t) is int and t>0),default=None)
+                result["catalog"]["latest_attempt"]=self._web_catalog_attempt(c,st["catalog_job"])
+
             return result
+    @staticmethod
+    def _web_catalog_attempt(c,legacy):
+        # Queued/running states reflect actual outstanding work. The two
+        # execution paths serialize, so terminal order uses their common
+        # durable audit sequence if present; timestamps alone can tie.
+        active=c.execute("""SELECT state FROM mgmt_ops WHERE operation='models.refresh'
+                 AND state IN ('queued','draining','claimed_no_permit','permit_issued','needs_recovery')
+                 ORDER BY rowid DESC LIMIT 1""").fetchone()
+        if legacy.get("status") in ("queued","running"):return {"status":legacy["status"]}
+        if active:
+            return {"status":active[0] if active[0] in ("queued","draining","needs_recovery") else "running"}
+        attempt={k:v for k,v in legacy.items() if k in ("status","finished","error")}
+        # Sort actual terminal events by sequence rather than creation rowid.
+        # A terminal op whose audit record has been compacted can still
+        # contribute a timestamp, but not a fabricated same-second order.
+        rows=c.execute("""WITH terminal_audit AS (
+                   SELECT target,state,MAX(seq) AS seq FROM mgmt_audit WHERE effect='models.refresh' GROUP BY target,state)
+                   SELECT o.op_id,o.state,o.finished,o.result,a.seq
+                   FROM mgmt_ops o LEFT JOIN terminal_audit a ON a.target=o.op_id AND a.state=o.state
+                   WHERE o.operation='models.refresh' AND o.finished IS NOT NULL
+                   ORDER BY o.finished DESC""").fetchall()
+        if not rows:return attempt
+        l=c.execute("""SELECT seq,created,state FROM mgmt_audit WHERE effect IN ('legacy.catalog.finish','legacy.catalog.expired')
+                  ORDER BY seq DESC LIMIT 1""").fetchone()
+        legacy_seq=l[0] if l and l[1]==attempt.get("finished") and l[2]==attempt.get("status") else None
+        candidates=[]
+        for r in rows:
+            status="succeeded" if r["state"]=="committed_confirmed" else "failed"
+            item={"status":status,"finished":r["finished"]}
+            if status=="failed":
+                item["error"]="管理刷新未成功："+str(json.loads(r["result"]).get("code",r["state"]))[:100]
+            candidates.append((r["seq"],item))
+        if attempt.get("finished"):candidates.append((legacy_seq,attempt))
+        known=[(seq,item) for seq,item in candidates if seq is not None]
+        missing=[item for seq,item in candidates if seq is None]
+        if known:
+            latest=max(known,key=lambda x:x[0])[1]
+            if not missing or max(x["finished"] for x in missing)<latest["finished"]:return latest
+            if max(x["finished"] for x in missing)==latest["finished"]:return {"status":"unknown"}
+        else:latest=None
+        newest=max(x["finished"] for x in missing)
+        tied=[x for x in missing if x["finished"]==newest]
+        return tied[0] if len(tied)==1 and (latest is None or latest["finished"]<newest) else {"status":"unknown"}
     def events(self,after=0,limit=50):
         with self.db() as c: return [dict(r) for r in c.execute("SELECT * FROM events WHERE seq>? ORDER BY seq LIMIT ?",(after,min(limit,100)))]
     def clients(self):

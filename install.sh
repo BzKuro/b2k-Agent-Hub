@@ -86,7 +86,8 @@ fail(){ echo "$*" >&2; exit 1; }
 EXISTING=0
 AUTOMATIC=0
 AUTO_MARKER=.agent-hub-backup.auto
-AUTO_COMPLETE=0
+AUTO_PREVIOUS=""
+AUTO_CONFIG_DIGEST=""
 source_digest(){
   # Actual checkout bytes, not just git HEAD (tracked edits and untracked
   # build input covered; generated data and private backup state excluded).
@@ -137,13 +138,13 @@ prove_candidate_packages(){
   [[ "$candidate" == "$actual" ]]
 }
 auto_proof(){
-  python3 - "$AUTO_NONCE" "$AUTO_TREE" "$TARGET_RELEASE" "$SNAPSHOT" <<'PYCODE'
+  python3 - "$AUTO_NONCE" "$AUTO_TREE" "$TARGET_RELEASE" "$SNAPSHOT" "$AUTO_CONFIG_DIGEST" <<'PYCODE'
 import hashlib,json,sys
 h=hashlib.sha256()
 with open(sys.argv[4],'rb') as f:
     for chunk in iter(lambda:f.read(1024*1024),b''):h.update(chunk)
 d=h.hexdigest()
-print(json.dumps(dict(nonce=sys.argv[1],source=sys.argv[2],release=sys.argv[3],archive=d)))
+print(json.dumps(dict(nonce=sys.argv[1],source=sys.argv[2],release=sys.argv[3],archive=d,config=sys.argv[5])))
 PYCODE
 }
 ask(){ read -r -p "$1" "$2" </dev/tty || { echo "无法读取终端输入，请通过 HUB_BASE_URL、HUB_PORT 和 --setup/--https 指定配置。"; exit 1; }; }
@@ -244,6 +245,7 @@ print('https://'+host+(':'+str(int(port)) if port and int(port)!=443 else ''))
 PYCODE
 ) || fail "请输入有效的 HTTPS origin，不含路径或结尾斜杠。"
 
+  if [[ "$TLS" == 1 && "$URL" =~ :[0-9]+$ ]]; then fail "内置 Caddy 只监听公开 HTTPS 443 端口；非标准域名端口请使用外部反代。"; fi
   valid_port "$PORT" || fail "后台端口不合法。"
   PORT=$((10#$PORT)); BIND=127.0.0.1
 else
@@ -296,7 +298,49 @@ PYCODE
   [[ "$(config_json)" == "$expected" ]] || fail "Interrupted final configuration differs"
 
 }
-if [[ "$OPERATION" == auto && ( -e "$AUTO_MARKER" || -L "$AUTO_MARKER" ) ]]; then restore_marker_config "$AUTO_MARKER"
+# Complete old upgrades against the **actual deployed target**, before taking
+# any saved config as the new target. Keep the old marker's durable TLS intent
+# until either exact cleanup or atomic publication of the new transaction.
+if [[ "$OPERATION" == auto && ( -e "$AUTO_MARKER" || -L "$AUTO_MARKER" ) ]]; then
+  old_marker=$(python3 - "$AUTO_MARKER" <<'PYCODE'
+from hub.recovery_admin import read_auto_marker
+import json,sys
+print(json.dumps(read_auto_marker(sys.argv[1]),sort_keys=True))
+PYCODE
+)
+  old_nonce=$(python3 -c 'import json,sys;print(json.loads(sys.argv[1])["nonce"])' "$old_marker")
+  old_snapshot="$(pwd)/.agent-hub-backup.$old_nonce.tar.gz"
+  old_state=$(HUB_DB="$(pwd)/data/hub/hub.sqlite3" python3 -m hub.maintenance state)
+  if [[ "$old_state" == open\ * && ( -e "$old_snapshot" || -L "$old_snapshot" ) ]]; then
+    mounted_sources hub && mounted_sources worker || fail "Completed deployment volume mounts differ"
+    oldhi=$(observed_image hub);oldwi=$(observed_image worker)
+    hv=$(docker run --rm --network none --read-only --entrypoint python "$oldhi" -c 'from hub import VERSION; print(VERSION)')
+    wv=$(docker run --rm --network none --read-only --entrypoint python3 "$oldwi" -c 'from hub import VERSION; print(VERSION)')
+    [[ "$hv" == "$wv" ]] || fail "Completed Hub/Worker versions differ"
+    observed_cli=$(docker run --rm --network none --read-only --entrypoint codebuddy "$oldwi" --version |
+      python3 -c 'import re,sys;m=re.search(r"(?<![\d.])\d+\.\d+\.\d+(?:[-+][\w.+-]+)?(?![\d.])",sys.stdin.read());sys.exit(1) if not m else print(m.group())')
+    # Inspect only the necessary nonsecret running-container configuration.
+    # The raw inspect data stays in the local process/pipe, never output.
+    actualhub=$(docker compose ps -a -q hub)
+    runtime_config=$(docker inspect --format '{{json .Config.Env}} {{json .HostConfig.PortBindings}}' "$actualhub" |
+      python3 -c 'import json,sys;d=json.JSONDecoder();text=sys.stdin.read();env,i=d.raw_decode(text);ports=json.loads(text[i:]);fields=dict(x.split("=",1) for x in env if "=" in x);bindings=ports.get("8080/tcp",[]);keys=("HUB_MODE","HUB_BASE_URL","HUB_IMAGE_ID","WORKER_IMAGE_ID");assert len(bindings)==1;print(json.dumps({**{k:fields[k] for k in keys},"HUB_PORT":bindings[0]["HostPort"],"HUB_BIND":bindings[0]["HostIp"],"CODEBUDDY_VERSION":sys.argv[1]}))' "$observed_cli")
+    python3 -m hub.recovery_admin completed-marker "$(pwd)" "$AUTO_MARKER" --hub-image-id "$oldhi" --worker-image-id "$oldwi" --target-release "$hv" --observed-cli "$observed_cli" --runtime-config "$runtime_config" >/dev/null
+    # Old target is proved committed; no old configuration is applied.
+    AUTO_PREVIOUS=$old_marker
+    if [[ -z "${ENABLE_CADDY:-}" ]]; then
+      ENABLE_CADDY=$(python3 -c 'import json,sys;print(json.loads(sys.argv[1])["config"]["tls"])' "$old_marker")
+    fi
+    resolve_config
+  else
+    if [[ "$old_state" == open\ * ]]; then
+      python3 - "$AUTO_MARKER" <<'PYCODE'
+import sys
+from hub.recovery_admin import require_unstarted_marker
+require_unstarted_marker('.',sys.argv[1])
+PYCODE
+    fi
+    restore_marker_config "$AUTO_MARKER"
+  fi
 elif (( FRESH_RESUME )); then restore_marker_config "$FRESH_MARKER"
 else
   if [[ "$OPERATION" == auto && -z "${ENABLE_CADDY:-}" ]]; then
@@ -326,22 +370,44 @@ if [[ -e data/hub/hub.sqlite3 || -L data/hub/hub.sqlite3 ]]; then
     AUTO_TREE=$(source_digest)
     AUTO_CLI=$cli_version
     AUTO_OPTIONS=$FINAL_CONFIG
+    AUTO_CONFIG_DIGEST=$(python3 -c 'from hub.recovery_admin import config_digest;import json,sys;print(config_digest(json.loads(sys.argv[1])))' "$AUTO_OPTIONS")
     state=$(python3 -m hub.maintenance state)
+    if [[ -n "$AUTO_PREVIOUS" ]] && python3 - "$AUTO_PREVIOUS" "$AUTO_TREE" "$TARGET_RELEASE" "$AUTO_OPTIONS" <<'PYCODE'
+import json,sys
+v=json.loads(sys.argv[1]);sys.exit(0 if (v['tree'],v['release'],v['config'])==(sys.argv[2],sys.argv[3],json.loads(sys.argv[4])) else 1)
+PYCODE
+    then
+      [[ "$state" == open\ * ]] || fail "Another maintenance transaction is active."
+      worker_host=$(docker compose exec -T worker python3 -c 'import os; print(os.getenv("HOSTNAME", "worker"))')
+      docker compose exec -T hub python -m hub.check "$TARGET_RELEASE" "$cli_version" "$worker_host" ||
+        fail "已完成的旧部署健康检查未通过；保留标记，不启动旧入口。"
+      unset HUB_BASE_URL HUB_MODE HUB_BIND HUB_PORT ADMIN_PASSWORD WORKER_TOKEN HUB_IMAGE_ID WORKER_IMAGE_ID CODEBUDDY_VERSION
+      if [[ "$TLS" == 1 ]]; then docker compose --profile tls up -d --no-deps caddy
+      elif [[ -n "$(docker compose --profile tls ps --services --status running caddy)" ]]; then
+        fail "Completed configuration expects Caddy disabled; keep marker and inspect."
+      fi
+      python3 - "$AUTO_MARKER" "$AUTO_PREVIOUS" <<'PYCODE'
+import json,sys
+from hub.recovery_admin import publish_auto_marker
+publish_auto_marker(sys.argv[1],previous=json.loads(sys.argv[2]))
+PYCODE
+      echo "已完成的自动升级已核验并收尾；原备份保留，没有重建或新建备份。"
+      echo "管理后台: $URL"
+      exit 0
+    fi
     if [[ "$state" != recovery\ * ]]; then mounted_sources hub && mounted_sources worker || fail "Selected service volume mounts differ from the actual installation"; fi
-    if [[ ! -e "$AUTO_MARKER" && ! -L "$AUTO_MARKER" ]]; then
+    if [[ -n "$AUTO_PREVIOUS" || ( ! -e "$AUTO_MARKER" && ! -L "$AUTO_MARKER" ) ]]; then
       [[ "$state" == open\ * ]] || fail "Unrelated maintenance fence; use its reviewed recovery workflow."
       AUTO_NONCE=$(openssl rand -hex 16)
       SNAPSHOT="$(pwd)/.agent-hub-backup.$AUTO_NONCE.tar.gz"
       python3 -m hub.recovery_admin preflight "$(pwd)" "$SNAPSHOT"
       # Durable marker is private and no-clobber. Interrupted attempts keep
       # identity, source bytes and archive name, never generate a blank DB.
-      python3 - "$AUTO_MARKER" "$AUTO_NONCE" "$AUTO_TREE" "$TARGET_RELEASE" "$caddy_running" "$AUTO_OPTIONS" <<'PYCODE'
-import os,sys,json
-p,nonce,tree,release,caddy,config=sys.argv[1:]
-fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
-with os.fdopen(fd,'w') as f:
-    json.dump(dict(nonce=nonce,tree=tree,release=release,caddy=caddy,config=json.loads(config)),f);f.flush();os.fsync(f.fileno())
-fd=os.open('.',os.O_RDONLY|os.O_DIRECTORY);os.fsync(fd);os.close(fd)
+      python3 - "$AUTO_MARKER" "$AUTO_NONCE" "$AUTO_TREE" "$TARGET_RELEASE" "$caddy_running" "$AUTO_OPTIONS" "$AUTO_PREVIOUS" <<'PYCODE'
+import sys,json
+from hub.recovery_admin import publish_auto_marker
+p,nonce,tree,release,caddy,config,previous=sys.argv[1:]
+publish_auto_marker(p,dict(nonce=nonce,tree=tree,release=release,caddy=caddy,config=json.loads(config)),json.loads(previous) if previous else None)
 PYCODE
     else
       [[ -f "$AUTO_MARKER" && ! -L "$AUTO_MARKER" ]] || fail "Unsafe automatic upgrade marker"
@@ -360,15 +426,16 @@ PYCODE
       caddy_running=$(tail -n1 <<< "$marker"); [[ "$caddy_running" != - ]] || caddy_running=""
       SNAPSHOT="$(pwd)/.agent-hub-backup.$AUTO_NONCE.tar.gz"
     fi
+    CURRENT_MARKER=$(python3 - "$AUTO_MARKER" <<'PYCODE'
+import json,sys
+from hub.recovery_admin import read_auto_marker
+print(json.dumps(read_auto_marker(sys.argv[1]),sort_keys=True))
+PYCODE
+)
     docker compose --profile tls stop caddy
     [[ -z "$(docker compose --profile tls ps --services --status running caddy)" ]] || fail "Bundled ingress still running"
-    if [[ "$state" == open\ * && -f "$SNAPSHOT" ]]; then
-      # The same transaction may already have released; this branch only
-      # completes the ingress restoration and removes the durable marker.
-      AUTO_EPOCH=$(python3 -m hub.recovery_admin auto-resume "$(pwd)" "$SNAPSHOT" --auto-nonce "$AUTO_NONCE" --source-digest "$AUTO_TREE" --target-release "$TARGET_RELEASE")
-      AUTO_COMPLETE=1
-    elif [[ "$state" == recovery\ * ]]; then
-      AUTO_EPOCH=$(python3 -m hub.recovery_admin auto-resume "$(pwd)" "$SNAPSHOT" --auto-nonce "$AUTO_NONCE" --source-digest "$AUTO_TREE" --target-release "$TARGET_RELEASE")
+    if [[ "$state" == recovery\ * ]]; then
+      AUTO_EPOCH=$(python3 -m hub.recovery_admin auto-resume "$(pwd)" "$SNAPSHOT" --auto-nonce "$AUTO_NONCE" --source-digest "$AUTO_TREE" --target-release "$TARGET_RELEASE" --config-digest "$AUTO_CONFIG_DIGEST")
       # A matching interrupted candidate may be stopped and rebuilt, while
       # admission remains closed. No old-image assumptions after prepare.
       docker compose stop worker hub
@@ -381,7 +448,7 @@ PYCODE
       stop_proof || fail "Cannot prove sealed source services physically stopped."
       oldhi=$(observed_image hub);oldwi=$(observed_image worker)
       [[ "$(source_digest)" == "$AUTO_TREE" ]] || fail "Candidate source changed"
-      python3 -m hub.recovery_admin prepare-upgrade "$(pwd)" "$SNAPSHOT" --hub-image-id "$oldhi" --worker-image-id "$oldwi" --confirm-offline --auto-nonce "$AUTO_NONCE" --source-digest "$AUTO_TREE" --target-release "$TARGET_RELEASE"
+      python3 -m hub.recovery_admin prepare-upgrade "$(pwd)" "$SNAPSHOT" --hub-image-id "$oldhi" --worker-image-id "$oldwi" --confirm-offline --auto-nonce "$AUTO_NONCE" --source-digest "$AUTO_TREE" --target-release "$TARGET_RELEASE" --config-digest "$AUTO_CONFIG_DIGEST"
     fi
   else
     docker compose --profile tls stop caddy
@@ -464,12 +531,6 @@ if stage.exists():
 PYCODE
 fi
 
-if (( AUTO_COMPLETE )); then
-  cli_version=$AUTO_CLI
-  [[ "$MODE" == "$OLD_MODE" && "$URL" == "$OLD_URL" && "$PORT" == "$(get_env HUB_PORT)" && "$BIND" == "$(get_env HUB_BIND)" ]] || fail "Completed deployment configuration differs from marker"
-  hi=$(observed_image hub);wi=$(observed_image worker)
-  prove_candidate_packages || fail "Completed candidate package bytes changed"
-else
 if (( ! FRESH )) && [[ "$MODE" != "$OLD_MODE" || "$URL" != "$OLD_URL" || "$PORT" != "$(get_env HUB_PORT)" || "$BIND" != "$(get_env HUB_BIND)" || -z "$(get_env HUB_MODE)" ]]; then
   # Preserve the worker auth, SQLite data, project settings and all other env values.
   newenv=$(mktemp .env.XXXXXX)
@@ -543,7 +604,6 @@ if (( AUTOMATIC )); then
   prove_candidate_packages || fail "Built package bytes do not match candidate source"
 fi
 docker compose start hub worker
-fi # incomplete/new upgrade only
 release=$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' hub/__init__.py)
 [[ -n "$release" ]] || fail "无法确定本地源码版本。"
 worker_host=$(docker compose exec -T worker python3 -c 'import os; print(os.getenv("HOSTNAME", "worker"))')
@@ -554,7 +614,11 @@ if (( AUTOMATIC )); then
   docker compose exec -T hub python -m hub.check "$release" "$cli_version" "$worker_host" "$proof" "$hi" "$wi" || fail "自动升级自检未通过，保持外部入口关闭；重试同一升级，不要重建数据库。"
   # Release completed only for this exact proof; no Caddy start on failure.
   if [[ "$TLS" == 1 ]]; then docker compose --profile tls up -d --no-deps caddy; fi
-  rm -- "$AUTO_MARKER"
+  python3 - "$AUTO_MARKER" "$CURRENT_MARKER" <<'PYCODE'
+import json,sys
+from hub.recovery_admin import publish_auto_marker
+publish_auto_marker(sys.argv[1],previous=json.loads(sys.argv[2]))
+PYCODE
   echo "自动升级通过。保留原任务、暂停/健康栅栏；备份: $SNAPSHOT。外部入口由 owner 核对后恢复。"
 else
   docker compose exec -T hub python -m hub.check "$release" "$cli_version" "$worker_host" || fail "自检未通过，请保持暂停并检查服务。凭据及配置保存在 $DEST/.env。"
