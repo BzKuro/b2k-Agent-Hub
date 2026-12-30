@@ -8,11 +8,14 @@ OPERATION=""
 SNAPSHOT=""
 INGRESS=0
 EXTERNAL=0
+PROXY_MIGRATED=0
+LEGACY_CADDY=0
 while (( $# )); do
   case "$1" in
-    --setup|--https)
+    --setup) echo "Public HTTP setup mode was removed. Configure an external HTTPS origin." >&2; exit 1 ;;
+    --https)
       [[ -z "$REQUEST" ]] || { echo "Only one mode option is allowed."; exit 1; }
-      REQUEST=${1#--}; shift ;;
+      REQUEST=https; shift ;;
     --upgrade)
       [[ -z "$OPERATION" && "${2:-}" = /* ]] || { echo "Use --upgrade /absolute/sealed-backup.tar.gz"; exit 1; }
       OPERATION=upgrade; SNAPSHOT=$2; shift 2 ;;
@@ -24,15 +27,18 @@ while (( $# )); do
       OPERATION=recover; shift ;;
     --confirm-ingress-blocked) INGRESS=1; shift ;;
     --confirm-external-credentials) EXTERNAL=1; shift ;;
+    --confirm-external-https) PROXY_MIGRATED=1; shift ;;
     --help|-h)
-      echo "Usage: bash install.sh [--setup | --https]"
+      echo "Usage: bash install.sh [--https]"
       echo "Existing modern DB: --upgrade-auto --confirm-ingress-blocked [--https]"
       echo "Existing DB: --upgrade /absolute/final-sealed.tar.gz --confirm-ingress-blocked"
       echo "Prepared historical restore: --recover --confirm-ingress-blocked --confirm-external-credentials"
+      echo "Retiring an already stopped legacy bundled proxy: --confirm-external-https"
       exit 0 ;;
     *) echo "Unknown option: $1"; exit 1 ;;
   esac
 done
+[[ -z "${ENABLE_CADDY:-}" || "$ENABLE_CADDY" == 0 ]] || { echo "Bundled Caddy was removed; configure external HTTPS." >&2; exit 1; }
 command -v docker >/dev/null && docker compose version >/dev/null 2>&1 || { echo "请先安装 Docker Engine 和 Compose v2（兼容 1Panel）。"; exit 1; }
 command -v git >/dev/null && command -v openssl >/dev/null && command -v python3 >/dev/null || { echo "请先安装 git、openssl 和 Python 3。"; exit 1; }
 if [[ -f ./compose.yaml && -f ./hub/server.py && -f ./worker/runner.py ]]; then DEST=$(pwd); fi
@@ -147,20 +153,9 @@ d=h.hexdigest()
 print(json.dumps(dict(nonce=sys.argv[1],source=sys.argv[2],release=sys.argv[3],archive=d,config=sys.argv[5])))
 PYCODE
 }
-ask(){ read -r -p "$1" "$2" </dev/tty || { echo "无法读取终端输入，请通过 HUB_BASE_URL、HUB_PORT 和 --setup/--https 指定配置。"; exit 1; }; }
+ask(){ read -r -p "$1" "$2" </dev/tty || { echo "无法读取终端输入，请通过 HUB_BASE_URL、HUB_PORT 指定 HTTPS 配置。"; exit 1; }; }
 fail(){ echo "$*" >&2; exit 1; }
 valid_port(){ [[ "$1" =~ ^[0-9]{1,5}$ ]] && ((10#$1 >= 1 && 10#$1 <= 65535)); }
-valid_ipv4(){
-  local a b c d octet
-  [[ "$1" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
-  IFS=. read -r a b c d <<< "$1"
-  for octet in "$a" "$b" "$c" "$d"; do
-    [[ "$octet" == 0 || "$octet" != 0* ]] && ((10#$octet <= 255)) || return 1
-  done
-  [[ "$1" != 0.0.0.0 && "$1" != 255.255.255.255 ]] && ((10#$a < 224 || 10#$a > 239))
-}
-
-
 FRESH_MARKER=.agent-hub-install.new
 FRESH_STAGE=.env.install-stage
 FRESH=0
@@ -168,6 +163,7 @@ FRESH_RESUME=0
 OLD_MODE="";OLD_URL=""
 [[ ! -L .env ]] || fail "Unsafe configuration path"
 if [[ -f .env && ! -L .env ]]; then OLD_MODE=$(get_env HUB_MODE); OLD_MODE=${OLD_MODE:-https}; OLD_URL=$(get_env HUB_BASE_URL); fi
+[[ -z "$OLD_MODE" || "$OLD_MODE" == https || "$OLD_MODE" == setup ]] || fail "Invalid existing deployment mode"
 if [[ ! -e data/hub/hub.sqlite3 && ! -L data/hub/hub.sqlite3 ]]; then
   [[ -z "$OPERATION" && ! -e "$AUTO_MARKER" ]] || fail "Existing installation footprint has missing database"
   if [[ -e "$FRESH_MARKER" || -L "$FRESH_MARKER" ]]; then FRESH_RESUME=1
@@ -181,54 +177,16 @@ fi
 resolve_config(){
 PORT="${HUB_PORT:-8765}"
 if [[ -f .env ]]; then PORT=${HUB_PORT:-$(get_env HUB_PORT)}; PORT=${PORT:-8765}; fi
-TLS=${ENABLE_CADDY:-0}
-[[ "$TLS" == 0 || "$TLS" == 1 ]] || fail "ENABLE_CADDY must be 0 or 1"
+# Keep these fixed compatibility keys in marker/config proofs; they are
+# not configurable modes. Existing HTTPS installations retain their origin.
+TLS=0; MODE=https
 valid_port "$PORT" || fail "后台端口不合法。"
 URL=${HUB_BASE_URL:-}
-MODE=$REQUEST
-if [[ -z "$MODE" ]]; then
-  if [[ -n "$OLD_MODE" ]]; then MODE=$OLD_MODE
-  elif [[ "$TLS" == 1 || "$URL" == https://* ]]; then MODE=https
-  elif [[ "$URL" == http://* ]]; then MODE=setup
-  else
-    echo "选择部署模式："
-    echo "  1) IP + 端口：仅临时 HTTP 测试 WorkBuddy，不启用 MCP（无需域名）"
-    echo "  2) HTTPS 域名：完整功能，启用 MCP / OAuth"
-    ask "选择 [1/2，默认 1]: " CHOICE
-    case "${CHOICE:-1}" in 1) MODE=setup ;; 2) MODE=https ;; *) fail "无效选项" ;; esac
-  fi
+if [[ -z "$URL" && "$OLD_MODE" == setup ]]; then
+  fail "旧 HTTP 安装需要显式 HUB_BASE_URL=https://你的域名，准备外部 HTTPS 后再升级；未修改数据。"
 fi
-if [[ "$OLD_MODE" == https && "$MODE" == setup ]]; then
-  fail "为避免把已有项目或凭据暴露到 HTTP，不支持将正式 HTTPS 安装降级为测试模式。"
-fi
-if [[ "$MODE" == setup && "$TLS" == 1 ]]; then fail "IP 测试模式不启动 Caddy。请去掉 ENABLE_CADDY。"; fi
-if [[ "$MODE" == setup ]]; then
-  if [[ -z "$URL" && "$OLD_MODE" == setup ]]; then
-    URL=$OLD_URL
-    if [[ -n "${HUB_PORT:-}" && "$URL" =~ ^http://([0-9.]+):[0-9]{1,5}$ ]]; then URL="http://${BASH_REMATCH[1]}:$PORT"; fi
-  fi
-  if [[ -z "$URL" ]]; then
-    ask "请输入 VPS IPv4 地址（如 203.0.113.10）: " IP
-    ask "后台端口 [默认 $PORT]: " INPUT_PORT
-    PORT=${INPUT_PORT:-$PORT}
-    URL="http://$IP:$PORT"
-  fi
-  [[ "$URL" =~ ^http://([0-9.]+):([0-9]{1,5})$ ]] || fail "测试模式需要 http://IPv4:port"
-  IP=${BASH_REMATCH[1]}; URL_PORT=${BASH_REMATCH[2]}
-  valid_port "$URL_PORT" || fail "IPv4 地址或端口不合法。"
-  if [[ -n "${HUB_PORT:-}" && $((10#$URL_PORT)) != $((10#$HUB_PORT)) ]]; then fail "HUB_PORT 与 HTTP URL 端口冲突"; fi
-  PORT=$URL_PORT
-  valid_ipv4 "$IP" && valid_port "$PORT" || fail "IPv4 地址或端口不合法。"
-  PORT=$((10#$PORT)); URL="http://$IP:$PORT"
-  BIND=0.0.0.0
-  EXTRA="警告：HTTP 不加密。建议在 VPS/云防火墙只允许你的 IP 访问该端口，仅测试非敏感任务。"
-  if [[ "$IP" == 127.* ]]; then
-    BIND=$IP
-    EXTRA="临时测试模式仅监听 $IP，请使用本机浏览器或 SSH 隧道访问。"
-  fi
-elif [[ "$MODE" == https ]]; then
-  if [[ -z "$URL" && "$OLD_MODE" == https ]]; then URL=$OLD_URL; fi
-  if [[ -z "$URL" ]]; then ask "HTTPS 域名（如 https://hub.example.com）: " URL; fi
+if [[ -z "$URL" && "$OLD_MODE" == https ]]; then URL=$OLD_URL; fi
+if [[ -z "$URL" ]]; then ask "HTTPS 域名（如 https://hub.example.com）: " URL; fi
   URL=$(python3 - "$URL" <<'PYCODE'
 import ipaddress,re,sys
 m=re.fullmatch(r'https://([A-Za-z0-9.\-]+)(?::([0-9]{1,5}))?',sys.argv[1])
@@ -245,13 +203,8 @@ print('https://'+host+(':'+str(int(port)) if port and int(port)!=443 else ''))
 PYCODE
 ) || fail "请输入有效的 HTTPS origin，不含路径或结尾斜杠。"
 
-  if [[ "$TLS" == 1 && "$URL" =~ :[0-9]+$ ]]; then fail "内置 Caddy 只监听公开 HTTPS 443 端口；非标准域名端口请使用外部反代。"; fi
-  valid_port "$PORT" || fail "后台端口不合法。"
-  PORT=$((10#$PORT)); BIND=127.0.0.1
-else
-  fail "未知部署模式。"
-fi
-
+valid_port "$PORT" || fail "后台端口不合法。"
+PORT=$((10#$PORT)); BIND=127.0.0.1
 
 CLI_OVERRIDE=${CODEBUDDY_VERSION:-}
 cli_version=${CLI_OVERRIDE:-$(if [[ -f .env ]]; then get_env CODEBUDDY_VERSION; fi)}
@@ -291,16 +244,55 @@ import json,sys
 print(json.dumps(dict(zip(('mode','url','port','bind','tls','cli'),sys.argv[1:])),sort_keys=True))
 PYCODE
 )
-  REQUEST=${REQUEST:-${final[0]}}
+  [[ "${final[0]}" == https && "${final[3]}" == 127.0.0.1 && "${final[4]}" == 0 ]] ||
+    fail "Interrupted legacy HTTP/Caddy transaction: keep ingress closed and resume the exact original version/options."
   HUB_BASE_URL=${HUB_BASE_URL:-${final[1]}};HUB_PORT=${HUB_PORT:-${final[2]}}
-  ENABLE_CADDY=${ENABLE_CADDY:-${final[4]}};CODEBUDDY_VERSION=${CODEBUDDY_VERSION:-${final[5]}}
+  CODEBUDDY_VERSION=${CODEBUDDY_VERSION:-${final[5]}}
   resolve_config
   [[ "$(config_json)" == "$expected" ]] || fail "Interrupted final configuration differs"
 
 }
+check_legacy_ingress(){
+  local project root_dir by_project by_root legacy_ids existing_hub id retired_status
+  # Retired bundled proxy is no longer a Compose service. Inspect only
+  # the exact old installation, before any marker/freeze or other mutation.
+  # Never stop/remove a container, delete its certificates, or act on an
+  # unrelated reverse proxy. A previously stopped one may be retained.
+  project=${COMPOSE_PROJECT_NAME:-$(get_env COMPOSE_PROJECT_NAME)}; project=${project:-b2k-agent-hub}
+  [[ "$project" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || fail "Invalid Compose project name"
+  root_dir=$(pwd -P)
+  by_project=$(docker ps -aq --filter "label=com.docker.compose.project=$project" --filter "label=com.docker.compose.service=caddy") || fail "Cannot inspect legacy ingress"
+  by_root=$(docker ps -aq --filter "label=com.docker.compose.project.working_dir=$root_dir" --filter "label=com.docker.compose.service=caddy") || fail "Cannot inspect legacy ingress"
+  legacy_ids=$(printf '%s\n%s\n' "$by_project" "$by_root" | sed '/^$/d' | sort -u)
+  if [[ -n "$legacy_ids" ]]; then
+    LEGACY_CADDY=1
+    # If an actual old Hub exists, establish its project/path before
+    # interpreting obsolete service labels. No raw inspect data is printed.
+    existing_hub=$(docker compose ps -a -q hub)
+    prove_project(){
+      local service=$1 id=$2
+      [[ "$id" =~ ^[0-9a-f]{12,64}$ ]] || return 1
+      docker inspect --format '{{json .Config.Labels}}' "$id" |
+        python3 -c 'import json,sys; labels=json.load(sys.stdin); sys.exit(0 if isinstance(labels,dict) and labels.get("com.docker.compose.project")==sys.argv[1] and labels.get("com.docker.compose.project.working_dir")==sys.argv[2] and labels.get("com.docker.compose.service")==sys.argv[3] else 1)' "$project" "$root_dir" "$service"
+    }
+    if [[ -n "$existing_hub" ]]; then prove_project hub "$existing_hub" || fail "Legacy ingress project identity is uncertain; inspect before maintenance."; fi
+    for id in $legacy_ids; do
+      prove_project caddy "$id" || fail "Legacy ingress project identity is uncertain; inspect before maintenance."
+      retired_status=$(docker inspect --format '{{.State.Status}}' "$id")
+      [[ "$retired_status" == exited || "$retired_status" == created ]] ||
+        fail "Legacy bundled Caddy is not stopped. Configure external HTTPS and stop only this verified old service before retrying."
+    done
+  fi
+  if (( LEGACY_CADDY )) && (( ! PROXY_MIGRATED )); then
+    fail "Confirm the old bundled proxy is retired and external HTTPS is ready with --confirm-external-https; keep all ingress closed during maintenance."
+  fi
+}
 # Complete old upgrades against the **actual deployed target**, before taking
-# any saved config as the new target. Keep the old marker's durable TLS intent
-# until either exact cleanup or atomic publication of the new transaction.
+# any saved config as the new target. A proved completed legacy proxy intent
+# is historical, never copied into the new HTTPS-only transaction.
+if [[ "$OPERATION" != auto && ( -e "$AUTO_MARKER" || -L "$AUTO_MARKER" ) ]]; then
+  fail "Existing automatic upgrade marker; resolve the exact transaction before manual maintenance, or restore into a separate isolated directory."
+fi
 if [[ "$OPERATION" == auto && ( -e "$AUTO_MARKER" || -L "$AUTO_MARKER" ) ]]; then
   old_marker=$(python3 - "$AUTO_MARKER" <<'PYCODE'
 from hub.recovery_admin import read_auto_marker
@@ -327,9 +319,7 @@ PYCODE
     python3 -m hub.recovery_admin completed-marker "$(pwd)" "$AUTO_MARKER" --hub-image-id "$oldhi" --worker-image-id "$oldwi" --target-release "$hv" --observed-cli "$observed_cli" --runtime-config "$runtime_config" >/dev/null
     # Old target is proved committed; no old configuration is applied.
     AUTO_PREVIOUS=$old_marker
-    if [[ -z "${ENABLE_CADDY:-}" ]]; then
-      ENABLE_CADDY=$(python3 -c 'import json,sys;print(json.loads(sys.argv[1])["config"]["tls"])' "$old_marker")
-    fi
+    LEGACY_CADDY=$(python3 -c 'import json,sys;m=json.loads(sys.argv[1]);print(int(m["config"]["tls"]=="1" or m["caddy"]=="caddy"))' "$old_marker")
     resolve_config
   else
     if [[ "$old_state" == open\ * ]]; then
@@ -343,10 +333,6 @@ PYCODE
   fi
 elif (( FRESH_RESUME )); then restore_marker_config "$FRESH_MARKER"
 else
-  if [[ "$OPERATION" == auto && -z "${ENABLE_CADDY:-}" ]]; then
-    active_caddy=$(docker compose --profile tls ps --services --status running caddy)
-    if [[ "$active_caddy" == caddy ]]; then ENABLE_CADDY=1; fi
-  fi
   resolve_config
 fi
 FINAL_CONFIG=$(config_json)
@@ -359,9 +345,7 @@ if [[ -e data/hub/hub.sqlite3 || -L data/hub/hub.sqlite3 ]]; then
   export HUB_DB="$(pwd)/data/hub/hub.sqlite3"
   schema=$(python3 -m hub.maintenance protocol)
   [[ -z "$(get_env RESTORE_EXTERNAL_UNVERIFIED)" || "$(get_env RESTORE_EXTERNAL_UNVERIFIED)" == 0 || "$OPERATION" == recover ]] || fail "Use --recover for a historical restore."
-  # Bundled ingress stays shut for all maintenance paths. Owner must
-  # separately block all external listeners, including localhost bypass.
-  caddy_running=$(docker compose --profile tls ps --services --status running caddy)
+  check_legacy_ingress
   if [[ "$OPERATION" == auto ]]; then
     AUTOMATIC=1
     [[ "$schema" == v040 ]] || fail "Legacy and historical restores require reviewed manual maintenance."
@@ -379,13 +363,10 @@ PYCODE
     then
       [[ "$state" == open\ * ]] || fail "Another maintenance transaction is active."
       worker_host=$(docker compose exec -T worker python3 -c 'import os; print(os.getenv("HOSTNAME", "worker"))')
+      check_legacy_ingress
       docker compose exec -T hub python -m hub.check "$TARGET_RELEASE" "$cli_version" "$worker_host" ||
         fail "已完成的旧部署健康检查未通过；保留标记，不启动旧入口。"
       unset HUB_BASE_URL HUB_MODE HUB_BIND HUB_PORT ADMIN_PASSWORD WORKER_TOKEN HUB_IMAGE_ID WORKER_IMAGE_ID CODEBUDDY_VERSION
-      if [[ "$TLS" == 1 ]]; then docker compose --profile tls up -d --no-deps caddy
-      elif [[ -n "$(docker compose --profile tls ps --services --status running caddy)" ]]; then
-        fail "Completed configuration expects Caddy disabled; keep marker and inspect."
-      fi
       python3 - "$AUTO_MARKER" "$AUTO_PREVIOUS" <<'PYCODE'
 import json,sys
 from hub.recovery_admin import publish_auto_marker
@@ -403,11 +384,11 @@ PYCODE
       python3 -m hub.recovery_admin preflight "$(pwd)" "$SNAPSHOT"
       # Durable marker is private and no-clobber. Interrupted attempts keep
       # identity, source bytes and archive name, never generate a blank DB.
-      python3 - "$AUTO_MARKER" "$AUTO_NONCE" "$AUTO_TREE" "$TARGET_RELEASE" "$caddy_running" "$AUTO_OPTIONS" "$AUTO_PREVIOUS" <<'PYCODE'
+      python3 - "$AUTO_MARKER" "$AUTO_NONCE" "$AUTO_TREE" "$TARGET_RELEASE" "$AUTO_OPTIONS" "$AUTO_PREVIOUS" <<'PYCODE'
 import sys,json
 from hub.recovery_admin import publish_auto_marker
-p,nonce,tree,release,caddy,config,previous=sys.argv[1:]
-publish_auto_marker(p,dict(nonce=nonce,tree=tree,release=release,caddy=caddy,config=json.loads(config)),json.loads(previous) if previous else None)
+p,nonce,tree,release,config,previous=sys.argv[1:]
+publish_auto_marker(p,dict(nonce=nonce,tree=tree,release=release,caddy="",config=json.loads(config)),json.loads(previous) if previous else None)
 PYCODE
     else
       [[ -f "$AUTO_MARKER" && ! -L "$AUTO_MARKER" ]] || fail "Unsafe automatic upgrade marker"
@@ -417,13 +398,12 @@ p,tree,release,options=sys.argv[1:]
 st=os.stat(p,follow_symlinks=False)
 if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode)!=0o600 or st.st_uid!=os.geteuid():raise SystemExit('Unsafe auto marker')
 with open(p) as f:v=json.load(f)
-if set(v)!=set(('nonce','tree','release','caddy','config')) or not re.fullmatch(r'[0-9a-f]{32}',v['nonce']) or (v['tree'],v['release'])!=(tree,release) or v['caddy'] not in ('','caddy') or v['config']!=json.loads(options):
+if set(v)!=set(('nonce','tree','release','caddy','config')) or not re.fullmatch(r'[0-9a-f]{32}',v['nonce']) or (v['tree'],v['release'])!=(tree,release) or v['caddy']!='' or v['config']!=json.loads(options):
     raise SystemExit('Interrupted upgrade source/options differ; keep ingress closed')
-print(v['nonce']); print(v['caddy'] or '-')
+print(v['nonce'])
 PYCODE
 )
-      AUTO_NONCE=$(head -n1 <<< "$marker")
-      caddy_running=$(tail -n1 <<< "$marker"); [[ "$caddy_running" != - ]] || caddy_running=""
+      AUTO_NONCE=$marker
       SNAPSHOT="$(pwd)/.agent-hub-backup.$AUTO_NONCE.tar.gz"
     fi
     CURRENT_MARKER=$(python3 - "$AUTO_MARKER" <<'PYCODE'
@@ -432,8 +412,6 @@ from hub.recovery_admin import read_auto_marker
 print(json.dumps(read_auto_marker(sys.argv[1]),sort_keys=True))
 PYCODE
 )
-    docker compose --profile tls stop caddy
-    [[ -z "$(docker compose --profile tls ps --services --status running caddy)" ]] || fail "Bundled ingress still running"
     if [[ "$state" == recovery\ * ]]; then
       AUTO_EPOCH=$(python3 -m hub.recovery_admin auto-resume "$(pwd)" "$SNAPSHOT" --auto-nonce "$AUTO_NONCE" --source-digest "$AUTO_TREE" --target-release "$TARGET_RELEASE" --config-digest "$AUTO_CONFIG_DIGEST")
       # A matching interrupted candidate may be stopped and rebuilt, while
@@ -451,8 +429,6 @@ PYCODE
       python3 -m hub.recovery_admin prepare-upgrade "$(pwd)" "$SNAPSHOT" --hub-image-id "$oldhi" --worker-image-id "$oldwi" --confirm-offline --auto-nonce "$AUTO_NONCE" --source-digest "$AUTO_TREE" --target-release "$TARGET_RELEASE" --config-digest "$AUTO_CONFIG_DIGEST"
     fi
   else
-    docker compose --profile tls stop caddy
-    [[ -z "$(docker compose --profile tls ps --services --status running caddy)" ]] || fail "Bundled ingress still running"
     stop_proof || fail "Cannot prove Hub and Worker physically stopped."
     if [[ "$OPERATION" == upgrade ]]; then
       oldhi=$(observed_image hub);oldwi=$(observed_image worker)
@@ -567,7 +543,6 @@ chown 0:0 data/outbox data/managed
 chmod 700 data/hub data/worker data/outbox
 chmod 755 data/managed
 # Compose prefers shell variables over .env: use the recorded settings.
-if [[ "$MODE" == setup ]]; then echo "$EXTRA" >&2; fi
 unset HUB_BASE_URL HUB_MODE HUB_BIND HUB_PORT ADMIN_PASSWORD WORKER_TOKEN HUB_IMAGE_ID WORKER_IMAGE_ID RESTORE_EXTERNAL_UNVERIFIED
 # Build, create without running, then inspect the actual image attached to
 # each container. Never use a tag or a caller's string as provenance.
@@ -603,6 +578,7 @@ if (( AUTOMATIC )); then
   [[ "$hv" == "$TARGET_RELEASE" && "$wv" == "$TARGET_RELEASE" ]] || fail "Built image versions do not match target source"
   prove_candidate_packages || fail "Built package bytes do not match candidate source"
 fi
+if (( EXISTING )); then check_legacy_ingress; fi
 docker compose start hub worker
 release=$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' hub/__init__.py)
 [[ -n "$release" ]] || fail "无法确定本地源码版本。"
@@ -611,9 +587,9 @@ if (( AUTOMATIC )); then
   mounted_sources hub && mounted_sources worker || fail "Runtime volume mounts differ from candidate installation"
   [[ "$(observed_image hub)" == "$hi" && "$(observed_image worker)" == "$wi" && "$(source_digest)" == "$AUTO_TREE" ]] || fail "Candidate identity changed"
   proof=$(auto_proof)
+  check_legacy_ingress
   docker compose exec -T hub python -m hub.check "$release" "$cli_version" "$worker_host" "$proof" "$hi" "$wi" || fail "自动升级自检未通过，保持外部入口关闭；重试同一升级，不要重建数据库。"
-  # Release completed only for this exact proof; no Caddy start on failure.
-  if [[ "$TLS" == 1 ]]; then docker compose --profile tls up -d --no-deps caddy; fi
+  # Only the owner restores external ingress after exact release proof.
   python3 - "$AUTO_MARKER" "$CURRENT_MARKER" <<'PYCODE'
 import json,sys
 from hub.recovery_admin import publish_auto_marker
@@ -623,8 +599,8 @@ PYCODE
 else
   docker compose exec -T hub python -m hub.check "$release" "$cli_version" "$worker_host" || fail "自检未通过，请保持暂停并检查服务。凭据及配置保存在 $DEST/.env。"
   if (( EXISTING )); then
-    echo "迁移/恢复检查完成。持久写栅栏仍关闭；保持所有入口（包括 Caddy）关闭，owner 核对后通过本机维护命令明确放行。"
-  elif [[ "$TLS" == 1 ]]; then docker compose --profile tls up -d --no-deps caddy; fi
+    echo "迁移/恢复检查完成。持久写栅栏仍关闭；保持所有外部入口关闭，owner 核对后通过本机维护命令明确放行。"
+  fi
   if (( FRESH )); then rm -- "$FRESH_MARKER"; fi
 fi
 
@@ -633,11 +609,6 @@ echo "管理后台: $URL"
 if (( FRESH )) || [[ -z "$OLD_URL" || ( "$OLD_MODE" == setup && "$MODE" == https ) ]]; then
   echo "管理员密码（请保密）: $(get_env ADMIN_PASSWORD)"
 fi
-if [[ "$MODE" == setup ]]; then
-  echo "$EXTRA"
-  echo "MCP 暂停启用。正式 HTTPS 切换需先关闭入口，再执行: cd $DEST && bash install.sh --upgrade-auto --confirm-ingress-blocked --https"
-else
-  echo "MCP 地址: $URL/mcp"
-  echo "1Panel/Nginx: 反代 http://127.0.0.1:$PORT，启用 HTTPS，屏蔽 /worker/*。"
-fi
+echo "MCP 地址: $URL/mcp"
+echo "1Panel/Nginx: 仅 HTTPS 入口反代 http://127.0.0.1:$PORT；保留 Host，屏蔽 /worker/*；明文入口关闭或跳转 HTTPS。"
 echo "WorkBuddy 登录: cd $DEST && docker compose exec --user 10001:10001 -e HOME=/home/buddy worker env -u WORKER_TOKEN -u HUB_INTERNAL_URL codebuddy"

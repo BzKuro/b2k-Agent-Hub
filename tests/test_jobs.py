@@ -159,7 +159,8 @@ class JobTests(unittest.TestCase):
                 mg.audit(c,'worker','models.refresh',oid,'committed_confirmed')
             view=self.s.web_snapshot(catalog=True)['catalog']
             self.assertEqual(view['latest_attempt']['status'],'succeeded')
-            self.assertEqual(view['refresh']['status'],'failed')
+            self.assertEqual(view['refresh'],view['latest_attempt'])
+            self.assertEqual(self.s.catalog_status()['refresh'],view['latest_attempt'])
             self.assertNotIn('latest_attempt',self.s.catalog_status())
             with self.s.db(True) as c:
                 c.execute("UPDATE mgmt_ops SET state='failed_no_effect',result=? WHERE op_id=?",(json.dumps({'code':'fixture_failure'}),oid))
@@ -171,6 +172,54 @@ class JobTests(unittest.TestCase):
             self.assertEqual(self.s.web_snapshot(catalog=True)['catalog']['latest_attempt']['status'],'succeeded')
             with self.s.db(True) as c:c.execute("DELETE FROM mgmt_audit WHERE effect='models.refresh'")
             self.assertEqual(self.s.web_snapshot(catalog=True)['catalog']['latest_attempt']['status'],'unknown')
+
+    def test_catalog_cross_second_terminal_sequence_and_expiry(self):
+        from hub import management as mg
+        with patch('hub.store.now',return_value=100),patch('hub.management.now',return_value=100):
+            with self.s.db(True) as c:
+                oid='b'*32;epoch=mg.meta(c)['restore_epoch']
+                c.execute("""INSERT INTO mgmt_ops(op_id,actor_kind,actor_key,request_id,fingerprint,operation,payload,expected_revision,catalog_generation,restore_epoch,state,created,deadline,result,finished) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",(oid,'owner','owner','fixture-seq','b'*64,'models.refresh','{}',0,0,epoch,'committed_confirmed',100,200,'{}',100))
+                mg.audit(c,'worker','models.refresh',oid,'committed_confirmed')
+            self.s.catalog_request()
+            job=self.s.catalog_claim('w','fixture','ready')
+            with patch('hub.management.now',return_value=101):
+                self.s.catalog_finish('w',job['id'],job['lease'],[],'latest failure')
+            view=self.s.web_snapshot(catalog=True)['catalog']
+            self.assertEqual(view['latest_attempt'],{'status':'failed','finished':100,'error':'latest failure'})
+            self.assertEqual(self.s.catalog_status()['refresh'],view['latest_attempt'])
+            self.assertNotIn('id',view['refresh']);self.assertNotIn('finish_seq',view['refresh'])
+            # Legacy evidence remains bound to its own event, after audit trim.
+            with self.s.db(True) as c:
+                c.execute("DELETE FROM mgmt_audit WHERE effect='legacy.catalog.finish'")
+            self.assertEqual(self.s.catalog_status()['refresh']['error'],'latest failure')
+            self.s.catalog_request()
+        before=self.s.settings()['catalog_job']
+        with patch('hub.store.now',return_value=before['expires']+1):
+            self.assertIsNone(self.s.catalog_claim('w','fixture','ready'))
+        self.s.reap()
+        current=self.s.settings()['catalog_job']
+        self.assertEqual(current['id'],before['id'])
+        self.assertGreater(current['finish_seq'],0)
+        with self.s.db() as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM mgmt_audit WHERE effect='legacy.catalog.expired' AND target=?",(before['id'],)).fetchone()[0],1)
+        self.assertEqual(self.s.catalog_status()['refresh']['error'],'Catalog request expired')
+
+    def test_claim_storage_diagnostic_matches_guard_without_mutation(self):
+        from hub.control_space import LOW_BYTES,WAL_HIGH
+        task=self.s.submit('pending','fixture')['id']
+        ctl=self.s.control
+        for values,expected in (((LOW_BYTES-1,100,0),'storage_space'),((LOW_BYTES+1,63,0),'storage_space'),((LOW_BYTES+1,100,WAL_HIGH+1),'storage_wal')):
+            with self.subTest(expected=expected,values=values),patch.object(ctl,'pressure',return_value=values):
+                before=ctl.valid()
+                self.assertIn(expected,self.s.web_snapshot()['claim_blocked'])
+                with self.assertRaises(ValueError):self.s.claim('w')
+                self.assertEqual(ctl.valid(),before);self.assertEqual(self.s.get(task)['status'],'queued')
+        with patch.object(ctl,'pressure',side_effect=OSError('fixture')):
+            self.assertIn('storage_unknown',self.s.web_snapshot()['claim_blocked'])
+        self.assertTrue(ctl.release('stoploss'))
+        self.assertIn('storage_reserve',self.s.web_snapshot()['claim_blocked'])
+        with self.assertRaises(ValueError):self.s.claim('w')
+        self.assertTrue(ctl.group_valid('admin_reconcile'))
 
     def test_web_snapshot_indexes_and_client_counts(self):
         # Simulate the actual prior database with existing rows and no new
@@ -435,6 +484,16 @@ print(json.dumps({"type":"result","is_error":True,"result":"ordinary build failu
             with self.assertRaises(SystemExit) as e:
                 runner.collect_entry(root,"baseline","True")
             self.assertEqual(e.exception.code,65)
+            # The reserved filename must not mask a genuine ordinary storage
+            # error, or permit an agent-supplied patch into the outcome.
+            import io,errno
+            from contextlib import redirect_stdout
+            def storage_error(out,errors):
+                errors.add(errno.EIO);return {"repo-review.patch":"bWFudWFs"}
+            capture=io.StringIO()
+            with patch.object(runner,"collect",side_effect=storage_error),redirect_stdout(capture):
+                runner.collect_entry(root,"baseline","True")
+            self.assertEqual(json.loads(capture.getvalue()),{"artifacts":{},"collection_error":"workspace storage failure"})
 
     def test_short_process_is_still_subject_to_output_limit(self):
         with patch.object(runner,"MAX_CLI_OUTPUT",64):

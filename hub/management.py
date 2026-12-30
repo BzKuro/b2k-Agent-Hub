@@ -76,8 +76,8 @@ def bump(c,catalog=False):
 def audit(c,actor,effect,target="",state="recorded",detail=None):
     d=enc(detail or {})
     if len(d)>2048:d=enc({"truncated":True,"sha256":digest(detail)})
-    c.execute("INSERT INTO mgmt_audit(created,actor_ref,effect,target,state,detail) VALUES(?,?,?,?,?,?)",
-              (now(),str(actor)[:160],effect[:80],target[:128],state[:80],d))
+    seq=c.execute("INSERT INTO mgmt_audit(created,actor_ref,effect,target,state,detail) VALUES(?,?,?,?,?,?)",
+              (now(),str(actor)[:160],effect[:80],target[:128],state[:80],d)).lastrowid
     # Compact audit text separately from the durable operation/receipt records.
     c.execute("DELETE FROM mgmt_audit WHERE created<? AND target NOT IN (SELECT op_id FROM mgmt_ops WHERE finished IS NULL)",(now()-90*86400,))
     c.execute("DELETE FROM mgmt_audit WHERE seq IN (SELECT seq FROM mgmt_audit ORDER BY seq DESC LIMIT -1 OFFSET ?) AND target NOT IN (SELECT op_id FROM mgmt_ops WHERE finished IS NULL)",(P.MAX_AUDIT,))
@@ -87,6 +87,7 @@ def audit(c,actor,effect,target="",state="recorded",detail=None):
       SELECT seq FROM (SELECT seq,SUM(length(CAST(detail AS BLOB))+length(CAST(actor_ref AS BLOB))+length(CAST(effect AS BLOB))+length(CAST(target AS BLOB))+length(CAST(state AS BLOB))+64)
       OVER (ORDER BY seq DESC) AS retained FROM mgmt_audit) WHERE retained>2097152)
       AND target NOT IN (SELECT op_id FROM mgmt_ops WHERE finished IS NULL)""")
+    return seq
 def health_stop(c,source="task_failure"):
     f=admission(c)
     # Rotate the epoch on every newly observed fault. Reports in flight

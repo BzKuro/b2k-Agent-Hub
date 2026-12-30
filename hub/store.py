@@ -192,11 +192,16 @@ class Store:
                 try: items=clean_catalog(items)
                 except ValueError as exc: error=str(exc)
             if not error:c.execute("UPDATE settings SET value=? WHERE key='catalog'",(json.dumps(items,ensure_ascii=False),))
-            j={"status":"failed" if error else "succeeded","finished":now(),"error":str(error)[:300]}
+            j={"id":job,"status":"failed" if error else "succeeded","finished":now(),"error":str(error)[:300]}
+            mg.bump(c,not error)
+            j["finish_seq"]=mg.audit(c,"worker","legacy.catalog.finish",job,j["status"])
             c.execute("UPDATE settings SET value=? WHERE key='catalog_job'",(json.dumps(j),))
-            mg.bump(c,not error);mg.audit(c,"worker","legacy.catalog.finish",job,j["status"])
     def catalog_status(self):
-        return self._catalog_status(self.settings())
+        with self.web_db() as c:
+            st=self.settings(c)
+            result=self._catalog_status(st)
+            result["refresh"]=self._web_catalog_attempt(c,st["catalog_job"])
+            return result
     @staticmethod
     def _catalog_status(st):
         j=st["catalog_job"]
@@ -353,7 +358,7 @@ class Store:
             self._event(c,"task.interrupted",r["id"],{})
         settings=self.settings(c)
         old_catalog=settings["catalog_job"]
-        if expire_catalog(c,old_catalog,now())!=old_catalog:mg.bump(c);mg.audit(c,"system","legacy.catalog.expired","","failed")
+        expire_catalog(c,old_catalog,now())
         mg.sweep(c)
         expire=now()-settings["log_retention_days"]*86400
         c.execute("UPDATE tasks SET log='' WHERE finished<? AND log<>''",(expire,))
@@ -579,6 +584,8 @@ class Store:
             if status["health_fence"]:reasons.append("health")
             if status["workers"] and not any(w["worker_version"]==VERSION for w in status["workers"]):reasons.append("worker_version")
             if st["paused"]:reasons.append("paused")
+            storage_reason=self.control.claim_blocked_reason()
+            if storage_reason:reasons.append(storage_reason)
             if mg.active(c):reasons.append("management")
             if st["catalog_job"].get("status") in ("queued","running"):reasons.append("catalog")
             if status["today_started"]>=st["daily_limit"]:reasons.append("daily_limit")
@@ -606,6 +613,7 @@ class Store:
                       WHERE operation='models.refresh' AND state='committed_confirmed'""").fetchone()[0]
                 result["catalog"]["observed_at"]=max((t for t in (legacy,recorded,managed) if type(t) is int and t>0),default=None)
                 result["catalog"]["latest_attempt"]=self._web_catalog_attempt(c,st["catalog_job"])
+                result["catalog"]["refresh"]=result["catalog"]["latest_attempt"]
 
             return result
     @staticmethod
@@ -632,7 +640,16 @@ class Store:
         if not rows:return attempt
         l=c.execute("""SELECT seq,created,state FROM mgmt_audit WHERE effect IN ('legacy.catalog.finish','legacy.catalog.expired')
                   ORDER BY seq DESC LIMIT 1""").fetchone()
-        legacy_seq=l[0] if l and l[1]==attempt.get("finished") and l[2]==attempt.get("status") else None
+        # A new terminal legacy update stores its actual DB sequence in the
+        # same transaction, independent of the wall-clock second or audit trim.
+        seq=legacy.get("finish_seq");job=legacy.get("id")
+        legacy_seq=None
+        if type(seq) is int and seq>0 and isinstance(job,str) and ID_RE.fullmatch(job):
+            row=c.execute("SELECT target,effect,state FROM mgmt_audit WHERE seq=?",(seq,)).fetchone()
+            if not row or (row[0]==job and row[1] in ("legacy.catalog.finish","legacy.catalog.expired") and row[2]==attempt.get("status")):
+                legacy_seq=seq
+        elif "finish_seq" not in legacy:
+            legacy_seq=l[0] if l and l[1]==attempt.get("finished") and l[2]==attempt.get("status") else None
         candidates=[]
         for r in rows:
             status="succeeded" if r["state"]=="committed_confirmed" else "failed"

@@ -237,10 +237,10 @@ class CLIPinTests(unittest.TestCase):
                 path=bindir/name
                 path.write_text("#!/bin/sh\nexit 0\n");path.chmod(0o755)
             env=dict(os.environ,PATH=str(bindir)+":"+os.environ["PATH"],INSTALL_DIR=str(home),
-                     HUB_BASE_URL="http://127.0.0.1:18888",ENABLE_CADDY="0")
+                     HUB_BASE_URL="https://fixture.invalid",HUB_PORT="18888")
             env.pop("CODEBUDDY_VERSION",None)
             def run(extra=None):
-                result=subprocess.run(["bash",str(ROOT/"install.sh"),"--setup"],cwd=home,
+                result=subprocess.run(["bash",str(ROOT/"install.sh"),"--https"],cwd=home,
                     env=dict(env,**(extra or {})),capture_output=True,text=True,timeout=15)
                 self.assertEqual(result.returncode,0,result.stderr)
                 return (home/".env").read_text()
@@ -249,7 +249,7 @@ class CLIPinTests(unittest.TestCase):
             self.assertEqual((home/"data/outbox").stat().st_mode & 0o777,0o700)
             (home/".env").write_text(initial.replace("CODEBUDDY_VERSION=2.192.0","CODEBUDDY_VERSION=latest"))
             before=(home/".env").read_bytes()
-            refused=subprocess.run(["bash",str(ROOT/"install.sh"),"--setup"],cwd=home,env=env,capture_output=True,text=True,timeout=15)
+            refused=subprocess.run(["bash",str(ROOT/"install.sh"),"--https"],cwd=home,env=env,capture_output=True,text=True,timeout=15)
             self.assertNotEqual(refused.returncode,0)
             self.assertEqual((home/".env").read_bytes(),before)
             # Exercise the actual automatic installer's legacy pin resolver.
@@ -316,54 +316,21 @@ class ImagePermissionsTests(unittest.TestCase):
 
 class SetupModeTests(unittest.TestCase):
     def test_ip_dashboard_no_public_mcp(self):
-        script=r"""
-import re
-from starlette.testclient import TestClient
-from hub.server import app,store
-from hub import VERSION
-lost=store.submit("old","offline")
-store.claim("offline")
-with store.db(True) as db:db.execute("UPDATE tasks SET lease_until=1")
-with TestClient(app,base_url="http://203.0.113.10:8765") as c:
-    assert store.get(lost["id"])["status"]=="interrupted"
-    assert c.get('/healthz').json()['mode']=='setup'
-    for path in ('/mcp','/mcp/','/register','/authorize','/token','/revoke','/oauth/approve','/.well-known/oauth-protected-resource/mcp','/.well-known/oauth-authorization-server','/projects'):
-        assert c.get(path,follow_redirects=False).status_code==404,path
-        assert c.post(path,follow_redirects=False).status_code==404,path
-    assert c.post('/worker/claim',json={'worker':'w'}).status_code==401
-    assert c.get('/',follow_redirects=False).status_code==303
-    r=c.post('/login',data={'password':'a'*24},follow_redirects=False)
-    assert r.status_code==303,r.text
-    assert 'secure' not in r.headers['set-cookie'].lower()
-    page=c.get('/').text
-    assert '临时 HTTP 测试模式' in page
-    assert 'value="project"' not in page and 'href="/projects"' not in page
-    new=c.get('/task/new');assert new.status_code==200 and '任务名称' in new.text and 'value="project"' not in new.text
-    for path in ('/manage','/manage/confirm','/connect/revoke'):
-        assert c.get(path,follow_redirects=False).status_code==404,path
-    token=re.search(r'name="csrf" value="([^"]+)"',page)[1]
-    assert c.post('/action',data={'csrf':token,'do':'project'}).status_code==400
-    assert c.post('/action',data={'csrf':token,'do':'submit','title':'x','instruction':'x','mode':'project'}).status_code==400
-    resp=c.post('/action',data={'csrf':token,'do':'submit','title':'test','instruction':'OK','mode':'text'},follow_redirects=False)
-    assert resp.status_code==303,resp.text
-    headers={'Authorization':'Bearer '+'b'*40}
-    task=c.post('/worker/claim',headers=headers,json={'worker':'w','worker_version':VERSION}).json()['task']
-    assert task['title']=='test'
-    done=c.post('/worker/finish',headers=headers,json={'worker':'w','id':task['id'],'lease':task['lease'],'status':'succeeded','summary':'OK'})
-    assert done.status_code==200,done.text
-    assert 'OK' in c.get(resp.headers['location']).text
-    assert 'bash install.sh --upgrade' in c.get('/connect').text
-    assert c.get('/',headers={'Host':'wrong.example'}).status_code==400
-"""
-        with tempfile.TemporaryDirectory() as d:
-            env=dict(os.environ,HUB_MODE="setup",HUB_BASE_URL="http://203.0.113.10:8765",ADMIN_PASSWORD="a"*24,WORKER_TOKEN="b"*40,HUB_DB=d+"/hub.sqlite3")
-            r=subprocess.run([sys.executable,"-c",script],cwd=ROOT,env=env,capture_output=True,text=True,timeout=25)
-            self.assertEqual(r.returncode,0,r.stderr+r.stdout)
+        # Intentional v045 removal: a public HTTP or setup-mode process
+        # cannot initialize a DB, even with the former development override.
+        for mode,base in (("setup","http://203.0.113.10:8765"),("https","http://localhost:8080"),("setup","https://fixture.invalid"),("https","http://fixture.invalid")):
+            with self.subTest(mode=mode,base=base),tempfile.TemporaryDirectory() as d:
+                db=pathlib.Path(d)/"hub.sqlite3"
+                env=dict(os.environ,HUB_MODE=mode,HUB_BASE_URL=base,ALLOW_HTTP_DEV="1",ADMIN_PASSWORD="a"*24,WORKER_TOKEN="b"*40,HUB_DB=str(db))
+                r=subprocess.run([sys.executable,"-c","from hub.server import app"],cwd=ROOT,env=env,capture_output=True,text=True,timeout=25)
+                self.assertNotEqual(r.returncode,0)
+                self.assertIn("HTTPS",r.stderr)
+                self.assertFalse(db.exists())
     def test_setup_account_pause_recovery_and_legacy_fence(self):
         script=r"""
 import re
 from starlette.testclient import TestClient
-from hub.server import app,store,BASE,SETUP
+from hub.server import app,store,BASE
 from hub import VERSION
 base=BASE;origin={"Origin":base};headers={"Authorization":"Bearer "+"b"*40}
 with TestClient(app,base_url=base) as c:
@@ -392,9 +359,9 @@ with TestClient(app,base_url=base) as c:
     old=c.post('/worker/finish',headers=headers,json={'worker':'w','id':t['id'],'lease':t['lease'],'status':'failed','pause':True})
     assert old.status_code==200 and store.web_snapshot()['status']['health_fence']
     assert resume().status_code==400 and store.settings()['paused']
-    assert c.get('/manage',follow_redirects=False).status_code==(404 if SETUP else 200)
+    assert c.get('/manage',follow_redirects=False).status_code==200
 """
-        for mode,base_url in (("setup","http://203.0.113.10:8765"),("https","https://fixture.invalid:443")):
+        for mode,base_url in (("https","https://fixture.invalid:443"),("https","https://fixture.invalid:8443")):
             with self.subTest(mode=mode),tempfile.TemporaryDirectory() as d:
                 env=dict(os.environ,HUB_MODE=mode,HUB_BASE_URL=base_url,ALLOW_HTTP_DEV="0",ADMIN_PASSWORD="a"*24,WORKER_TOKEN="b"*40,HUB_DB=d+"/hub.sqlite3",PYTHONDONTWRITEBYTECODE="1")
                 r=subprocess.run([sys.executable,"-c",script],cwd=ROOT,env=env,capture_output=True,text=True,timeout=30)
@@ -415,12 +382,12 @@ echo "$*" >> docker.log
 if [ "$4" = worker ]; then echo local-worker; fi
 if [ "$4" = hub ]; then exit "${CHECK_EXIT:-0}"; fi
 """)
-            env=dict(os.environ,PATH=str(binary)+":"+os.environ["PATH"],INSTALL_DIR=str(home),HUB_BASE_URL="http://203.0.113.10:18888",ENABLE_CADDY="0")
+            env=dict(os.environ,PATH=str(binary)+":"+os.environ["PATH"],INSTALL_DIR=str(home),HUB_BASE_URL="https://fixture.invalid",HUB_PORT="18888")
             env.pop("CODEBUDDY_VERSION",None)
             def invoke(flag,url):
                 return subprocess.run(["bash",str(ROOT/"install.sh"),flag],cwd=home,env=dict(env,HUB_BASE_URL=url),capture_output=True,text=True,timeout=15)
             def values():return dict(x.split("=",1) for x in (home/".env").read_text().splitlines() if "=" in x)
-            r=invoke("--setup","http://127.0.0.1:18888")
+            r=invoke("--https","https://hub.example.com")
             self.assertEqual(r.returncode,0,r.stderr)
             self.assertEqual(values()["HUB_BIND"],"127.0.0.1")
             from hub import VERSION
@@ -435,21 +402,79 @@ if [ "$4" = hub ]; then exit "${CHECK_EXIT:-0}"; fi
             before=(home/".env").read_bytes()
             (home/"data/worker/session").write_text("login")
             (home/"data/hub/db").write_text("tasks")
-            for flag,url in (("--setup","http://203.0.113.10:18888"),("--https","https://hub.example.com")):
-                r=invoke(flag,url)
-                self.assertNotEqual(r.returncode,0)
-                self.assertIn("missing database",r.stderr)
-                self.assertEqual((home/".env").read_bytes(),before)
+            r=invoke("--https","https://hub.example.com")
+            self.assertNotEqual(r.returncode,0)
+            self.assertIn("missing database",r.stderr)
+            self.assertEqual((home/".env").read_bytes(),before)
             self.assertEqual((home/"data/worker/session").read_text(),"login")
             self.assertEqual((home/"data/hub/db").read_text(),"tasks")
-            # Separately prove initial public-IP binding on a fresh fixture;
-            # never use a missing DB as a substitute for a legitimate upgrade.
+            # Fresh public HTTP is intentionally unsupported, before any
+            # configuration or data is created.
             shutil.rmtree(home/"data");(home/".env").unlink()
-            r=invoke("--setup","http://203.0.113.10:18888")
-            self.assertEqual(r.returncode,0,r.stderr)
-            self.assertEqual(values()["HUB_BIND"],"0.0.0.0")
-            self.assertEqual(values()["HUB_PORT"],"18888")
-            self.assertEqual(values()["HUB_MODE"],"setup")
+            for flag in ("--setup","--https"):
+                r=invoke(flag,"http://203.0.113.10:18888")
+                self.assertNotEqual(r.returncode,0,r.stderr)
+                self.assertFalse((home/".env").exists())
+                self.assertFalse((home/"data").exists())
+
+    def test_legacy_proxy_and_http_migration_fail_before_freeze(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=pathlib.Path(d);home=root/'install';home.mkdir()
+            shutil.copytree(ROOT/'hub',home/'hub',ignore=shutil.ignore_patterns('__pycache__'))
+            (home/'worker').mkdir();(home/'worker/runner.py').touch();(home/'compose.yaml').touch()
+            init_install_checkout(home)
+            (home/'data/hub').mkdir(parents=True)
+            db=home/'data/hub/hub.sqlite3';s=Store(db)
+            history=s.submit('history','fixture')['id']
+            before=b'HUB_MODE=https\nHUB_BASE_URL=https://fixture.invalid\nHUB_PORT=8765\nHUB_BIND=127.0.0.1\nCODEBUDDY_VERSION=2.192.0\nADMIN_PASSWORD=fixture-password\nWORKER_TOKEN=fixture-token\n'
+            cfg=home/'.env';cfg.write_bytes(before);cfg.chmod(0o600)
+            binpath=root/'bin';binpath.mkdir();docker=binpath/'docker'
+            docker.write_text("""#!/bin/sh
+echo "$*" >> "$CALLS"
+if [ "$1" = ps ] && [ "${OLD_PROXY:-0}" = 1 ]; then echo aaaaaaaaaaaa
+elif [ "$1" = inspect ] && [ "$3" = '{{json .Config.Labels}}' ]; then
+  SERVICE=caddy; [ "$4" != bbbbbbbbbbbb ] || SERVICE=hub
+  printf '{"com.docker.compose.project":"b2k-agent-hub","com.docker.compose.project.working_dir":"%s","com.docker.compose.service":"%s"}' "${LABEL_ROOT:-$TEST_ROOT}" "$SERVICE"
+elif [ "$1" = inspect ] && [ "$3" = '{{.State.Status}}' ]; then echo "${OLD_STATE:-running}"
+elif [ "$2" = ps ] && [ "$5" = hub ]; then echo bbbbbbbbbbbb
+fi
+exit 0
+""")
+            docker.chmod(0o755);calls=root/'calls'
+            env=dict(os.environ,PATH=str(binpath)+':'+os.environ['PATH'],CALLS=str(calls),TEST_ROOT=str(home),INSTALL_DIR=str(home))
+            for k in ('HUB_BASE_URL','HUB_PORT','ENABLE_CADDY','CODEBUDDY_VERSION','COMPOSE_PROJECT_NAME'):env.pop(k,None)
+            def run(*args,**extra):
+                calls.write_text('')
+                r=subprocess.run(['bash',str(ROOT/'install.sh'),*args],cwd=home,env=dict(env,**extra),capture_output=True,text=True,timeout=15)
+                self.assertNotEqual(r.returncode,0,r.stdout+r.stderr)
+                self.assertFalse((home/'.agent-hub-backup.auto').exists())
+                self.assertNotIn('compose stop',calls.read_text());self.assertNotIn('compose build',calls.read_text())
+                self.assertEqual(s.get(history)['status'],'queued')
+                return r
+            args=('--upgrade-auto','--confirm-ingress-blocked')
+            for state in ('running','paused','restarting'):
+                r=run(*args,'--confirm-external-https',OLD_PROXY='1',OLD_STATE=state)
+                self.assertIn('not stopped',r.stderr)
+            r=run(*args,OLD_PROXY='1',OLD_STATE='exited')
+            self.assertIn('--confirm-external-https',r.stderr)
+            r=run(*args,'--confirm-external-https',OLD_PROXY='1',OLD_STATE='exited',LABEL_ROOT='/unrelated')
+            self.assertIn('identity is uncertain',r.stderr)
+            # Mock stops after ingress validation at real mounted-volume check;
+            # no Caddy start/stop/remove command is ever called.
+            r=run(*args,'--confirm-external-https',OLD_PROXY='1',OLD_STATE='exited')
+            self.assertIn('volume mounts differ',r.stderr)
+            self.assertEqual(cfg.read_bytes(),before)
+            cfg.write_bytes(before.replace(b'HUB_MODE=https',b'HUB_MODE=setup').replace(b'https://fixture.invalid',b'http://192.0.2.10:8765').replace(b'HUB_BIND=127.0.0.1',b'HUB_BIND=0.0.0.0'))
+            legacy=cfg.read_bytes()
+            r=run(*args)
+            self.assertIn('HUB_BASE_URL=https://',r.stderr)
+            self.assertEqual(cfg.read_bytes(),legacy)
+            # Manual maintenance cannot supersede an existing automatic marker.
+            marker=home/'.agent-hub-backup.auto';marker.write_text('old marker')
+            r=subprocess.run(['bash',str(ROOT/'install.sh'),'--recover','--confirm-ingress-blocked','--confirm-external-credentials'],cwd=home,env=dict(env,HUB_BASE_URL='https://fixture.invalid'),capture_output=True,text=True,timeout=15)
+            self.assertNotEqual(r.returncode,0)
+            self.assertIn('Existing automatic upgrade marker',r.stderr)
+            self.assertEqual(marker.read_text(),'old marker');self.assertEqual(cfg.read_bytes(),legacy)
 
     def test_fresh_build_failure_resumes_only_exact_private_empty_install(self):
         import hashlib
@@ -530,6 +555,17 @@ exit 0
             new=dict(line.split('=',1) for line in (home/'.env').read_text().splitlines())
             self.assertEqual(new['HUB_PORT'],'18889');self.assertEqual(new['HUB_BASE_URL'],'https://example.invalid')
             self.assertEqual(new['ADMIN_PASSWORD'],'fixture-password');self.assertEqual(new['WORKER_TOKEN'],'fixture-token')
+            (home/'.env').write_text(before.decode().replace('HUB_MODE=https','HUB_MODE=setup').replace('https://example.invalid','http://192.0.2.10:8765').replace('HUB_BIND=127.0.0.1','HUB_BIND=0.0.0.0'))
+            prior=(home/'.env').read_bytes()
+            oldshell=shell.replace('OLD_MODE=https;OLD_URL=https://example.invalid:443','OLD_MODE=setup;OLD_URL=http://192.0.2.10:8765')
+            rejected=subprocess.run(['bash','-c',oldshell],cwd=home,env=env,capture_output=True,text=True,timeout=15)
+            self.assertNotEqual(rejected.returncode,0);self.assertEqual((home/'.env').read_bytes(),prior)
+            migrated=subprocess.run(['bash','-c',oldshell],cwd=home,env=dict(env,HUB_BASE_URL='https://new.invalid:8443'),capture_output=True,text=True,timeout=15)
+            self.assertEqual(migrated.returncode,0,migrated.stderr)
+            cfg=dict(line.split('=',1) for line in (home/'.env').read_text().splitlines())
+            self.assertEqual((cfg['HUB_MODE'],cfg['HUB_BIND'],cfg['HUB_BASE_URL']),('https','127.0.0.1','https://new.invalid:8443'))
+            self.assertNotEqual(cfg['ADMIN_PASSWORD'],'fixture-password');self.assertEqual(cfg['WORKER_TOKEN'],'fixture-token')
+
 
 
 
@@ -647,7 +683,7 @@ class ReleaseTests(unittest.TestCase):
 
     def api(self):
         self.enterContext(patch.object(server, "store", self.s))
-        client = TestClient(server.app, base_url="http://localhost:8080")
+        client = TestClient(server.app, base_url="https://localhost:8080")
         self.addCleanup(client.close)
         def request(action, body):
             r = client.post("/worker/" + action, headers={**H, "Content-Type":"application/json"},
@@ -748,7 +784,7 @@ class ReleaseTests(unittest.TestCase):
         # The shared FastMCP lifespan is exercised once by the OAuth suite.
         # This private HTTP route only needs the ASGI request, not a second lifespan.
         self.enterContext(patch.object(server, "store", self.s))
-        client = TestClient(server.app, base_url="http://localhost:8080")
+        client = TestClient(server.app, base_url="https://localhost:8080")
         self.addCleanup(client.close)
         response = client.post("/worker/claim", headers=H, json={"worker":"test","worker_version":VERSION})
         self.assertEqual(response.status_code, 200)

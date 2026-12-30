@@ -652,8 +652,8 @@ fi
         chown=binpath/'chown';chown.write_text('#!/bin/sh\nexit 0\n');chown.chmod(0o755)
         calls=self.temp/'install-calls'
         env=dict(os.environ,PATH=str(binpath)+':'+os.environ['PATH'],CALLS=str(calls),INSTALL_DIR=str(home),
-                 HUB_BASE_URL='http://127.0.0.1:18888',ENABLE_CADDY='0',HUB_IMAGE_ID='untrusted-claim',WORKER_IMAGE_ID='untrusted-claim')
-        result=subprocess.run(['bash',str(ROOT/'install.sh'),'--setup'],cwd=home,env=env,capture_output=True,text=True,timeout=15)
+                 HUB_BASE_URL='https://fixture.invalid',HUB_PORT='18888',HUB_IMAGE_ID='untrusted-claim',WORKER_IMAGE_ID='untrusted-claim')
+        result=subprocess.run(['bash',str(ROOT/'install.sh'),'--https'],cwd=home,env=env,capture_output=True,text=True,timeout=15)
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         cfg=dict(line.split('=',1) for line in (home/'.env').read_text().splitlines())
         self.assertEqual(cfg['HUB_IMAGE_ID'],'sha256:'+63*'0'+'1')
@@ -663,7 +663,7 @@ fi
         # Existing DB cannot be silently rebuilt via ordinary installer.
         (home/'data/hub/hub.sqlite3').touch()
         before=(home/'.env').read_bytes();calls.write_text('')
-        result=subprocess.run(['bash',str(ROOT/'install.sh'),'--setup'],cwd=home,env=env,capture_output=True,text=True,timeout=15)
+        result=subprocess.run(['bash',str(ROOT/'install.sh'),'--https'],cwd=home,env=env,capture_output=True,text=True,timeout=15)
         self.assertNotEqual(result.returncode,0);self.assertEqual((home/'.env').read_bytes(),before)
         self.assertNotIn('compose build',calls.read_text())
 
@@ -716,7 +716,7 @@ fi
         # The archive's configuration is the OLD source, not the new target.
         cfg=dict(mode='https',url='https://target.invalid',port='18766',bind='127.0.0.1',tls='1',cli='2.192.0')
         marker_path=self.root/'.agent-hub-backup.auto'
-        marker=dict(nonce=EPOCH,tree='d'*64,release=VERSION,caddy='',config=cfg)
+        marker=dict(nonce=EPOCH,tree='d'*64,release=VERSION,caddy='caddy',config=cfg)
         images={'hub':'sha256:'+'a'*64,'worker':'sha256:'+'1'*64}
         runtime={'HUB_MODE':cfg['mode'],'HUB_BASE_URL':cfg['url'],'HUB_PORT':cfg['port'],
                  'HUB_BIND':cfg['bind'],'CODEBUDDY_VERSION':cfg['cli'],'HUB_IMAGE_ID':images['hub'],'WORKER_IMAGE_ID':images['worker']}
@@ -782,7 +782,7 @@ fi
         with self.assertRaises(ValueError):prove()
         with sqlite3.connect(self.db) as c:c.execute("UPDATE mgmt_meta SET restore_epoch=?",(restore_epoch,))
         # Old evidence in place; new explicit options are separately persisted.
-        replacement={**marker,'nonce':'c'*32,'tree':'1'*64,'config':{**cfg,'port':'18888','tls':'0'}}
+        replacement={**marker,'nonce':'c'*32,'tree':'1'*64,'caddy':'','config':{**cfg,'port':'18888','tls':'0'}}
         publish_auto_marker(marker_path,replacement,previous=marker)
         self.assertEqual(read_auto_marker(marker_path),replacement)
         self.assertEqual(marker_path.stat().st_nlink,1)

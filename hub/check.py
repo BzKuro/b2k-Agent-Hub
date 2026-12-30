@@ -89,7 +89,7 @@ def check(release, expected_cli, worker_host, auto_proof=None, hub_image=None, w
                 state=db.execute('SELECT mode,epoch FROM mgmt_admission WHERE id=1').fetchone()
                 if state and state[0]=='open':
                     # A prior exact release may have succeeded immediately
-                    # before Caddy start or marker cleanup failed. Do not
+                    # before ingress or marker cleanup failed. Do not
                     # freeze, rebuild, reopen or reapply recovery on retry.
                     if completion_receipt(db,b)!={'hub':hub_image,'worker':worker_image,'cli':actual}:
                         raise ValueError("Automatic completion receipt does not match current images")

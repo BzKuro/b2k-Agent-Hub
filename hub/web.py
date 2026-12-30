@@ -36,16 +36,16 @@ def task_credits(value):
     recorded=usage(value)
     if "credits" not in recorded:return "未知"
     return credit_text(recorded["credits"])+("（部分）" if recorded["credit_status"]=="partial" else "")
-def page(title,body,nav=True,httpcode=200,setup=False,active=None):
+def page(title,body,nav=True,httpcode=200,active=None):
     # Keep strict-origin and CSP; fixed enhancement script has one fresh nonce.
     links=[("/","任务","任务"),("/executors","执行器","执行器")]
-    if not setup:links += [("/projects","项目","项目"),("/manage","管理","管理")]
+    links += [("/projects","项目","项目"),("/manage","管理","管理")]
     links += [("/settings","设置","设置"),("/connect","接入","连接")]
     logo='<svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3.5" y="8" rx="2" width="10" height="16"/><rect x="19" y="5" rx="2" width="9.5" height="9"/><rect x="19" y="18" rx="2" width="9.5" height="9"/><path d="M13.5 16h3v-6.5H19M16.5 16v6.5H19"/></svg>'
     header='<header class="top"><div class="top-inner"><div class="brand">'+logo+'B2K Agent Hub</div>'+('<nav class="nav" aria-label="主导航">'+''.join('<a href="'+path+'"'+(' aria-current="page"' if (active or title)==key else '')+'>'+label+'</a>' for path,label,key in links)+'</nav><span class="console-version">v'+VERSION+'</span>' if nav else '')+'</div></header>'
     nonce=secrets.token_urlsafe(24) if nav else None
     csp="default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"+("; script-src 'nonce-"+nonce+"'" if nonce else "")
-    return HTMLResponse('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+e(title)+' · B2K Agent Hub</title><style>'+CSS+'</style></head><body class="'+('console' if nav else 'auth')+'">'+header+'<main>'+('<div class="error">临时 HTTP 测试模式：仅用于 WorkBuddy 测试，不要输入项目令牌或敏感数据。MCP 未启用。</div>' if setup else '')+body+'<footer class="footer"><span>Agent Hub v'+VERSION+'</span></footer></main>'+('<script nonce="'+nonce+'">'+UI_SCRIPT+'</script>' if nonce else '')+'</body></html>',httpcode,headers={"Cache-Control":"no-store","X-Content-Type-Options":"nosniff","X-Frame-Options":"DENY","Content-Security-Policy":csp,"Referrer-Policy":"strict-origin"})
+    return HTMLResponse('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+e(title)+' · B2K Agent Hub</title><style>'+CSS+'</style></head><body class="'+('console' if nav else 'auth')+'">'+header+'<main>'+body+'<footer class="footer"><span>Agent Hub v'+VERSION+'</span></footer></main>'+('<script nonce="'+nonce+'">'+UI_SCRIPT+'</script>' if nonce else '')+'</body></html>',httpcode,headers={"Cache-Control":"no-store","X-Content-Type-Options":"nosniff","X-Frame-Options":"DENY","Content-Security-Policy":csp,"Referrer-Policy":"strict-origin"})
 def approval_complete(redirect):
     # A form POST must NOT redirect cross-origin: some browsers apply form-action
     # to redirect targets, blocking the valid OAuth callback after consuming the
@@ -81,20 +81,31 @@ def area(name,label,value="",required=False,error=None):
     return '<label class="field'+(' has-error' if msg else '')+'">'+e(label)+'<textarea name="'+e(name)+'" '+('required' if required else '')+(' data-byte-limit="'+str(BYTE_LIMITS[name])+'"' if name in BYTE_LIMITS else ' maxlength="'+str(FIELD_LIMITS[name])+'"' if name in FIELD_LIMITS else '')+(' aria-invalid="true"' if msg else '')+'>'+e(value)+'</textarea>'+('<span class="row-label" data-byte-count>UTF-8 最多 '+str(BYTE_LIMITS[name])+' 字节</span>' if name in BYTE_LIMITS else '')+msg+'</label>'
 def select(name,label,choices,value="",error=None,required=False):
     msg=error_for(name,error);return '<label class="field'+(' has-error' if msg else '')+'">'+e(label)+'<select name="'+e(name)+'"'+(' required' if required else '')+(' aria-invalid="true"' if msg else '')+'>'+''.join('<option value="'+e(v)+'" '+('selected' if str(v)==str(value) else '')+'>'+e(t)+'</option>' for v,t in choices)+'</select>'+msg+'</label>'
-def exec_fields(st,current=None,inherit=True,include_model=True,allow_project=True,error=None):
+def exec_fields(st,current=None,inherit=True,include_model=True,error=None):
     current=current or {}
     def val(k):return current.get(k,"" if inherit else st[k])
     models=[(m["id"],m["name"]+" · "+m["id"]) for m in st["catalog"] if not st["model_policy"] or m["id"] in st["enabled_models"]]
     old=val("model")
     if old and old not in [i[0] for i in models]:models.append((old,old+"（当前不可用）"))
     model=select("model","模型",[("","继承默认" if inherit else "CLI 默认")]+models,old,error) if include_model else ""
-    context_choices=([("","继承默认")] if inherit else [])+([("project","精简项目上下文")] if allow_project else [])+[("independent","独立任务")]
-    # A legacy setup-mode value remains preserved until the owner intentionally changes it.
-    if val("context_mode") not in [v for v,_ in context_choices] and (allow_project or (not inherit and val("context_mode")==st.get("context_mode")=="project")):
+    context_choices=([("","继承默认")] if inherit else [])+[("project","精简项目上下文"),("independent","独立任务")]
+    if val("context_mode") not in [v for v,_ in context_choices]:
         context_choices.append((val("context_mode"),"当前设置（保留值）"))
-    return '<div class="options">'+model+field("context_window","上下文窗口（auto / default / 64k / max）",val("context_window"),error=error)+field("max_turns","最大回合数",val("max_turns"),"number",error=error)+select("effort","推理强度",[("","继承 / CLI 默认")]+[(x,x) for x in EFFORTS],val("effort"),error)+select("context_mode","上下文来源",context_choices,val("context_mode"),error)+'</div>'
+    efforts=([("","继承默认"),("cli-default","CLI 默认")] if inherit else [("","CLI 默认")])+[(x,x) for x in EFFORTS]
+    effort=val("effort")
+    # Saved options use the existing wire semantics: absent key inherits;
+    # a present empty value explicitly omits the CLI effort switch.
+    # Submitted Web forms distinguish these using a Web-only choice.
+    if inherit and not isinstance(current,FormData) and "effort" in current and effort=="":effort="cli-default"
+    return '<div class="options">'+model+field("context_window","上下文窗口（auto / default / 64k / max）",val("context_window"),error=error)+field("max_turns","最大回合数",val("max_turns"),"number",error=error)+select("effort","推理强度",efforts,effort,error)+select("context_mode","上下文来源",context_choices,val("context_mode"),error)+'</div>'
 def read_exec(f):
-    return {k:(int(f[k]) if k=="max_turns" else str(f[k])) for k in ("model","context_window","max_turns","effort","context_mode") if f.get(k) not in ("",None)}
+    result={k:(int(f[k]) if k=="max_turns" else str(f[k])) for k in ("model","context_window","max_turns","effort","context_mode") if f.get(k) not in ("",None)}
+    if result.get("effort")=="cli-default":result["effort"]=""
+    return result
+def web_instruction(value):
+    # HTML textarea submits CRLF regardless of its logical LF value. Apply
+    # the same logical byte limit and fingerprint only at the Web entry point.
+    return value.replace("\r\n","\n").replace("\r","\n")
 def scroll_table(headers,rows,empty="暂无记录",classes="wide-table",label="记录表"):
     return '<div class="scroll" tabindex="0" role="region" aria-label="'+e(label)+'"><table class="'+e(classes)+'"><thead><tr>'+''.join('<th>'+e(h)+'</th>' for h in headers)+'</tr></thead><tbody>'+(''.join(rows) or '<tr><td class="empty" colspan="'+str(len(headers))+'">'+e(empty)+'</td></tr>')+'</tbody></table></div>'
 def folded(label,body,opened=False):return '<details'+(' open' if opened else '')+'><summary>'+e(label)+'</summary>'+body+'</details>'
@@ -202,11 +213,11 @@ class _PasswordBudget:
             if len(self._attempts)>=10:return False
             self._attempts.append(stamp);return True
 
-def install_web(mcp,s,p,oauth,base,dev,setup=False,management=None):
-    def render(title,body,nav=True,httpcode=200,active=None):return page(title,body,nav,httpcode,setup,active)
+def install_web(mcp,s,p,oauth,base,management=None):
+    def render(title,body,nav=True,httpcode=200,active=None):return page(title,body,nav,httpcode,active)
     base=canonical_origin(base,allow_trailing_slash=True)
-    if base is None:raise ValueError("Invalid owner Web origin")
-    https_management=not setup and base.startswith("https://") and management is not None
+    if base is None or not base.startswith("https://"):raise ValueError("Invalid HTTPS owner Web origin")
+    https_management=management is not None
     def origin_ok(req,required=False):
         origins=req.headers.getlist("origin")
         # Preserve existing missing-Origin compatibility for ordinary forms;
@@ -272,7 +283,7 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False,management=None):
         if not equal(f.get("password"),oauth.password):return login_page("管理员密码不正确。",401,nxt)
         token=secrets.token_urlsafe(32)
         await asyncio.to_thread(s.auth_put,"admin",hash_key(token),{"csrf":secrets.token_urlsafe(32),"origin":base},now()+86400)
-        r=RedirectResponse(nxt,303);r.set_cookie("b2k_session",token,max_age=86400,httponly=True,secure=not dev,samesite="strict");return r
+        r=RedirectResponse(nxt,303);r.set_cookie("b2k_session",token,max_age=86400,httponly=True,secure=True,samesite="strict");return r
     @mcp.custom_route("/oauth/approve",methods=["GET","POST"])
     async def approve(req):
         request_id=req.query_params.get("request","")
@@ -319,16 +330,16 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False,management=None):
         return response
     def task_form(a,settings,choices,back,data=None,error=None):
         data=data or {};v=lambda k,d="":data.get(k,d)
-        modes=[("workspace","文件 / 工作区"),("text","文本")]+([] if setup else [("project","GitHub 项目")])
+        modes=[("workspace","文件 / 工作区"),("text","文本"),("project","GitHub 项目")]
         opts=[("","请选择项目")]+[(x["id"],x["name"]) for x in choices if x["enabled"]]
         if v("project_id") and v("project_id") not in [x[0] for x in opts]:opts.append((v("project_id"),"当前项目不可用"))
         content='<div class="stack">'+err_banner(error)+hidden("submit")+request_field(v("request_id"))+input_hidden("back",back)+field("title","任务名称",v("title"),required=True,error=error)+area("instruction","执行要求",v("instruction"),required=True,error=error)+select("mode","任务类型",modes,v("mode","workspace"),error)
-        if not setup:content+='<div data-project-wrap>'+select("project_id","关联项目",opts,v("project_id"),error)+'</div>'
-        content+=folded("执行参数",exec_fields(settings,data,allow_project=not setup,error=error),bool(error and err_info(error)[0] in ("model","effort","max_turns","context_window")))+'</div>'
+        content+='<div data-project-wrap>'+select("project_id","关联项目",opts,v("project_id"),error)+'</div>'
+        content+=folded("执行参数",exec_fields(settings,data,error=error),bool(error and err_info(error)[0] in ("model","effort","max_turns","context_window")))+'</div>'
         return form(a["csrf"],"/action",content,"提交任务",attrs='data-task-form')
     def new_task_page(req,a,data=None,error=None):
         params=back_params(data.get("back","/") if data else req.query_params.get("back","/"));back=list_url(params)
-        r=s.web_snapshot();choices=[] if setup else p.choices()
+        r=s.web_snapshot();choices=p.choices()
         notice='<div class="error">维护锁生效，暂不可提交任务。</div>' if r['status']['maintenance'] else ''
         return render("新建任务",heading("新建任务",link(back,"返回任务",True))+notice+panel("任务要求",task_form(a,r["settings"],choices,back,data,error)),True,400 if error else 200,active="任务")
     @mcp.custom_route("/task/new",methods=["GET"])
@@ -347,10 +358,10 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False,management=None):
         credits=snap.get("usage_credits_display")
         shown=credit_text(credits)+( "（部分）" if cc["partial"] or cc["unknown"] else "") if credits is not None else "未知"
         metrics='<div class="panel overview">'+''.join('<div class="metric"><span class="metric-label">'+e(k)+'</span><span class="metric-value num">'+e(v)+'</span></div>' for k,v in (("执行中",c.get("running",0)+c.get("publishing",0)),("排队中",c.get("queued",0)),("今日启动任务",str(r["today_started"])+" / "+str(settings["daily_limit"]))))+'<button class="metric metric-button" data-open-dialog="usage-dialog" type="button" aria-label="查看今日已报告积分详情"><span class="metric-label">今日已报告积分 <span class="metric-link">详情</span></span><span class="metric-value num">'+e(shown)+'</span></button></div>'
-        choices=[] if setup else p.choices();names={x['id']:x['name'] for x in choices}
+        choices=p.choices();names={x['id']:x['name'] for x in choices}
         raw=req.query_params;params=filter_params(raw);q=params['q'];filter_status=params['status'];pid=params['project'];offset=int(params['offset']);invalid=(bool(raw.get('status')) and not filter_status) or (bool(raw.get('project')) and (not pid or pid not in names))
-        if setup or pid not in names:params['project']=pid=''
-        current=list_url(params);newurl='/task/new?'+urlencode({'back':current});filters='<form class="toolbar" method="get" action="/"><div class="search"><input name="q" aria-label="搜索任务标题" placeholder="搜索任务标题" value="'+e(q)+'" maxlength="240"></div><select name="status" aria-label="任务状态">'+''.join('<option value="'+e(k)+'" '+('selected' if k==filter_status else '')+'>'+e(v)+'</option>' for k,v in [("","所有状态"),*LABEL.items()])+'</select>'+('' if setup else '<select name="project" aria-label="项目">'+''.join('<option value="'+e(k)+'" '+('selected' if k==pid else '')+'>'+e(v)+'</option>' for k,v in [("","所有项目"),*[(x['id'],x['name']) for x in choices]])+'</select>')+'<button type="submit" class="primary filter-submit">筛选</button>'+link('/',"重置",True,"quiet")+'</form>'
+        if pid not in names:params['project']=pid=''
+        current=list_url(params);newurl='/task/new?'+urlencode({'back':current});filters='<form class="toolbar" method="get" action="/"><div class="search"><input name="q" aria-label="搜索任务标题" placeholder="搜索任务标题" value="'+e(q)+'" maxlength="240"></div><select name="status" aria-label="任务状态">'+''.join('<option value="'+e(k)+'" '+('selected' if k==filter_status else '')+'>'+e(v)+'</option>' for k,v in [("","所有状态"),*LABEL.items()])+'</select>'+('<select name="project" aria-label="项目">'+''.join('<option value="'+e(k)+'" '+('selected' if k==pid else '')+'>'+e(v)+'</option>' for k,v in [("","所有项目"),*[(x['id'],x['name']) for x in choices]])+'</select>')+'<button type="submit" class="primary filter-submit">筛选</button>'+link('/',"重置",True,"quiet")+'</form>'
         results=s.list(51,filter_status or None,offset,pid or None,q or None);items=results[:50];next_page=len(results)>50
         rows=[]
         for x in items:
@@ -364,9 +375,9 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False,management=None):
         # The inline details remain available without JavaScript; the main action opens a dialog.
         usage_dialog='<dialog id="usage-dialog"><div class="dialog-head"><h2>今日积分详情</h2><button type="button" data-close-dialog>关闭</button></div><div class="dialog-body"><strong class="num">'+e(shown)+'</strong>'+usage_detail+'</div></dialog><noscript>'+folded('今日用量明细',usage_detail)+'</noscript>'
         reasons=snap.get('claim_blocked',[]);worker='<span class="status '+('ok' if r['workers'] else 'fail')+'">Worker '+('已连接' if r['workers'] else '离线')+'</span>'
-        block_labels={"maintenance":"维护锁生效，暂不可提交或领取任务。","health":("独立健康锁生效，请核对 Worker 故障。" if setup else "独立健康锁生效，请前往管理页核对故障。"),"paused":"队列已暂停。确认执行条件恢复后，在设置取消暂停并保存。","management":"管理操作进行中，任务领取已暂停。","catalog":"正在刷新模型目录。","daily_limit":"今日任务数已达上限。","concurrency":"执行并发已达上限。","worker_version":"全部近期 Worker 版本不匹配或尚未上报版本，请同时重建 Hub 与 Worker。"}
+        block_labels={"maintenance":"维护锁生效，暂不可提交或领取任务。","health":"独立健康锁生效，请前往管理页核对故障。","paused":"队列已暂停。确认执行条件恢复后，在设置取消暂停并保存。","management":"管理操作进行中，任务领取已暂停。","catalog":"正在刷新模型目录。","daily_limit":"今日任务数已达上限。","concurrency":"执行并发已达上限。","worker_version":"全部近期 Worker 版本不匹配或尚未上报版本，请同时重建 Hub 与 Worker。","storage_reserve":"Hub 控制预留未就绪，已停止领取；请核对存储状态。","storage_space":"Hub 磁盘或 inode 可用空间不足，已停止领取。","storage_wal":"Hub SQLite WAL 达到保护上限，已停止领取。","storage_unknown":"Hub 无法核验存储可用性，请检查存储后再执行任务。"}
         # All are actual current conditions, not a guarantee that the Worker has a valid CLI/model.
-        alerts=''.join('<div class="'+('error' if v in ('maintenance','health') else 'notice-inline')+'">'+e(block_labels.get(v,v))+'</div>' for v in reasons)
+        alerts=''.join('<div class="'+('error' if v in ('maintenance','health','storage_reserve','storage_space','storage_wal','storage_unknown') else 'notice-inline')+'">'+e(block_labels.get(v,v))+'</div>' for v in reasons)
         if r['workers'] and any(w['worker_version']!=VERSION for w in r['workers']) and 'worker_version' not in reasons:
             alerts+='<p class="notice-inline">部分 Worker 版本不匹配，请核对部署；当前有同版本 Worker。</p>'
         if invalid:alerts+='<p class="notice-inline">部分筛选条件已失效，已清除。</p>'
@@ -393,7 +404,7 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False,management=None):
             selected=set(data.getlist('artifacts')) if hasattr(data,'getlist') and data.get('do')=='follow' else {f['id'] for f in t['artifacts']} if t['mode']!='project' else set()
             checks=''.join('<label class="check-label"><input type="checkbox" name="artifacts" value="'+e(f['id'])+'" '+('checked' if f['id'] in selected else '')+'> '+e(f['name'])+'</label>' for f in t['artifacts'])
             actions+=folded('续接任务（新会话 / 原草稿 PR）',form(a['csrf'],'/action',hidden('follow',t['id'])+carry+request_field(data.get('request_id'))+area('instruction','追加要求',data.get('instruction',''),True,error)+checks,'提交续接'),data.get('do')=='follow')
-        recorded=usage(t['usage']);project=next((x['name'] for x in p.choices() if x['id']==t['project_id']),'独立任务' if not t['project_id'] else '原项目') if not setup else '独立任务';duration=(t['finished']-t['started']) if t['finished'] and t['started'] and t['finished']>=t['started'] else None
+        recorded=usage(t['usage']);project=next((x['name'] for x in p.choices() if x['id']==t['project_id']),'独立任务' if not t['project_id'] else '原项目');duration=(t['finished']-t['started']) if t['finished'] and t['started'] and t['finished']>=t['started'] else None
         meta='<div class="task-meta">'+''.join('<div><span>'+e(k)+'</span><strong>'+e(v)+'</strong></div>' for k,v in (("项目",project),("请求模型",t['options'].get('model') or 'CLI 默认'),("已报告积分",task_credits(recorded)),("来源",{'web':'网页','chatgpt':'ChatGPT'}.get(t['origin'],t['origin'])),("开始时间",dt(t['started'])),("执行耗时",str(duration)+' 秒' if duration is not None else '—')))+'</div>'
         result='<p>创建时间 '+dt(t['created'])+' · 已报告积分 '+e(task_credits(recorded))+'</p>'+('<div class="error">'+e(t['error'])+'</div>' if t['error'] else '')+'<div class="task-result">'+e(t['summary'] or '暂无结果')+'</div>'
         if t['pr_url'].startswith('https://github.com/'):result+=link(t['pr_url'],'打开 GitHub 草稿 PR',True)
@@ -437,7 +448,6 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False,management=None):
     def projects(req):
         a=session(req)
         if not a:return login_redirect(req)
-        if setup:return Response('HTTPS project access required',404)
         target=req.query_params.get('edit','');adding=req.query_params.get('new')=='1'
         if target or adding:return project_editor(a,target)
         rows=[]
@@ -490,7 +500,7 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False,management=None):
         st=s.settings();data=data or {};v=lambda k:data.get(k,st[k]);paused=('paused' in data) if data else st['paused']
         if data and data.get('initial_paused') in ('0','1') and paused==(data['initial_paused']=='1'):
             paused=st['paused']  # unchanged draft follows the latest operator pause
-        fields='<div class="stack">'+err_banner(error)+hidden('settings')+input_hidden('initial_paused',int(st['paused']))+request_field(data.get('request_id'))+'<div class="options">'+''.join(field(k,l,v(k),'number',True,error=error) for k,l in [('concurrency','并发上限（1–4）'),('daily_limit','每日任务数上限'),('timeout','单任务超时（秒）'),('log_retention_days','日志保留天数')])+'</div><h3>执行参数</h3>'+exec_fields(st,data or st,inherit=False,include_model=False,allow_project=not setup,error=error)+'<label class="check-label"><input type="checkbox" name="paused" '+('checked' if paused else '')+'> 暂停领取新任务</label></div>'
+        fields='<div class="stack">'+err_banner(error)+hidden('settings')+input_hidden('initial_paused',int(st['paused']))+request_field(data.get('request_id'))+'<div class="options">'+''.join(field(k,l,v(k),'number',True,error=error) for k,l in [('concurrency','并发上限（1–4）'),('daily_limit','每日任务数上限'),('timeout','单任务超时（秒）'),('log_retention_days','日志保留天数')])+'</div><h3>执行参数</h3>'+exec_fields(st,data or st,inherit=False,include_model=False,error=error)+'<label class="check-label"><input type="checkbox" name="paused" '+('checked' if paused else '')+'> 暂停领取新任务</label></div>'
         storage=s.storage_status();stats=''.join('<div><dt>'+e({'input':'输入文件','output':'成果文件'}.get(k,k))+'</dt><dd>'+str(v['count'])+' 个 · '+e(bytes_text(v['bytes']))+'</dd></div>' for k,v in storage['files'].items());storage_line=panel('存储','<dl class="details-list"><div><dt>SQLite（数据库及 WAL）</dt><dd>'+e(bytes_text(storage['db_bytes']))+'</dd></div>'+stats+'</dl>'+folded('精确字节数','<p>SQLite（数据库及 WAL）：'+str(storage['db_bytes'])+' B</p>'+''.join('<p>'+e(k)+'：'+str(v['bytes'])+' B</p>' for k,v in storage['files'].items()))+'<p class="muted">附件、历史事件和未解决结果不随日志自动删除；请定期备份。</p>')
         return render('设置',heading('运行设置')+(pending_config('settings') if https_management else '')+panel('运行参数',form(a['csrf'],'/action',fields,'保存设置'))+storage_line+panel('会话',form(a['csrf'],'/action',hidden('logout'),'退出登录','')),True,400 if error else 200)
     @mcp.custom_route('/settings',methods=['GET'])
@@ -504,7 +514,6 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False,management=None):
     def connect(req):
         a=session(req)
         if not a:return login_redirect(req)
-        if setup:return render('连接',heading('MCP 接入')+panel('暂未启用','<p>准备好 HTTPS 域名并关闭外部及本机入站入口后，在安装目录执行：</p><pre>HUB_BASE_URL=https://你的域名 bash install.sh --upgrade-auto --confirm-ingress-blocked --https</pre><p>任务和 WorkBuddy 登录目录保留；管理员密码将重新生成。</p>'))
         clients=[]
         for x in s.clients():
             clients.append('<tr><td><strong>'+e(x['name'])+'</strong>'+folded('客户端 ID','<code>'+e(x['id'])+'</code>')+'</td><td data-label="有效刷新令牌"><span class="status '+('ok' if x['active'] else '')+'">'+(str(x['active'])+' 个有效令牌' if x['active'] else '无有效刷新令牌')+'</span></td><td>'+link('/connect/revoke?client='+quote(x['id']),'撤销连接授权',True,'danger')+'</td></tr>')
@@ -514,7 +523,6 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False,management=None):
     def connect_revoke(req):
         a=session(req)
         if not a:return login_redirect(req)
-        if setup:return Response('HTTPS required',404)
         x=next((x for x in s.clients() if x['id']==req.query_params.get('client')),None)
         if not x:return render('连接',heading('客户端不存在',link('/connect','返回接入',True)),True,404)
         return render('连接',heading('撤销连接授权',link('/connect','取消',True))+panel('确认撤销','<p>客户端：<strong>'+e(x['name'])+'</strong></p><p>撤销该客户端的连接权限，需重新连接；不会取消已提交任务。</p>'+folded('客户端 ID','<code>'+e(x['id'])+'</code>')+form(a['csrf'],'/action',hidden('revoke_client',x['id']),'确认撤销','danger')))
@@ -713,10 +721,8 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False,management=None):
     def apply_action(req,f):
         try:
             op=f.get("do")
-            if setup and (op in ("project","check_project") or (op=="submit" and (f.get("mode")=="project" or f.get("project_id")))):
-                raise ValueError("HTTPS mode required for GitHub projects")
             if op=="submit":
-                t=s.submit(f["title"],f["instruction"],f["mode"],"web",project_id=f.get("project_id") or None,execution=read_exec(f),request_id=f.get("request_id") or None)
+                t=s.submit(f["title"],web_instruction(f["instruction"]),f["mode"],"web",project_id=f.get("project_id") or None,execution=read_exec(f),request_id=f.get("request_id") or None)
                 return RedirectResponse(task_url(t["id"],back_params(f.get("back","/"))),303)
             if op=="catalog":
                 if https_management:management.owner_catalog_refresh(owner_key(req),f["csrf"])
@@ -734,7 +740,7 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False,management=None):
             if op=="retry":
                 t=s.retry(f["id"],request_id=f.get("request_id") or None);return RedirectResponse(task_url(t["id"],back_params(f.get("back","/"))),303)
             if op=="follow":
-                t=s.follow_up(f["id"],f["instruction"],"web",f.getlist("artifacts"),request_id=f.get("request_id") or None);return RedirectResponse(task_url(t["id"],back_params(f.get("back","/"))),303)
+                t=s.follow_up(f["id"],web_instruction(f["instruction"]),"web",f.getlist("artifacts"),request_id=f.get("request_id") or None);return RedirectResponse(task_url(t["id"],back_params(f.get("back","/"))),303)
             if op=="check_project":
                 p.check(f["id"]);return RedirectResponse("/projects",303)
             if op=="cancel":s.cancel(f["id"]);return RedirectResponse(task_url(f["id"],back_params(f.get("back","/"))),303)
@@ -754,7 +760,7 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False,management=None):
             if op=="project":
                 p.save(f["name"],f["repo"],f["branch"],f.get("token",""),f.get("rules",""),f.get("knowledge_bank",""),f.get("id") or None,read_exec(f), "enabled" in f)
                 return RedirectResponse("/projects",303)
-            if op=="revoke_client" and not setup:s.revoke_client(f["id"]);return RedirectResponse("/connect",303)
+            if op=="revoke_client":s.revoke_client(f["id"]);return RedirectResponse("/connect",303)
             if op=="logout":
                 s.auth_del("admin",hash_key(req.cookies.get("b2k_session","")))
                 r=RedirectResponse("/login",303);r.delete_cookie("b2k_session");return r
@@ -768,7 +774,7 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False,management=None):
             if op=="submit":return new_task_page(req,a,f,exc)
             if op=="models":return executors_page(req,a,f,exc)
             if op=="settings":return settings_page(a,f,exc)
-            if op=="project" and not setup:return project_editor(a,f.get("id",""),f,exc)
+            if op=="project":return project_editor(a,f.get("id",""),f,exc)
             if op in ("cancel","retry","follow","review") and AP.ID.fullmatch(str(f.get("id",""))):return task_detail_page(req,a,f["id"],f,exc)
             dest,label={"catalog":("/executors","返回执行器"),"test":("/executors","返回执行器"),"check_project":("/projects","返回项目"),"revoke_client":("/connect","返回接入"),"logout":("/settings","返回设置")}.get(op,("/","返回任务"))
             return render("操作失败",heading("操作未完成",link(dest,label,True))+err_banner(exc),True,400)

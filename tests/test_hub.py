@@ -55,7 +55,7 @@ class HubTest(unittest.TestCase):
         store.claim("offline")
         with store.db(True) as conn:
             conn.execute("UPDATE tasks SET lease_until=1 WHERE id=?",(lost["id"],))
-        with TestClient(app,base_url="http://localhost:8080") as c:
+        with TestClient(app,base_url="https://localhost:8080") as c:
             self.assertEqual(store.get(lost["id"])["status"],"interrupted")
             self.assertEqual(c.get("/healthz").status_code,200)
             self.assertEqual(c.post("/mcp",json={"jsonrpc":"2.0","id":1,"method":"tools/list"}).status_code,401)
@@ -66,12 +66,12 @@ class HubTest(unittest.TestCase):
             self.assertGreaterEqual(bad.status_code,400)
             reg=c.post("/register",json=body);self.assertIn(reg.status_code,(200,201),reg.text)
             cid=reg.json()["client_id"];verifier="v"*64;challenge=base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
-            res=c.get("/authorize",params={"client_id":cid,"redirect_uri":body["redirect_uris"][0],"response_type":"code","scope":"jobs offline_access","state":"xyz","code_challenge":challenge,"code_challenge_method":"S256","resource":"http://localhost:8080/mcp"},follow_redirects=False)
+            res=c.get("/authorize",params={"client_id":cid,"redirect_uri":body["redirect_uris"][0],"response_type":"code","scope":"jobs offline_access","state":"xyz","code_challenge":challenge,"code_challenge_method":"S256","resource":"https://localhost:8080/mcp"},follow_redirects=False)
             self.assertIn(res.status_code,(302,303,307),res.text)
             rid=parse_qs(urlsplit(res.headers["location"]).query)["request"][0]
             # Same-origin browser form POSTs retain Origin under strict-origin;
             # null or cross-origin requests must still fail closed.
-            origin={"Origin":"http://localhost:8080"}
+            origin={"Origin":"https://localhost:8080"}
             self.assertEqual(c.get("/login").headers["referrer-policy"],"strict-origin")
             self.assertEqual(c.get("/oauth/approve",params={"request":rid}).headers["referrer-policy"],"strict-origin")
             self.assertEqual(c.post("/oauth/approve",headers={"Origin":"null"},data={"request":rid,"password":"a"*24},follow_redirects=False).status_code,403)
@@ -228,7 +228,12 @@ class HubTest(unittest.TestCase):
                     self.assertIn('name="enabled_models" type="checkbox" value="'+item["id"]+'"',row)
             save_models={"csrf":csrf,"do":"models","enabled_models":"fake-fast","model":"fake-fast","model_policy":"on","context_window":"64k","effort":"low"}
             self.assertEqual(c.post("/action",headers=origin,data={**save_models,"csrf":"wrong"},follow_redirects=False).status_code,403)
-            self.assertEqual(c.post("/action",headers=origin,data=save_models,follow_redirects=False).status_code,303)
+            proposed=c.post("/action",headers=origin,data=save_models,follow_redirects=False)
+            self.assertEqual(proposed.status_code,303)
+            self.assertTrue(proposed.headers['location'].startswith('/manage/approve/'))
+            preview=c.get(proposed.headers['location']);self.assertEqual(preview.status_code,200)
+            approved={k:unescape(re.search(r'name="'+k+r'" value="([^"]+)"',preview.text)[1]) for k in ('proposal_id','expires','effect_digest','signature')}
+            self.assertEqual(c.post('/manage/action',headers=origin,data={**approved,'csrf':csrf,'do':'approve','password':'a'*24},follow_redirects=False).status_code,303)
             self.assertEqual((store.settings()["context_window"],store.settings()["effort"]),("64k","low"))
             rows=re.findall(r"<tr>.*?</tr>",c.get("/executors").text,re.S)
             for item in model_items:
@@ -298,7 +303,7 @@ class ClaimVersionTests(unittest.TestCase):
         d=tempfile.TemporaryDirectory();self.addCleanup(d.cleanup)
         self.s=Store(Path(d.name)/"db")
         self.enterContext(patch.object(server,"store",self.s))
-        self.client=TestClient(server.app,base_url="http://localhost:8080")
+        self.client=TestClient(server.app,base_url="https://localhost:8080")
         self.addCleanup(self.client.close)
 
     def call(self,action,body):
@@ -638,7 +643,7 @@ class WebFormTests(unittest.TestCase):
     def setUp(self):
         d=tempfile.TemporaryDirectory();self.addCleanup(d.cleanup)
         self.s=Store(Path(d.name)/"db")
-        self.base="http://localhost:8080";self.password="a"*24
+        self.base="https://localhost:8080";self.password="a"*24
         class Routes:
             routes=[]
             def custom_route(self,path,methods):
@@ -646,7 +651,7 @@ class WebFormTests(unittest.TestCase):
                     self.routes.append(Route(path,func,methods=methods));return func
                 return add
         routes=Routes()
-        install_web(routes,self.s,Projects(self.s),OAuth(self.s,self.base,self.password),self.base,True)
+        install_web(routes,self.s,Projects(self.s),OAuth(self.s,self.base,self.password),self.base)
         self.app=Starlette(routes=routes.routes)
         self.c=TestClient(self.app,base_url=self.base)
         self.addCleanup(self.c.close)
@@ -1051,17 +1056,28 @@ with TestClient(app,base_url=url) as c:
 
 
     def test_setup_default_http_port_and_preserved_execution_setting(self):
+        # The old public setup route is removed. A pre-existing context
+        # default survives the HTTPS migration; HTTP sessions do not.
         import subprocess
         script=r'''
-import re
+import re,os
 from starlette.testclient import TestClient
+from hub.store import Store,now
+from hub.auth import hash_key
+old=Store(os.environ["HUB_DB"])
+old.configure(context_mode="project")
+old.auth_put("admin",hash_key("old-http-session"),{"origin":"http://192.0.2.10","csrf":"fixture"},now()+3600)
 from hub.server import app,store
-url='http://192.0.2.10';origin={'Origin':url}
+url='https://owner-fixture.invalid';origin={'Origin':url}
 with TestClient(app,base_url=url) as c:
-    assert c.get('/healthz').json()['mode']=='setup'
-    assert c.post('/login',headers=origin,data={'password':'f'*24},follow_redirects=False).status_code==303
-    assert c.get('/task/new').status_code==200 and 'value="project"' not in c.get('/task/new').text
-    assert c.get('/manage',follow_redirects=False).status_code==404
+    assert c.get('/healthz').json()['mode']=='https'
+    c.cookies.set('b2k_session','old-http-session')
+    assert c.get('/settings',follow_redirects=False).status_code==303
+    c.cookies.clear()
+    signed=c.post('/login',headers=origin,data={'password':'f'*24},follow_redirects=False)
+    assert signed.status_code==303 and 'secure' in signed.headers['set-cookie'].lower()
+    assert c.get('/task/new').status_code==200 and 'value="project"' in c.get('/task/new').text
+    assert c.get('/manage',follow_redirects=False).status_code==200
     settings=c.get('/settings');assert settings.status_code==200,settings.text
     assert 'value="project" selected' in settings.text and store.settings()['context_mode']=='project'
     csrf=re.search(r'name="csrf" value="([^"]+)"',settings.text)[1]
@@ -1070,9 +1086,72 @@ with TestClient(app,base_url=url) as c:
     assert store.settings()['context_mode']=='project' and store.settings()['daily_limit']==11
 '''
         with tempfile.TemporaryDirectory() as d:
-            env={**os.environ,'HUB_DB':str(Path(d)/'owner-http.sqlite3'),'HUB_MODE':'setup','HUB_BASE_URL':'http://192.0.2.10:80','ADMIN_PASSWORD':'f'*24,'WORKER_TOKEN':'a'*40,'ALLOW_HTTP_DEV':'0','PYTHONDONTWRITEBYTECODE':'1'}
+            env={**os.environ,'HUB_DB':str(Path(d)/'owner-migrated.sqlite3'),'HUB_MODE':'https','HUB_BASE_URL':'https://owner-fixture.invalid:443','ADMIN_PASSWORD':'f'*24,'WORKER_TOKEN':'a'*40,'PYTHONDONTWRITEBYTECODE':'1'}
             p=subprocess.run([sys.executable,'-B','-c',script],cwd=Path(__file__).resolve().parents[1],env=env,capture_output=True,text=True,timeout=30)
             self.assertEqual(p.returncode,0,p.stdout+'\n'+p.stderr)
+
+    def test_actual_web_effort_states_multiline_and_storage_reason(self):
+        import subprocess
+        script=r'''
+import re,uuid
+from unittest.mock import patch
+from starlette.testclient import TestClient
+from hub.server import app,store,BASE
+from worker.runner import WorkBuddy
+from hub.control_space import LOW_BYTES
+store.catalog_request();j=store.catalog_claim('w','fixture','ready')
+store.catalog_finish('w',j['id'],j['lease'],[{'id':'high-model','efforts':['high']},{'id':'no-effort'}],'')
+store.configure(model='high-model',effort='high')
+origin={'Origin':BASE}
+with TestClient(app,base_url=BASE) as c:
+    assert c.post('/login',headers=origin,data={'password':'f'*24},follow_redirects=False).status_code==303
+    page=c.get('/task/new');csrf=re.search(r'name="csrf" value="([^"]+)"',page.text)[1]
+    assert 'value="" selected>继承默认' in page.text and 'value="cli-default" >CLI 默认' in page.text
+    def post(data):
+        return c.post('/action',headers=origin,data={'csrf':csrf,**data},follow_redirects=False)
+    def task(title,instruction='fixture',effort='',model='high-model',rid=None):
+        rid=rid or uuid.uuid4().hex
+        return post({'do':'submit','title':title,'instruction':instruction,'mode':'text','model':model,'effort':effort,'request_id':rid})
+    def read(r):
+        assert r.status_code==303,r.text
+        return store.web_task_detail(r.headers['location'].split('?')[0].rsplit('/',1)[1])
+    explicit=read(task('CLI default',effort='cli-default',model='no-effort'))
+    assert explicit['options']['effort']=='' and '--effort' not in WorkBuddy().command(explicit['options'],'fixture')
+    inherited=read(task('inherit'))
+    assert inherited['options']['effort']=='high' and '--effort' in WorkBuddy().command(inherited['options'],'fixture')
+    bad=task('unsupported',model='no-effort')
+    assert bad.status_code==400 and '推理强度' in bad.text
+    rid=uuid.uuid4().hex
+    bad=task('',effort='cli-default',model='no-effort',rid=rid)
+    assert bad.status_code==400 and 'value="cli-default" selected' in bad.text and rid in bad.text
+    p=post({'do':'project','name':'fixture','repo':'owner/repo','branch':'main','token':'example-token','model':'no-effort','effort':'cli-default','enabled':'on'})
+    assert p.status_code==303,p.text
+    from hub.server import projects
+    pid=projects.choices()[0]['id'];assert projects.web_get(pid)['options']['effort']==''
+    assert 'value="cli-default" selected' in c.get('/projects?edit='+pid).text
+    logical='文'*10660+'\n'+'😀'+'x'*15
+    assert len(logical.encode())==32000
+    rid=uuid.uuid4().hex
+    a=read(task('multiline',logical.replace('\n','\r\n'),rid=rid))
+    assert a['instruction']==logical
+    b=read(task('multiline',logical,rid=rid));assert a['id']==b['id']
+    bad=task('over',logical+'x',rid=rid+'x')
+    assert bad.status_code==400 and '32000' in bad.text
+    try:store.submit('MCP exact raw text',logical.replace('\n','\r\n'))
+    except ValueError:pass
+    else:raise AssertionError('MCP limit was widened')
+    with store.db(True) as db:db.execute("UPDATE tasks SET status='succeeded' WHERE id=?",(a['id'],))
+    continued=post({'do':'follow','id':a['id'],'instruction':logical.replace('\n','\r\n'),'request_id':uuid.uuid4().hex})
+    assert read(continued)['instruction']==logical
+    with patch.object(store.control,'pressure',return_value=(LOW_BYTES-1,100,0)):
+        index=c.get('/');assert index.status_code==200 and 'Hub 磁盘或 inode 可用空间不足' in index.text
+        assert 'Hub 未发现领取拦截' not in index.text
+'''
+        with tempfile.TemporaryDirectory() as d:
+            env={**os.environ,'HUB_DB':str(Path(d)/'owner-p2.sqlite3'),'HUB_MODE':'https','HUB_BASE_URL':'https://owner-fixture.invalid','ADMIN_PASSWORD':'f'*24,'WORKER_TOKEN':'a'*40,'PYTHONDONTWRITEBYTECODE':'1'}
+            p=subprocess.run([sys.executable,'-B','-c',script],cwd=Path(__file__).resolve().parents[1],env=env,capture_output=True,text=True,timeout=30)
+            self.assertEqual(p.returncode,0,p.stdout+'\n'+p.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

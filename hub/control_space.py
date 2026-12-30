@@ -132,12 +132,24 @@ class ControlSpace:
     def available(self):
         q=os.statvfs(self.root)
         return q.f_bavail*q.f_frsize, q.f_favail if q.f_files else 2**63-1
-    def guard(self,kind):
+    def pressure(self):
         free,inodes=self.available()
         wal=self.db.with_name(self.db.name+"-wal")
         try:walsize=wal.stat().st_size
         except FileNotFoundError:walsize=0
-        low=free<LOW_BYTES or inodes<64 or walsize>WAL_HIGH
+        return free,inodes,walsize
+    def _new_write_reason(self,free,inodes,walsize):
+        if not self.valid():return "storage_reserve"
+        if free<LOW_BYTES or inodes<64:return "storage_space"
+        if walsize>WAL_HIGH:return "storage_wal"
+        return ""
+    def claim_blocked_reason(self):
+        # Read-only observation: never release/re-arm reserve or acquire a
+        # database writer lock. An unreadable observation is not proof of space.
+        try:return self._new_write_reason(*self.pressure())
+        except (OSError,ValueError):return "storage_unknown"
+    def guard(self,kind):
+        free,inodes,walsize=self.pressure()
         if kind in ("stoploss_check","admin_reconcile_check"):return
         if kind in ("stoploss","admin_reconcile"):
             if free<LOW_BYTES or inodes<64:self.release(kind)
@@ -147,14 +159,14 @@ class ControlSpace:
         if kind=="delivery":
             # Ordinary large result, including PR reservation and finish,
             # may not use either control reserve. Transient 503 preserves outbox.
-            if not self.valid() or low:raise DeferredDelivery("Ordinary delivery deferred: control storage reserve or low space")
+            if self._new_write_reason(free,inodes,walsize):raise DeferredDelivery("Ordinary delivery deferred: control storage reserve or low space")
             return
         if kind in ("recovery_observe","sweep","heartbeat","maintenance"):
             # Small observation/heartbeat/cleanup never releases control
             # space, and avoids complete starvation when reserve was spent.
             if free>=SMALL_BYTES and inodes>=8 and walsize<=WAL_HIGH:return
             raise ValueError("Insufficient ordinary control free space")
-        if not self.valid() or low:raise ValueError("Control storage reserve or free-space limit; new writes stopped")
+        if self._new_write_reason(free,inodes,walsize):raise ValueError("Control storage reserve or free-space limit; new writes stopped")
     def status(self):
         try:free,inodes=self.available()
         except OSError:free=inodes=None

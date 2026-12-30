@@ -22,7 +22,7 @@ Hub (Python · FastMCP · SQLite)
 Worker (WorkBuddy Code CLI)
 ```
 
-仅需 Docker Compose，支持可选 Caddy HTTPS 及 Hindsight 项目知识库。无需 Redis 或 PostgreSQL。
+仅需 Docker Compose，使用现有 HTTPS 反向代理，支持 Hindsight 项目知识库。无需 Redis 或 PostgreSQL。
 
 ## 快速开始
 
@@ -36,7 +36,7 @@ cd b2k-Agent-Hub
 bash install.sh
 ```
 
-安装时选择临时 HTTP 测试模式或正式 HTTPS 模式。后者支持 MCP / OAuth；已有反向代理或需要内置 Caddy 的配置见[部署与运维](docs/operations.md)。后台管理员密码由安装器生成。
+安装时填写 HTTPS 域名，通过 1Panel / Nginx 等反向代理接入。Hub 后台端口仅绑定本机回环。反代、旧安装迁移及备份见[部署与运维](docs/operations.md)。管理员密码由安装器生成。
 
 在安装目录使用官方 CLI 登录 WorkBuddy：
 

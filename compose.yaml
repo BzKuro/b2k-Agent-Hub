@@ -5,7 +5,7 @@ services:
     restart: unless-stopped
     init: true
     environment:
-      HUB_BASE_URL: ${HUB_BASE_URL:?set origin}
+      HUB_BASE_URL: ${HUB_BASE_URL:?set public HTTPS origin}
       HUB_MODE: ${HUB_MODE:-https}
       HUB_IMAGE_ID: ${HUB_IMAGE_ID:-}
       WORKER_IMAGE_ID: ${WORKER_IMAGE_ID:-}
@@ -18,7 +18,7 @@ services:
     volumes:
       - ./data/hub:/data
     ports:
-      - "${HUB_BIND:-127.0.0.1}:${HUB_PORT:-8765}:8080"
+      - "127.0.0.1:${HUB_PORT:-8765}:8080"
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     read_only: true
@@ -63,17 +63,3 @@ services:
       - /work:size=${WORKSPACE_SIZE:-192m},mode=755
     mem_limit: ${WORKER_MEMORY:-896m}
     pids_limit: 256
-  caddy:
-    image: caddy:2-alpine
-    profiles: [tls]
-    restart: unless-stopped
-    ports:
-      - "80:80"
-      - "443:443"
-    environment:
-      HUB_BASE_URL: ${HUB_BASE_URL}
-    volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - ./data/caddy:/data
-      - ./data/caddy-config:/config
-    mem_limit: 128m

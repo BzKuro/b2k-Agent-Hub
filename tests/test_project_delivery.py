@@ -222,7 +222,7 @@ class ProjectCollection(unittest.TestCase):
 
     def deliver(self, script):
         box = Outbox(self.root / "outbox")
-        client = TestClient(server.app, base_url="http://localhost:8080")
+        client = TestClient(server.app, base_url="https://localhost:8080")
         self.addCleanup(client.close)
 
         def persist(result):
@@ -257,7 +257,7 @@ Path('../out/report.txt').write_bytes(b'report\x00\xff\r\n')
 
     def test_failed_project_preserves_private_changes_without_publication(self):
         box=Outbox(self.root/'outbox')
-        client=TestClient(server.app,base_url="http://localhost:8080")
+        client=TestClient(server.app,base_url="https://localhost:8080")
         self.addCleanup(client.close)
         def persist(result):
             box.save({**result,**{k:self.task[k] for k in ("id","lease","worker")}})
@@ -284,6 +284,42 @@ sys.exit(3)
         self.assertEqual(got['status'],'failed');self.assertFalse(got['pr_url'])
         self.assertEqual(self.projects.calls,[])
         self.assertIn('report.txt',[x['name'] for x in got['artifacts']])
+
+    def test_bad_ordinary_report_retains_failed_project_changes(self):
+        from unittest.mock import patch
+        box=Outbox(self.root/'outbox')
+        def persist(result):
+            box.save({**result,**{k:self.task[k] for k in ("id","lease","worker")}})
+        script="""from pathlib import Path
+import json,sys
+Path('README.md').write_text('recoverable project changes')
+with open('../out/oversized-report','wb') as f:f.truncate(8*1024*1024+1)
+print(json.dumps({'type':'result','result':'failed','_meta':{'codebuddy.ai/sessionCost':{'totalCredits':0.4}}}),flush=True)
+sys.exit(4)
+"""
+        result=runner.run_task(self.task,lambda:False,OfflineCLI(script),persist=persist)
+        self.assertEqual(result['status'],'failed')
+        self.assertTrue(result['error'].startswith('CLI exited 4'))
+        self.assertIn('Incomplete result collection',result['error'])
+        self.assertEqual(result['usage']['credits'],0.4);self.assertFalse(result['pause'])
+        self.assertEqual(result['artifacts'],{})
+        self.assertEqual([x['path'] for x in result['changes']],['README.md'])
+        self.assertFalse(list(self.root.glob('job-*')))
+        client=TestClient(server.app,base_url=server.BASE);self.addCleanup(client.close)
+        def api(action,body):
+            r=client.post('/worker/'+action,headers=H,json=body)
+            self.assertEqual(r.status_code,200,r.text)
+            return r.json()
+        self.assertTrue(Outbox(box.root).reconcile(api))
+        record,=box.root.glob('*.unresolved')
+        body,_=box._read(record)
+        self.assertEqual(body['changes'],result['changes'])
+        self.assertEqual(self.projects.calls,[])
+        for ordinary in ("Path('../out/repo-review.patch').touch()","\nfor i in range(33):Path('../out',str(i)).touch()"):
+            script="from pathlib import Path\nPath('README.md').write_text('changed')\n"+ordinary
+            result=runner.run_task(self.task,lambda:False,OfflineCLI(script))
+            self.assertEqual(result['status'],'failed');self.assertTrue(result['changes']);self.assertFalse(result['pause'])
+            self.assertNotIn('repo-review.patch',result['artifacts'])
 
     def test_partial_timeout_and_secondary_collection_preserve_primary_error(self):
         script="from pathlib import Path\nimport time\nPath('README.md').write_text('partial')\n"
@@ -467,7 +503,7 @@ class DeliveryV030(unittest.TestCase):
         self.box=Outbox(self.root/"outbox")
         self.enterContext(patch.object(server,"store",self.s))
         self.enterContext(patch.object(server,"projects",self.p))
-        self.client=TestClient(server.app,base_url="http://localhost:8080")
+        self.client=TestClient(server.app,base_url="https://localhost:8080")
         self.addCleanup(self.client.close)
     def call(self,action,payload):
         result=self.client.post("/worker/"+action,headers=H,json=payload)

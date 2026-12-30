@@ -1,5 +1,5 @@
 """Remote MCP entrypoint, owner dashboard and private worker protocol."""
-import asyncio, base64, os, logging, json, httpx, ipaddress, sqlite3
+import asyncio, base64, os, logging, json, httpx, sqlite3
 from contextlib import asynccontextmanager, suppress
 from urllib.parse import urlsplit
 from typing import Literal
@@ -14,7 +14,6 @@ from mcp.server.auth.middleware.auth_context import get_access_token
 from . import admin_protocol as AP
 from .management import Management
 from .control_space import DeferredDelivery
-from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.responses import JSONResponse, StreamingResponse
 from . import VERSION
 from .store import Store, MAX_TOTAL, MAX_FILES, MAX_FILE, TERMINAL, bounded, json_digest
@@ -29,22 +28,13 @@ from starlette.exceptions import HTTPException
 os.umask(0o077)
 BASE=os.environ["HUB_BASE_URL"].rstrip("/")
 parts=urlsplit(BASE)
-DEV=os.getenv("ALLOW_HTTP_DEV")=="1"
 MODE=os.getenv("HUB_MODE","https")
-if MODE not in ("https","setup"):raise RuntimeError("HUB_MODE must be https or setup")
-SETUP=MODE=="setup"
+if MODE!="https":raise RuntimeError("Public HTTP setup mode was removed; migrate to HTTPS using the installer")
 if not parts.netloc or parts.path or parts.query or parts.fragment or parts.username:
     raise RuntimeError("HUB_BASE_URL must be an origin without path")
-if SETUP:
-    try:
-        ip=ipaddress.IPv4Address(parts.hostname or "")
-        if parts.scheme!="http" or not parts.port or ip.is_unspecified or ip.is_multicast:
-            raise ValueError()
-    except ValueError:raise RuntimeError("Setup mode requires http://IPv4:port") from None
-elif parts.scheme!="https" and not (DEV and parts.scheme=="http" and parts.hostname in ("localhost","127.0.0.1")):
-    raise RuntimeError("HUB_BASE_URL must be an HTTPS origin")
+if parts.scheme!="https":raise RuntimeError("HUB_BASE_URL must be an HTTPS origin")
 BASE=canonical_origin(BASE)
-if BASE is None:raise RuntimeError("HUB_BASE_URL must be a valid HTTP(S) origin")
+if BASE is None:raise RuntimeError("HUB_BASE_URL must be a valid HTTPS origin")
 parts=urlsplit(BASE)
 PASSWORD=os.environ["ADMIN_PASSWORD"]
 WORKER_KEY=os.environ["WORKER_TOKEN"]
@@ -67,7 +57,7 @@ async def lifecycle(application):
             except sqlite3.Error:
                 logger.exception("Could not reap stale leases; retrying next cycle")
     # FastMCP's own server lifespan is per request in stateless mode.
-    # Run one sweeper per ASGI app, even in setup mode with no MCP requests.
+    # Run one sweeper per ASGI app, independent of MCP requests.
     async with sdk_lifespan(application) as state:
         # Keep WAL/SHM inode identities allocated for the server lifetime.
         # Emergency transactions must reach their dedicated reserve even
@@ -96,7 +86,7 @@ async def lifecycle(application):
         finally:keeper.close()
 
 mcp=FastMCP("B2K Agent Hub",instructions="Delegate independent, non-sensitive repetitive tasks to WorkBuddy. Return short results and artifact IDs. You own review; never treat worker claims as verified. No automatic merge.",
-    auth_server_provider=None if SETUP else oauth,auth=None if SETUP else AuthSettings(issuer_url=AnyHttpUrl(BASE),resource_server_url=AnyHttpUrl(BASE+"/mcp"),
+    auth_server_provider=oauth,auth=AuthSettings(issuer_url=AnyHttpUrl(BASE),resource_server_url=AnyHttpUrl(BASE+"/mcp"),
     client_registration_options=ClientRegistrationOptions(enabled=True,valid_scopes=["jobs","offline_access","worker.manage"],default_scopes=["jobs","offline_access"]),
     revocation_options=RevocationOptions(enabled=True),required_scopes=["jobs"]),
     host="0.0.0.0",port=8080,stateless_http=True,json_response=True,streamable_http_path="/mcp",
@@ -232,7 +222,7 @@ async def knowledge(task,project):
     url=os.getenv("HINDSIGHT_MCP_URL","")
     bank=project["knowledge_bank"]
     if not url or not bank:return None
-    if urlsplit(url).scheme!="https" and not DEV:raise ValueError("Hindsight endpoint requires HTTPS")
+    if urlsplit(url).scheme!="https":raise ValueError("Hindsight endpoint requires HTTPS")
     headers={}
     if os.getenv("HINDSIGHT_TOKEN"):headers["Authorization"]="Bearer "+os.environ["HINDSIGHT_TOKEN"]
     async with asyncio.timeout(20):
@@ -249,7 +239,6 @@ _admin_slots=asyncio.Semaphore(8)
 @mcp.custom_route("/worker/admin/{action}",methods=["POST"])
 async def worker_admin(req):
     if not equal(req.headers.get("Authorization"),"Bearer "+WORKER_KEY):return JSONResponse({"error":"Unauthorized"},401)
-    if SETUP and req.path_params["action"]!="observe":return JSONResponse({"error":"HTTPS management required"},403)
     try:await asyncio.wait_for(_admin_slots.acquire(),timeout=2)
     except asyncio.TimeoutError:return JSONResponse({"error":"Management request budget"},429)
     try:
@@ -335,14 +324,8 @@ async def worker(req):
         logger.exception("Worker request failed")
         return JSONResponse({"error":"Internal worker request error"},500)
 
-install_web(mcp,store,projects,oauth,BASE,DEV or SETUP,setup=SETUP,management=management)
+install_web(mcp,store,projects,oauth,BASE,management=management)
 app=mcp.streamable_http_app()
-if not SETUP:app.add_middleware(UploadGate)
+app.add_middleware(UploadGate)
 sdk_lifespan=app.router.lifespan_context
 app.router.lifespan_context=lifecycle
-if SETUP:
-    # The official SDK has an anonymous MCP route when auth is unset.
-    # Make it unreachable, rather than simply hiding the URL in the UI.
-    allowed={"/healthz","/worker/{action}","/worker/admin/{action}","/login","/","/task/new","/task/{id}","/artifact/{id}","/settings","/connect","/action","/executors"}
-    app.router.routes[:]=[r for r in app.router.routes if getattr(r,"path",None) in allowed]
-    app.add_middleware(TrustedHostMiddleware,allowed_hosts=[parts.hostname,"hub","127.0.0.1","localhost"])
