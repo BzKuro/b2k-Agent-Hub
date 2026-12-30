@@ -11,9 +11,10 @@ from mcp.server.auth.provider import AuthorizationCode, AuthorizationParams, Acc
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from .dispatch import offload
 from .store import now
+from .origin import canonical_origin,canonical_mcp_resource
 from .admin_auth import (
     DEFAULT_SCOPES, VALID_SCOPES, MANAGE_SCOPE, MANAGE_GROUPS, MANAGE_TTL_MIN,
-    MANAGE_TTL_MAX, JOBS_TTL, read_auth, current_meta, management_allowed,
+    MANAGE_TTL_MAX, JOBS_TTL, REGISTRATION_TTL, read_auth, current_meta, management_allowed,
     create_family, load_family, token_family_ok, valid_scopes, valid_groups,
     revoke_family, AuthCapacityError, auth_row_json, reap_auth, audit_family, revoke_pair, invalidate_pair_challenge, pair_refresh_valid,
 )
@@ -62,7 +63,9 @@ def translate_errors(func):
 
 class OAuth:
     def __init__(self, store, base_url, password, extra_redirects=()):
-        self.store=store;self.base=base_url.rstrip("/");self.resource=self.base+"/mcp"
+        self.store=store;self.base=canonical_origin(base_url.rstrip("/"))
+        if self.base is None:raise ValueError("Invalid OAuth service origin")
+        self.resource=self.base+"/mcp"
         self.password=password;self.extra=set(extra_redirects)
     def allowed(self,uri):
         s=str(uri); u=urlsplit(s)
@@ -83,13 +86,13 @@ class OAuth:
             raise _OAuthError(RegistrationError,"invalid_client_metadata")
         with self.store.db(True) as c:
             reap_auth(c,now())
-            if read_auth(c,"client",client_info.client_id):
+            if c.execute("SELECT 1 FROM auth WHERE kind='client' AND key=?",(client_info.client_id,)).fetchone():
                 raise _OAuthError(RegistrationError,"invalid_client_metadata")
-            save_auth(c,"client",client_info.client_id,client_info.model_dump(mode="json"),0)
+            save_auth(c,"client",client_info.client_id,client_info.model_dump(mode="json"),now()+REGISTRATION_TTL)
     @offload
     @translate_errors
     def authorize(self,client,params):
-        if not self.allowed(params.redirect_uri) or (params.resource and params.resource.rstrip("/")!=self.resource):
+        if not self.allowed(params.redirect_uri) or (params.resource and canonical_mcp_resource(params.resource,allow_trailing_slash=True)!=self.resource):
             raise _OAuthError(AuthorizeError,"invalid_request","Unexpected redirect or resource")
         if params.scopes is not None and not valid_scopes(params.scopes):
             raise _OAuthError(AuthorizeError,"invalid_request","Invalid scope")
@@ -101,8 +104,12 @@ class OAuth:
                 raise _OAuthError(AuthorizeError,"invalid_request","Invalid client or redirect")
             if params.scopes is not None and not set(params.scopes) <= set((registered.get("scope") or "").split()):
                 raise _OAuthError(AuthorizeError,"invalid_request","Invalid scope")
+            pending_expiry=now()+300
             save_auth(c,"pending",hash_key(request_id),
-                {"client_id":client.client_id,"params":params.model_dump(mode="json")},now()+300)
+                {"client_id":client.client_id,"params":params.model_dump(mode="json")},pending_expiry)
+            # A still-valid consent window must not outlive a temporary client.
+            c.execute("UPDATE auth SET expires=max(expires,?) WHERE kind='client' AND key=? AND expires>0",
+                      (pending_expiry,client.client_id))
         return self.base+"/oauth/approve?request="+request_id
     def approval_status(self,request_id):
         key=hash_key(request_id)
@@ -150,7 +157,7 @@ class OAuth:
             registered=read_auth(db,"client",d["client_id"],t)
             p=AuthorizationParams.model_validate(d["params"])
             if (not self.allowed(p.redirect_uri) or not registered_redirect(registered,p.redirect_uri)
-                    or (p.resource and p.resource.rstrip("/")!=self.resource)):return None
+                    or (p.resource and canonical_mcp_resource(p.resource,allow_trailing_slash=True)!=self.resource)):return None
             requested=list(p.scopes or DEFAULT_SCOPES)
             if not valid_scopes(requested):return None
             if p.scopes and not set(requested)<=set((registered.get("scope") or "").split()):return None
@@ -176,6 +183,9 @@ class OAuth:
             save_auth(db,"code",code_key,{**c.model_dump(mode="json",exclude={"code"}),**metadata},int(c.expires_at))
             save_auth(db,"approved",key,{"redirect":redirect,"code_key":code_key,"client_id":d["client_id"],
                 "groups":groups,"manage_ttl":manage_ttl},int(c.expires_at))
+            # Owner consent and permanent registration become durable in the
+            # same transaction; capacity errors leave both unchanged.
+            db.execute("UPDATE auth SET expires=0 WHERE kind='client' AND key=?",(d["client_id"],))
             delete_auth(db,"pending",key)
             return redirect
     @offload
@@ -207,6 +217,7 @@ class OAuth:
             reap_auth(c,t)
             if not read_auth(c,"client",client_id,t):raise _OAuthError(TokenError,"invalid_grant")
             family=create_family(c,client_id,scopes,t)
+            c.execute("UPDATE auth SET expires=0 WHERE kind='client' AND key=?",(client_id,))
             return self._issue(c,client_id,scopes,t,family)
     @offload
     @translate_errors
@@ -221,7 +232,7 @@ class OAuth:
             registered=read_auth(c,"client",client.client_id,t)
             if (not d or d["client_id"]!=client.client_id or
                 not registered_redirect(registered,d.get("redirect_uri")) or
-                not self.allowed(d["redirect_uri"]) or d.get("resource")!=self.resource):
+                not self.allowed(d["redirect_uri"]) or canonical_mcp_resource(d.get("resource"))!=self.resource):
                 raise _OAuthError(TokenError,"invalid_grant")
             expected=authorization_code.model_dump(mode="json",exclude={"code"})
             if expected!={k:v for k,v in d.items() if k!="management"}:raise _OAuthError(TokenError,"invalid_grant")
@@ -287,9 +298,11 @@ class OAuth:
         with self.store.db() as c:
             t=now()
             d=read_auth(c,"access",hash_key(token),t)
-            if (not d or d.get("resource")!=self.resource or not read_auth(c,"client",d["client_id"],t)
+            if (not d or canonical_mcp_resource(d.get("resource"))!=self.resource or not read_auth(c,"client",d["client_id"],t)
                 or not token_family_ok(c,d,t)):return None
-            return AccessToken(token=token,**{k:d[k] for k in ("client_id","scopes","expires_at","resource","subject") if k in d})
+            # The SDK sees the canonical equivalent resource. Durable old
+            # access/refresh records are not rewritten independently.
+            return AccessToken(token=token,resource=self.resource,**{k:d[k] for k in ("client_id","scopes","expires_at","subject") if k in d})
     @offload
     def revoke_token(self,token):
         kind="access" if isinstance(token,AccessToken) else "refresh"

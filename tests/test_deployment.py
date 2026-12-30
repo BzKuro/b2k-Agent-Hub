@@ -338,6 +338,9 @@ with TestClient(app,base_url="http://203.0.113.10:8765") as c:
     page=c.get('/').text
     assert '临时 HTTP 测试模式' in page
     assert 'value="project"' not in page and 'href="/projects"' not in page
+    new=c.get('/task/new');assert new.status_code==200 and '任务名称' in new.text and 'value="project"' not in new.text
+    for path in ('/manage','/manage/confirm','/connect/revoke'):
+        assert c.get(path,follow_redirects=False).status_code==404,path
     token=re.search(r'name="csrf" value="([^"]+)"',page)[1]
     assert c.post('/action',data={'csrf':token,'do':'project'}).status_code==400
     assert c.post('/action',data={'csrf':token,'do':'submit','title':'x','instruction':'x','mode':'project'}).status_code==400
@@ -356,6 +359,47 @@ with TestClient(app,base_url="http://203.0.113.10:8765") as c:
             env=dict(os.environ,HUB_MODE="setup",HUB_BASE_URL="http://203.0.113.10:8765",ADMIN_PASSWORD="a"*24,WORKER_TOKEN="b"*40,HUB_DB=d+"/hub.sqlite3")
             r=subprocess.run([sys.executable,"-c",script],cwd=ROOT,env=env,capture_output=True,text=True,timeout=25)
             self.assertEqual(r.returncode,0,r.stderr+r.stdout)
+    def test_setup_account_pause_recovery_and_legacy_fence(self):
+        script=r"""
+import re
+from starlette.testclient import TestClient
+from hub.server import app,store,BASE,SETUP
+from hub import VERSION
+base=BASE;origin={"Origin":base};headers={"Authorization":"Bearer "+"b"*40}
+with TestClient(app,base_url=base) as c:
+    assert c.post('/login',headers=origin,data={'password':'a'*24},follow_redirects=False).status_code==303
+    page=c.get('/').text;csrf=re.search(r'name="csrf" value="([^"]+)"',page)[1]
+    def submit(title):
+        r=c.post('/action',headers=origin,data={'csrf':csrf,'do':'submit','title':title,'instruction':'fixture','mode':'text'},follow_redirects=False)
+        assert r.status_code==303,r.text
+    def claim():
+        r=c.post('/worker/claim',headers=headers,json={'worker':'w','worker_version':VERSION,'version':'fixture-nonmanaged-cli'})
+        assert r.status_code==200,r.text
+        return r.json().get('task')
+    def resume():
+        return c.post('/action',headers=origin,data={'csrf':csrf,'do':'settings','initial_paused':'1','concurrency':'1','daily_limit':'12','timeout':'1800','log_retention_days':'14','context_window':'default','max_turns':'20','effort':'','context_mode':'project'},follow_redirects=False)
+    submit('account failure');submit('next')
+    t=claim();assert t['title']=='account failure'
+    body={'worker':'w','id':t['id'],'lease':t['lease'],'status':'failed','pause':True,'pause_reason':'account_login','error':'fixture account diagnostic'}
+    done=c.post('/worker/finish',headers=headers,json=body);assert done.status_code==200,done.text
+    replay=c.post('/worker/finish',headers=headers,json=body);assert replay.status_code==200 and replay.json()==done.json()
+    assert claim() is None and store.settings()['paused'] and not store.web_snapshot()['status']['health_fence']
+    with store.db() as db:assert db.execute("SELECT COUNT(*) FROM mgmt_audit WHERE effect='account.pause' AND target=?",(t['id'],)).fetchone()[0]==1
+    # Human fixes the account and explicitly resumes; no automatic unpause.
+    assert resume().status_code==303
+    t=claim();assert t['title']=='next'
+    # Old Worker receipts with pause but no classification preserve the hard fence.
+    old=c.post('/worker/finish',headers=headers,json={'worker':'w','id':t['id'],'lease':t['lease'],'status':'failed','pause':True})
+    assert old.status_code==200 and store.web_snapshot()['status']['health_fence']
+    assert resume().status_code==400 and store.settings()['paused']
+    assert c.get('/manage',follow_redirects=False).status_code==(404 if SETUP else 200)
+"""
+        for mode,base_url in (("setup","http://203.0.113.10:8765"),("https","https://fixture.invalid:443")):
+            with self.subTest(mode=mode),tempfile.TemporaryDirectory() as d:
+                env=dict(os.environ,HUB_MODE=mode,HUB_BASE_URL=base_url,ALLOW_HTTP_DEV="0",ADMIN_PASSWORD="a"*24,WORKER_TOKEN="b"*40,HUB_DB=d+"/hub.sqlite3",PYTHONDONTWRITEBYTECODE="1")
+                r=subprocess.run([sys.executable,"-c",script],cwd=ROOT,env=env,capture_output=True,text=True,timeout=30)
+                self.assertEqual(r.returncode,0,r.stdout+"\n"+r.stderr)
+
     def test_install_and_upgrade_with_stub_docker(self):
         with tempfile.TemporaryDirectory() as d:
             root=pathlib.Path(d);home=root/"install";home.mkdir()
@@ -480,7 +524,7 @@ exit 0
             funcs=code[code.index('ask(){'):code.index('FRESH_MARKER=')]
             resolver=code[code.index('resolve_config(){'):code.index('config_json(){')]
             persistence=code[code.index('if (( ! FRESH )) && [['):code.index('if [[ "$(get_env CODEBUDDY_VERSION)"')]
-            shell='set -Eeuo pipefail\nget_env(){ sed -n "s/^$1=//p" .env | tail -n 1; }\nOLD_MODE=https;OLD_URL=https://example.invalid;REQUEST="";OPERATION=auto;FRESH=0\n'+funcs+resolver+'\nresolve_config\n'+persistence
+            shell='set -Eeuo pipefail\nget_env(){ sed -n "s/^$1=//p" .env | tail -n 1; }\nOLD_MODE=https;OLD_URL=https://example.invalid:443;REQUEST="";OPERATION=auto;FRESH=0\n'+funcs+resolver+'\nresolve_config\n'+persistence
             r=subprocess.run(['bash','-c',shell],cwd=home,env=dict(env,HUB_PORT='18889'),capture_output=True,text=True,timeout=15)
             self.assertEqual(r.returncode,0,r.stderr)
             new=dict(line.split('=',1) for line in (home/'.env').read_text().splitlines())

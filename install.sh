@@ -240,7 +240,7 @@ if re.fullmatch(r'[0-9.]+',host):
 elif len(host)>253 or any(not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?',x) for x in host.split('.')):
     raise SystemExit('Invalid HTTPS hostname')
 if port and not 1<=int(port)<=65535:raise SystemExit('Invalid HTTPS origin port')
-print('https://'+host+(':'+str(int(port)) if port else ''))
+print('https://'+host+(':'+str(int(port)) if port and int(port)!=443 else ''))
 PYCODE
 ) || fail "请输入有效的 HTTPS origin，不含路径或结尾斜杠。"
 

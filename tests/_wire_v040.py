@@ -73,7 +73,7 @@ def pairing_wire():
              "epoch":"","quiescent":True,"ordinary_outbox_empty":True,"management_unresolved":False,"inventory":mgr.snapshot(),**ident}
         r=c.post("/worker/admin/observe",headers=private,json=obs);assert r.status_code==200
         obs["epoch"]=r.json()["epoch"];assert c.post("/worker/admin/observe",headers=private,json=obs).status_code==200
-        page=c.get("/manage")
+        page=c.get("/manage/confirm?do=enable&enabled=1")
         csrf=hidden(page.text,"csrf")
         assert c.post("/manage/action",headers=origin,data={"csrf":csrf,"do":"enable","enabled":"1","nonce":hidden(page.text,"nonce"),"password":password},follow_redirects=False).status_code==303
         pair=call(c,jobs,"manage_workbuddy",{"operation":"status"})
@@ -114,7 +114,7 @@ def pairing_wire():
         receipt=mgr.apply(intent,permit)
         assert c.post("/worker/admin/finish",headers=private,json={**body,"receipt":receipt}).json()["state"]=="committed_confirmed"
         assert call(c,jobs,"manage_workbuddy",{"operation":"operation.status","operation_id":r["operation_id"]})["state"]=="succeeded"
-        view=c.get("/manage").text
+        view=c.get("/manage/confirm?do=revoke&family_id="+pair["family_id"]).text
         revoke_nonce=re.search(r'name="family_id" value="'+pair["family_id"]+r'"><input type="hidden" name="nonce" value="([^"]+)"',view)
         assert revoke_nonce
         revoke={"csrf":csrf,"do":"revoke","family_id":pair["family_id"],"nonce":unescape(revoke_nonce[1]),"password":password}
@@ -152,7 +152,7 @@ with TestClient(app,base_url=base) as c:
          "epoch":"","quiescent":True,"ordinary_outbox_empty":True,"management_unresolved":False,"inventory":inv,**ident}
     a=c.post("/worker/admin/observe",headers=private,json=obs);assert a.status_code==200,a.text
     obs["epoch"]=a.json()["epoch"];a=c.post("/worker/admin/observe",headers=private,json=obs);assert a.status_code==200,a.text
-    page=c.get("/manage");assert page.status_code==200,page.text
+    page=c.get("/manage/confirm?do=enable&enabled=1");assert page.status_code==200,page.text
     csrf=hidden(page.text,"csrf");nonce=hidden(page.text,"nonce")
     toggle={"csrf":csrf,"do":"enable","enabled":"1","nonce":nonce,"password":password}
     assert c.post("/manage/action",data=toggle,follow_redirects=False).status_code==403
@@ -196,7 +196,7 @@ with TestClient(app,base_url=base) as c:
     assert call(c,token,"manage_workbuddy",{"operation":"operation.status","operation_id":r["operation_id"]})["state"]=="succeeded"
     # Turning management off downgrades the same bearer, but original jobs tools
     # remain usable. Reopening cannot silently restore its grant.
-    view=c.get("/manage");csrf=hidden(view.text,"csrf");nonce=hidden(view.text,"nonce")
+    view=c.get("/manage/confirm?do=enable&enabled=0");csrf=hidden(view.text,"csrf");nonce=hidden(view.text,"nonce")
     data={"csrf":csrf,"do":"enable","enabled":"0","nonce":nonce,"password":password}
     off=c.post("/manage/action",headers=origin,data=data,follow_redirects=False);assert off.status_code==303,off.text
     call(c,token,"manage_workbuddy",{"operation":"status"},ok=False)
@@ -219,7 +219,7 @@ with TestClient(app,base_url=base) as c:
     # reserve; actual supervisor supplies a fresh protected snapshot before re-enable.
     obs["inventory"]=mgr.snapshot()
     fresh=c.post("/worker/admin/observe",headers=private,json=obs);assert fresh.status_code==200,fresh.text
-    page=c.get("/manage");data={"csrf":hidden(page.text,"csrf"),"do":"enable","enabled":"1","nonce":hidden(page.text,"nonce"),"password":password}
+    page=c.get("/manage/confirm?do=enable&enabled=1");data={"csrf":hidden(page.text,"csrf"),"do":"enable","enabled":"1","nonce":hidden(page.text,"nonce"),"password":password}
     on=c.post("/manage/action",headers=origin,data=data,follow_redirects=False);assert on.status_code==303,on.text
     response=call(c,token,"manage_workbuddy",{"operation":"status"})
     assert response["state"]=="pairing_required" and "revision" not in response

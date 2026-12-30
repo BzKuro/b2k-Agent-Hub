@@ -50,16 +50,18 @@ class Projects:
         if not REPO.fullmatch(repo) or {".",".."} & set(repo.split("/")) or not valid_branch(branch):raise ValueError("Invalid repo or branch")
         if not name.strip() or len(name)>100 or len(rules)>12000:raise ValueError("Invalid name or rules")
         if knowledge_bank and (knowledge_bank.lower()=="personal" or not re.fullmatch(r"[\w.-]{1,100}",knowledge_bank)):raise ValueError("Personal memory is forbidden")
-        if pid:
-            old=self.get(pid)
-            if old["repo"]!=repo or old["branch"]!=branch:
-                raise ValueError("Create a new project for a different repository or base branch")
-        pid=pid or uid()
-        if not token and pid:
-            try:token=self.get(pid)["token"]
-            except ValueError:pass
-        if not token or len(token)>500 or not token.isascii() or not token.isprintable() or any(c.isspace() for c in token):raise ValueError("Project token required")
         with self.s.db(True) as c:
+            # Read the existing identity and optional preserved token only after
+            # BEGIN IMMEDIATE. A concurrent ordinary credential rotation must
+            # never be overwritten by an edit whose token field was left blank.
+            if pid:
+                old=c.execute("SELECT repo,branch,token FROM projects WHERE id=?",(pid,)).fetchone()
+                if old is None:raise ValueError("Unknown project")
+                if old["repo"]!=repo or old["branch"]!=branch:
+                    raise ValueError("Create a new project for a different repository or base branch")
+                if not token:token=old["token"]
+            else:pid=uid()
+            if not token or len(token)>500 or not token.isascii() or not token.isprintable() or any(x.isspace() for x in token):raise ValueError("Project token required")
             options(self.s.settings(c),execution or {})
             if c.execute("SELECT 1 FROM tasks WHERE project_id=? AND status IN ('queued','running','publishing')",(pid,)).fetchone():raise ValueError("Project has active tasks")
             c.execute("INSERT INTO projects(id,name,repo,branch,token,rules,knowledge_bank,options,enabled) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,repo=excluded.repo,branch=excluded.branch,token=excluded.token,rules=excluded.rules,knowledge_bank=excluded.knowledge_bank,options=excluded.options,enabled=excluded.enabled,last_check='{}'",(pid,name,repo,branch,token,rules,knowledge_bank,json.dumps(execution or {}),int(enabled)))

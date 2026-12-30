@@ -25,6 +25,38 @@ from worker.outbox import MAX_PAYLOAD
 
 
 class ProjectTests(unittest.TestCase):
+    def test_blank_token_edit_preserves_concurrent_owner_rotation(self):
+        from contextlib import contextmanager
+        from threading import Event
+        with tempfile.TemporaryDirectory() as d:
+            s=Store(d+"/db");p=Projects(s)
+            pid=p.save("before","owner/repo","main","fixture-old")
+            writing=Event();original_db=s.db
+            @contextmanager
+            def observed_db(write=False,kind="new"):
+                if write:writing.set()
+                with original_db(write,kind) as c:yield c
+            # Two legitimate owner edits overlap. The first is holding an
+            # uncommitted rotation. The second leaves its token field blank.
+            with ThreadPoolExecutor(1) as pool:
+                with original_db(True) as c:
+                    c.execute("UPDATE projects SET token=? WHERE id=?",("fixture-current",pid))
+                    with patch.object(s,"db",observed_db):
+                        pending=pool.submit(p.save,"after","owner/repo","main","",pid=pid)
+                        self.assertTrue(writing.wait(3))
+                    self.assertFalse(pending.done())
+                self.assertEqual(pending.result(timeout=5),pid)
+            live=p.get(pid)
+            self.assertEqual((live["name"],live["token"]),("after","fixture-current"))
+            self.assertTrue(p.web_get(pid)["name"]=="after")
+            self.assertNotIn("token",p.web_get(pid))
+            p.save("explicit","owner/repo","main","fixture-final",pid=pid)
+            p.save("blank","owner/repo","main","",pid=pid)
+            self.assertEqual(p.get(pid)["token"],"fixture-final")
+            with self.assertRaises(ValueError):
+                p.save("changed","owner/other","main","",pid=pid)
+            self.assertEqual(p.get(pid)["token"],"fixture-final")
+
     def test_mock_draft_pr_only(self):
         with tempfile.TemporaryDirectory() as d:
             s=Store(d+"/db");p=MockGitHub(s)

@@ -1,7 +1,7 @@
 """Bound public request bodies and concurrent large MCP uploads."""
 import asyncio
 
-from mcp.server.auth.routes import REGISTRATION_PATH
+from mcp.server.auth.routes import REGISTRATION_PATH, TOKEN_PATH, REVOCATION_PATH
 from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException
 from starlette.requests import ClientDisconnect, Request
@@ -10,6 +10,7 @@ from starlette.routing import get_route_path
 
 LARGE_REQUEST = 1024 * 1024
 REGISTRATION_LIMIT = 16 * 1024
+OAUTH_FORM_LIMIT = 16 * 1024
 
 
 async def bounded_body(req, limit, label):
@@ -42,13 +43,13 @@ class UploadGate:
         self.app = app
         self.slot = asyncio.Lock()
 
-    async def registration(self, scope, receive, send):
-        # The SDK reads the complete JSON body on a separate OAuth route.
+    async def oauth_body(self, scope, receive, send, *, limit, label, error):
+        # Bound total bytes before the SDK parses JSON or form fields.
         try:
-            body = await bounded_body(Request(scope, receive), REGISTRATION_LIMIT, "Registration")
+            body = await bounded_body(Request(scope, receive), limit, label)
         except HTTPException as exc:
             response = JSONResponse(
-                {"error": "invalid_client_metadata", "error_description": exc.detail},
+                {"error": error, "error_description": exc.detail},
                 status_code=exc.status_code,
                 headers={"Access-Control-Allow-Origin": "*"},
             )
@@ -69,7 +70,11 @@ class UploadGate:
         path = get_route_path(scope)
         # Non-preflight OPTIONS can also reach the SDK registration handler.
         if path == REGISTRATION_PATH and scope["method"] in ("POST", "OPTIONS"):
-            return await self.registration(scope, receive, send)
+            return await self.oauth_body(scope, receive, send, limit=REGISTRATION_LIMIT,
+                                         label="Registration", error="invalid_client_metadata")
+        if path in (TOKEN_PATH, REVOCATION_PATH) and scope["method"] in ("POST", "OPTIONS"):
+            return await self.oauth_body(scope, receive, send, limit=OAUTH_FORM_LIMIT,
+                                         label="OAuth form", error="invalid_request")
         if path != "/mcp" or scope["method"] != "POST":
             return await self.app(scope, receive, send)
 
