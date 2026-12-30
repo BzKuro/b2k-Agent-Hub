@@ -73,7 +73,7 @@ def check(release, expected_cli, worker_host, auto_proof=None, hub_image=None, w
     print(f"升级自检通过 · Hub {VERSION} · Worker {VERSION} · CLI {actual} · SQLite 正常")
     if auto_proof is not None:
         from .maintenance import admission
-        from .recovery_admin import _load_binding,_validate_auto
+        from .recovery_admin import _load_binding,_validate_auto,completion_receipt
         p=Path(os.getenv("HUB_DB","/data/hub.sqlite3"))
         proof=json.loads(auto_proof);_validate_auto(proof)
         if actual!=expected_cli or proof['release']!=VERSION:
@@ -82,16 +82,16 @@ def check(release, expected_cli, worker_host, auto_proof=None, hub_image=None, w
         while True:
             with closing(sqlite3.connect(p)) as db:
                 b=_load_binding(db)
-                if not b or b.get('auto')!=proof:
+                meta=db.execute('SELECT restore_epoch FROM mgmt_meta WHERE id=1').fetchone()
+                if not b or not meta or b['restore_epoch']!=meta[0] or b.get('auto')!=proof:
                     raise ValueError("Automatic upgrade binding mismatch")
                 token=b['epoch']
                 state=db.execute('SELECT mode,epoch FROM mgmt_admission WHERE id=1').fetchone()
-                if state==('open',token):
+                if state and state[0]=='open':
                     # A prior exact release may have succeeded immediately
                     # before Caddy start or marker cleanup failed. Do not
                     # freeze, rebuild, reopen or reapply recovery on retry.
-                    receipt=db.execute("SELECT detail FROM mgmt_audit WHERE effect='maintenance.release-inplace' AND target=? AND state='open' ORDER BY seq DESC LIMIT 1",(token,)).fetchone()
-                    if not receipt or json.loads(receipt[0])!={'hub':hub_image,'worker':worker_image,'cli':actual}:
+                    if completion_receipt(db,b)!={'hub':hub_image,'worker':worker_image,'cli':actual}:
                         raise ValueError("Automatic completion receipt does not match current images")
                     print("Automatic in-place release already verified")
                     break

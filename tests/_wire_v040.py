@@ -57,6 +57,11 @@ def authorize(c,scope,manage=False,custom=False,cid=None):
     assert r.status_code==200,r.text
     url=unescape(re.search(r'id="oauth-return" href="([^"]+)"',r.text)[1])
     code=parse_qs(urlsplit(url).query)["code"][0]
+    if manage:
+        repeated=c.get("/oauth/approve",params={"request":rid})
+        assert repeated.status_code==200 and "管理授权已确认" in repeated.text
+        assert "重新发起连接" in repeated.text and 'name="password"' not in repeated.text
+        assert code not in repeated.text and "oauth-return" not in repeated.text
     t=c.post("/token",data={"client_id":cid,"grant_type":"authorization_code","code":code,"redirect_uri":callback,"code_verifier":verifier})
     assert t.status_code==200,t.text
     return {**t.json(),"client_id":cid}

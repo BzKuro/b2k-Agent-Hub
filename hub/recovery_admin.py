@@ -381,6 +381,7 @@ def prepare_upgrade(root, path, images=None, auto=None):
                 payload['epoch']!=auto['nonce']):
             raise ValueError('Invalid automatic in-place upgrade binding')
         with open(archive_path,'rb') as f: auto={**auto,'archive':_sha(f)}
+        _validate_auto(auto)
     if payload['legacy']:
         # Write a reviewed legacy in-place binding to the existing settings
         # table, while physically stopped. This is not historical restore;
@@ -450,10 +451,130 @@ def _save_binding(conn,binding):
 
 
 def _validate_auto(auto):
-    if (not isinstance(auto,dict) or set(auto)!={'nonce','source','release','archive'} or
+    if (not isinstance(auto,dict) or set(auto) not in ({'nonce','source','release','archive'}, {'nonce','source','release','archive','config'}) or
             not TOKEN.fullmatch(auto['nonce']) or not VERSION.fullmatch(auto['release']) or
-            any(not re.fullmatch(r'[0-9a-f]{64}',auto[k]) for k in ('source','archive'))):
+            any(not re.fullmatch(r'[0-9a-f]{64}',auto[k]) for k in ('source','archive','config') if k in auto)):
         raise ValueError('Invalid automatic upgrade proof')
+
+
+def config_digest(config):
+    return hashlib.sha256(json.dumps(config,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+
+
+def _validate_completion(value):
+    if (not isinstance(value,dict) or set(value)!={'hub','worker','cli'} or
+            any(not isinstance(value[k],str) or not IMAGE.fullmatch(value[k]) for k in ('hub','worker')) or
+            not isinstance(value['cli'],str) or not re.fullmatch(r'\d+\.\d+\.\d+(?:[-+][\w.+-]+)?',value['cli'])):
+        raise ValueError('Invalid durable automatic completion receipt')
+
+
+def read_auto_marker(path):
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
+    with os.fdopen(fd,'rb') as f:
+        st=os.fstat(f.fileno())
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid() or
+                stat.S_IMODE(st.st_mode)!=0o600 or st.st_nlink!=1 or not 0<st.st_size<=4096):
+            raise ValueError('Unsafe automatic marker')
+        raw=f.read(4097)
+    value=json.loads(raw)
+    if (not isinstance(value,dict) or set(value)!={'nonce','tree','release','caddy','config'} or
+            not TOKEN.fullmatch(value['nonce']) or not re.fullmatch(r'[0-9a-f]{64}',value['tree']) or
+            not VERSION.fullmatch(value['release']) or value['caddy'] not in ('','caddy')):
+        raise ValueError('Invalid automatic marker identity')
+    cfg=value['config']
+    if (not isinstance(cfg,dict) or set(cfg)!={'mode','url','port','bind','tls','cli'} or
+            any(not isinstance(v,str) or not v or len(v)>512 or any(ord(c)<32 for c in v) for v in cfg.values()) or
+            cfg['mode'] not in ('setup','https') or cfg['tls'] not in ('0','1') or
+            not cfg['port'].isdigit() or not 1<=int(cfg['port'])<=65535):
+        raise ValueError('Invalid automatic marker configuration')
+    return value
+
+
+def completion_receipt(conn,binding):
+    # Original epoch is not the current admission epoch: ordinary backups and
+    # independent health stops legitimately rotate it. New versions persist
+    # the receipt inside the private binding in the same release transaction.
+    if 'completion' in binding:
+        return binding['completion']
+    row=conn.execute("SELECT detail FROM mgmt_audit WHERE effect='maintenance.release-inplace' AND target=? AND state='open' ORDER BY seq DESC LIMIT 1",(binding['epoch'],)).fetchone()
+    if not row:raise ValueError('Old automatic completion evidence unavailable; keep ingress closed')
+    result=json.loads(row[0]);_validate_completion(result)
+    return result
+
+
+def require_unstarted_marker(root,marker_path):
+    """Only a pre-freeze marker may lack its archive while admission is open."""
+    marker=read_auto_marker(marker_path)
+    with _connect(_require_source(root),True) as con:
+        mode=con.execute("SELECT mode,epoch FROM mgmt_admission WHERE id=1").fetchone()
+        b=_load_binding(con)
+        started=con.execute("SELECT 1 FROM mgmt_audit WHERE target=? AND effect IN ('maintenance.freeze','maintenance.seal') LIMIT 1",(marker['nonce'],)).fetchone()
+        if (not mode or mode[0]!='open' or mode[1]==marker['nonce'] or started or
+                b and b.get('auto',{}).get('nonce')==marker['nonce']):
+            raise ValueError('Automatic transaction has missing original archive; keep ingress closed')
+
+def completed_marker(root, marker_path, images, release, cli, runtime_config):
+    """Check a completed historical marker without comparing live task bytes
+    with the old archive or trusting the new checkout as the old version."""
+    root=Path(root);marker=read_auto_marker(marker_path);cfg=marker['config']
+    old=root/('.agent-hub-backup.'+marker['nonce']+'.tar.gz')
+    payload=verify(old)
+    with old.open('rb') as f: arc=_sha(f)
+    path=_require_source(root)
+    with _connect(path,True) as con:
+        con.execute('BEGIN')
+        b=_load_binding(con)
+        state=con.execute("SELECT mode FROM mgmt_admission WHERE id=1").fetchone()
+        meta=con.execute("SELECT restore_epoch,hub_image_id,worker_image_id FROM mgmt_meta WHERE id=1").fetchone()
+        lock=con.execute("SELECT value FROM settings WHERE key='backup_lock'").fetchone()
+        if (not state or state[0]!='open' or not b or b['kind']!='inplace' or
+                not meta or b['restore_epoch']!=meta[0] or lock and json.loads(lock[0]) or
+                payload['legacy'] or payload['epoch']!=marker['nonce']):
+            raise ValueError('No matching completed automatic transaction; keep ingress closed')
+        proof={'nonce':marker['nonce'],'source':marker['tree'],'release':marker['release'],'archive':arc}
+        if 'config' in b.get('auto',{}):proof['config']=config_digest(cfg)
+        if b.get('auto')!=proof:
+            raise ValueError('Old automatic marker/archive does not match its binding')
+        receipt=completion_receipt(con,b)
+        if (release!=marker['release'] or cli!=cfg['cli'] or
+                receipt!={**images,'cli':cli} or tuple(meta[1:])!=(images['hub'],images['worker'])):
+            raise ValueError('Completed automatic images, release or CLI differ')
+        fields=dict(line.split('=',1) for line in (root/'.env').read_text().splitlines() if '=' in line)
+        expected={'HUB_MODE':cfg['mode'],'HUB_BASE_URL':cfg['url'],'HUB_PORT':cfg['port'],
+                  'HUB_BIND':cfg['bind'],'CODEBUDDY_VERSION':cfg['cli'],
+                  'HUB_IMAGE_ID':images['hub'],'WORKER_IMAGE_ID':images['worker']}
+        if any(fields.get(k)!=v for k,v in expected.items()) or runtime_config!=expected:
+            raise ValueError('Completed deployment configuration differs from marker')
+        return b['epoch']
+
+
+def publish_auto_marker(path, value=None, previous=None):
+    """Only the trusted installer uses this under its process-wide flock.
+    Replace a proved completed marker atomically, or remove it durably.
+    A crash before replacement leaves the original intent available."""
+    path=Path(path)
+    if previous is not None and read_auto_marker(path)!=previous:
+        raise ValueError('Automatic marker changed')
+    if value is None:
+        if previous is None:raise ValueError('Exact marker required')
+        path.unlink();_sync_dir(path.parent);return
+    if previous is None and (path.exists() or path.is_symlink()):
+        raise ValueError('Automatic marker already exists')
+    fd,tmp=tempfile.mkstemp(prefix='.agent-hub-sealed-',dir=path.parent)
+    try:
+        with os.fdopen(fd,'w') as f:
+            json.dump(value,f,sort_keys=True);f.flush();os.fsync(f.fileno())
+        if previous is None:
+            # Linux installation target: publish atomically without an
+            # intermediate two-link marker that could survive a power loss.
+            rename=ctypes.CDLL(None,use_errno=True).renameat2
+            rename.argtypes=(ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint)
+            rename.restype=ctypes.c_int
+            if rename(-100,os.fsencode(tmp),-100,os.fsencode(path),1)!=0:
+                error=ctypes.get_errno();raise OSError(error,os.strerror(error))
+        else:os.replace(tmp,path)
+        _sync_dir(path.parent)
+    finally:Path(tmp).unlink(missing_ok=True)
 
 
 def preflight(root,target):
@@ -500,11 +621,12 @@ def preflight(root,target):
     return {'archive_bound':needed,'entries':count,'headroom':headroom}
 
 
-def auto_resume(root,archive_path,nonce,source,release):
+def auto_resume(root,archive_path,nonce,source,release,config=None):
     """A prepared retry must match its original durable binding and archive."""
     root=Path(root);payload=verify(archive_path)
     with open(archive_path,'rb') as f:
         auto={'nonce':nonce,'source':source,'release':release,'archive':_sha(f)}
+    if config is not None:auto['config']=config
     _validate_auto(auto)
     with _connect(_require_source(root),True) as con:
         b=_load_binding(con)
@@ -530,6 +652,8 @@ def _load_binding(conn):
         keys={'kind','epoch','restore_epoch'}|({'inventory'} if value['kind']=='inplace' else set())
         if value['kind']=='inplace' and 'auto' in value:
             keys.add('auto');_validate_auto(value['auto'])
+            if 'completion' in value:
+                keys.add('completion');_validate_completion(value['completion'])
         if (set(value)!=keys or not TOKEN.fullmatch(value.get('epoch','')) or
                 (value['restore_epoch']!='' if value['kind']=='inplace_legacy' else not TOKEN.fullmatch(value.get('restore_epoch','')))):
             raise ValueError('Invalid durable in-place recovery binding')
@@ -905,11 +1029,11 @@ def restore(path,target,*,offline=False):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action',choices=('archive','verify','verify-source','prepare-legacy','prepare-upgrade','check-recovery','restore','preflight','auto-resume'))
+    p.add_argument('action',choices=('archive','verify','verify-source','prepare-legacy','prepare-upgrade','check-recovery','restore','preflight','auto-resume','completed-marker'))
     p.add_argument('path');p.add_argument('other',nargs='?');p.add_argument('--version')
     p.add_argument('--legacy',action='store_true');p.add_argument('--confirm-offline',action='store_true')
     p.add_argument('--hub-image-id');p.add_argument('--worker-image-id')
-    p.add_argument('--auto-nonce');p.add_argument('--source-digest');p.add_argument('--target-release')
+    p.add_argument('--auto-nonce');p.add_argument('--source-digest');p.add_argument('--target-release');p.add_argument('--config-digest');p.add_argument('--observed-cli');p.add_argument('--runtime-config')
     a=p.parse_args()
     try:
         images=None
@@ -920,12 +1044,14 @@ def main():
         if a.action=='preflight':
             print(json.dumps(preflight(a.path,a.other)));return 0
         elif a.action=='auto-resume':
-            print(auto_resume(a.path,a.other,a.auto_nonce,a.source_digest,a.target_release));return 0
+            print(auto_resume(a.path,a.other,a.auto_nonce,a.source_digest,a.target_release,a.config_digest));return 0
+        elif a.action=='completed-marker':
+            print(completed_marker(a.path,a.other,{'hub':a.hub_image_id,'worker':a.worker_image_id},a.target_release,a.observed_cli,json.loads(a.runtime_config)));return 0
         elif a.action=='verify':result=verify(a.path)
         elif a.action=='verify-source':result=verify_source(a.path,a.other)
         elif a.action=='prepare-upgrade':
             if not a.confirm_offline:raise ValueError('Confirm physical service stop and ingress isolation')
-            result=prepare_upgrade(a.path,a.other,images,{'nonce':a.auto_nonce,'source':a.source_digest,'release':a.target_release} if a.auto_nonce else None)
+            result=prepare_upgrade(a.path,a.other,images,{'nonce':a.auto_nonce,'source':a.source_digest,'release':a.target_release,**({'config':a.config_digest} if a.config_digest else {})} if a.auto_nonce else None)
         elif a.action=='check-recovery':
             if not a.confirm_offline:raise ValueError('Confirm recovery installation is offline')
             check_recovery(a.path);print('Verified isolated recovery gate');return 0

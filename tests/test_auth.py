@@ -109,6 +109,17 @@ class AdminAuthTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(TokenError):
             self.o.issue(self.cid.client_id,["jobs","worker.manage"])
 
+    async def test_management_approval_status_distinguishes_non_replayable_prompt(self):
+        rid=await self.pending(["jobs","worker.manage"])
+        code=await self.code(rid,["skills.read"],7200)
+        self.assertEqual(self.o.approval_status(rid),"approved_management")
+        self.assertIsNone(await self.o.approve(rid,PASSWORD))
+        await self.o.exchange_authorization_code(self.cid,code)
+        self.assertEqual(self.o.approval_status(rid),"completed")
+        rid=await self.pending(["jobs"])
+        await self.code(rid)
+        self.assertEqual(self.o.approval_status(rid),"approved")
+        self.assertIsNotNone(await self.o.approve(rid,PASSWORD))
     async def test_required_https_real_requested_scope_groups_and_ttl(self):
         rid=await self.pending(["jobs"])
         self.assertIsNone(await self.o.approve(rid,PASSWORD,["skills.write"],7200))

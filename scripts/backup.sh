@@ -73,7 +73,7 @@ source_images(){
 }
 export HUB_DB="$(pwd)/data/hub/hub.sqlite3"
 schema=$(python3 -m hub.maintenance protocol)
-if (( held )); then python3 -m hub.recovery_admin preflight "$(pwd)" "$out"; fi
+if [[ "$schema" == v040 ]] || (( legacy_cold )); then python3 -m hub.recovery_admin preflight "$(pwd)" "$out"; fi
 if (( legacy_cold )); then
     [[ "$schema" == legacy ]] || { echo "Expected legacy database" >&2; exit 1; }
     stop_proof || { echo "Hub/Worker must already be physically stopped" >&2; exit 1; }
@@ -81,6 +81,7 @@ if (( legacy_cold )); then
     [[ "$version" == "$hv" ]] || { echo "Requested legacy version differs from actual image version" >&2; exit 1; }
     token=$(openssl rand -hex 16)
     python3 -m hub.recovery_admin prepare-legacy "$(pwd)" "$token" --confirm-offline
+    python3 -m hub.recovery_admin preflight "$(pwd)" "$out"
     python3 -m hub.recovery_admin archive "$(pwd)" "$out" --legacy --version "$version" --hub-image-id "$hi" --worker-image-id "$wi" --confirm-offline
     echo "Legacy cold snapshot sealed. Do not restart old services or reopen ingress."
     exit 0
@@ -112,7 +113,7 @@ if [[ "$schema" == v040 ]]; then
     if (( ${#running[@]} )); then docker compose stop "${running[@]}"; fi
     stop_proof || { echo "Cannot prove services stopped; keep sealed" >&2; exit 1; }
     source_images || { echo "Cannot establish stopped source images; keep sealed" >&2; exit 1; }
-    if (( held )); then python3 -m hub.recovery_admin preflight "$(pwd)" "$out"; fi
+    python3 -m hub.recovery_admin preflight "$(pwd)" "$out"
     python3 -m hub.recovery_admin archive "$(pwd)" "$out" --version "$hv" --hub-image-id "$hi" --worker-image-id "$wi" --confirm-offline
     if (( leave )); then
         echo "Cold snapshot complete. Admission sealed; services remain stopped."

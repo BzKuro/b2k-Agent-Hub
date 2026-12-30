@@ -119,6 +119,59 @@ class JobTests(unittest.TestCase):
         self.assertNotIn("observed_at",self.s.catalog_status())
         self.assertNotIn("health_fence",self.s.status())
 
+    def test_web_worker_mixed_version_and_log_retention_index(self):
+        from hub import VERSION
+        self.assertNotIn('worker_version',self.s.web_snapshot()['claim_blocked'])
+        with self.s.db(True) as c:
+            self.s.worker_seen(c,'old','2.192.0','ready','0.4.3')
+        self.assertIn('worker_version',self.s.web_snapshot()['claim_blocked'])
+        self.assertNotIn('claim_blocked',self.s.status())
+        with self.s.db(True) as c:self.s.worker_seen(c,'current','2.192.0','ready',VERSION)
+        self.assertNotIn('worker_version',self.s.web_snapshot()['claim_blocked'])
+        self.assertEqual({w['worker_version'] for w in self.s.web_snapshot()['status']['workers']},{VERSION,'0.4.3'})
+        old=self.s.submit('old','fixture')['id'];new=self.s.submit('new','fixture')['id']
+        with self.s.db(True) as c:
+            c.execute("UPDATE tasks SET finished=?,log='retained',status='succeeded' WHERE id=?",(int(time.time())-30*86400,old))
+            c.execute("UPDATE tasks SET finished=?,log='retained',status='succeeded' WHERE id=?",(int(time.time()),new))
+            template=("INSERT INTO tasks(id,title,instruction,mode,executor,origin,status,created,timeout) VALUES(?,?,?,?,?,?,?,?,?)")
+            c.executemany(template,((f'{100000+i:032x}','history','x','text','workbuddy','web','succeeded',1,30) for i in range(5000)))
+            c.execute("DROP INDEX task_log_retention")
+        again=Store(self.root/'jobs.db')
+        with again.db() as c:
+            plan=" ".join(str(r[-1]) for r in c.execute("EXPLAIN QUERY PLAN UPDATE tasks SET log='' WHERE finished<? AND log<>''",(int(time.time()),)))
+            self.assertIn('task_log_retention',plan)
+        again.reap()
+        self.assertEqual(again.web_task_detail(old,True)['log'],'')
+        self.assertEqual(again.web_task_detail(new,True)['log'],'retained')
+
+    def test_mixed_catalog_attempts_preserve_event_order_and_mcp_contract(self):
+        from hub import management as mg
+        from hub.admin_protocol import canonical
+        with patch('hub.store.now',return_value=1234567890),patch('hub.management.now',return_value=1234567890):
+            self.s.catalog_request()
+            job=self.s.catalog_claim('w','fixture','ready')
+            self.s.catalog_finish('w',job['id'],job['lease'],[],'old failure')
+            with self.s.db(True) as c:
+                oid='a'*32
+                epoch=mg.meta(c)['restore_epoch']
+                c.execute("""INSERT INTO mgmt_ops(op_id,actor_kind,actor_key,request_id,fingerprint,operation,payload,expected_revision,catalog_generation,restore_epoch,state,created,deadline,result,finished)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",(oid,'owner','owner','fixture','a'*64,'models.refresh','{}',0,0,epoch,'committed_confirmed',1234567890,1234567990,'{}',1234567890))
+                mg.audit(c,'worker','models.refresh',oid,'committed_confirmed')
+            view=self.s.web_snapshot(catalog=True)['catalog']
+            self.assertEqual(view['latest_attempt']['status'],'succeeded')
+            self.assertEqual(view['refresh']['status'],'failed')
+            self.assertNotIn('latest_attempt',self.s.catalog_status())
+            with self.s.db(True) as c:
+                c.execute("UPDATE mgmt_ops SET state='failed_no_effect',result=? WHERE op_id=?",(json.dumps({'code':'fixture_failure'}),oid))
+                mg.audit(c,'worker','models.refresh',oid,'failed_no_effect')
+            self.s.catalog_request()
+            self.assertEqual(self.s.web_snapshot(catalog=True)['catalog']['latest_attempt']['status'],'queued')
+            job=self.s.catalog_claim('w','fixture','ready')
+            self.s.catalog_finish('w',job['id'],job['lease'],[{'id':'fixture'}],'')
+            self.assertEqual(self.s.web_snapshot(catalog=True)['catalog']['latest_attempt']['status'],'succeeded')
+            with self.s.db(True) as c:c.execute("DELETE FROM mgmt_audit WHERE effect='models.refresh'")
+            self.assertEqual(self.s.web_snapshot(catalog=True)['catalog']['latest_attempt']['status'],'unknown')
+
     def test_web_snapshot_indexes_and_client_counts(self):
         # Simulate the actual prior database with existing rows and no new
         # indexes, then reopen without dropping any business data.

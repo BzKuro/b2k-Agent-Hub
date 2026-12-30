@@ -434,13 +434,29 @@ def run_task(task,heartbeat,executor=None,persist=None,workspace_failed=None,lau
                         output["pause_reason"]="account_"+problem
             if output["error"]:output["log"]+="\n"+output["error"]
         if output["status"]!="cancelled":
-            problem=collect_results(root,baseline,bool(project and output["status"]=="succeeded"),output,
-                                    allow_patch=not expected_tree or baseline==expected_tree,raw=raw_archive)
+            failed_before_collection=bool(project and output["status"]=="failed")
+            # Only a genuinely launched, terminated non-cancelled CLI with
+            # a valid prepared project baseline can yield private partial changes.
+            keep_partial=(project and baseline and proc is not None and proc.poll() is not None and
+                          (not reason or reason=="Task timed out"))
+            with_changes=bool(project and (not failed_before_collection or keep_partial))
+            try:
+                problem=collect_results(root,baseline,with_changes,output,
+                                        allow_patch=not expected_tree or baseline==expected_tree,raw=raw_archive)
+            except Exception as exc:
+                # Preserve the primary CLI failure and usage even when a
+                # second collection step fails. Retain actual storage stop.
+                problem=("workspace storage failure" if isinstance(exc,FileNotFoundError) or isinstance(exc,OSError) and exc.errno in STORAGE_ERRNOS
+                         else "collector failed ("+type(exc).__name__+")")
             if problem:
-                # A failure during result collection is no longer a pure
-                # account diagnosis. Preserve the previous hard-stop semantics.
+                # A failure during collection is no longer pure account
+                # diagnosis. Preserve previous conservative health semantics.
                 output.pop("pause_reason",None)
-                output.update(status="failed",error="Incomplete result collection: "+problem)
+                diagnostic="Incomplete result collection: "+problem
+                if failed_before_collection:
+                    output["log"]+="\n"+diagnostic
+                    output["error"]=(output["error"]+"; "+diagnostic)[:1000]
+                else:output.update(status="failed",error=diagnostic)
                 if problem=="workspace storage failure":
                     output["pause"]=True
                     if workspace_failed is not None:workspace_failed()

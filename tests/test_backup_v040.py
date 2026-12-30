@@ -708,6 +708,117 @@ fi
         with sqlite3.connect(self.db) as c:self.assertEqual(c.execute('SELECT health_fence FROM mgmt_admission').fetchone()[0],'fixture')
         with self.assertRaises(ValueError):admission(self.db,'release-inplace',epoch,reviewed=True,auto=auto)
 
+    def test_completed_marker_old_receipt_and_new_durable_completion_survive_epoch_change(self):
+        from hub.recovery_admin import (completed_marker,config_digest,publish_auto_marker,
+                                        require_unstarted_marker,read_auto_marker,RECOVERY_BINDING_KEY)
+        from hub.management import health_stop
+        import hashlib
+        # The archive's configuration is the OLD source, not the new target.
+        cfg=dict(mode='https',url='https://target.invalid',port='18766',bind='127.0.0.1',tls='1',cli='2.192.0')
+        marker_path=self.root/'.agent-hub-backup.auto'
+        marker=dict(nonce=EPOCH,tree='d'*64,release=VERSION,caddy='',config=cfg)
+        images={'hub':'sha256:'+'a'*64,'worker':'sha256:'+'1'*64}
+        runtime={'HUB_MODE':cfg['mode'],'HUB_BASE_URL':cfg['url'],'HUB_PORT':cfg['port'],
+                 'HUB_BIND':cfg['bind'],'CODEBUDDY_VERSION':cfg['cli'],'HUB_IMAGE_ID':images['hub'],'WORKER_IMAGE_ID':images['worker']}
+        original=self.root/('.agent-hub-backup.'+EPOCH+'.tar.gz')
+        publish_auto_marker(marker_path,marker)
+        require_unstarted_marker(self.root,marker_path)
+        self.seal();archive(self.root,original,'0.4.3',images=images)
+        sha=hashlib.sha256(original.read_bytes()).hexdigest()
+        seed=dict(nonce=EPOCH,source=marker['tree'],release=VERSION,config=config_digest(cfg))
+        prepare_upgrade(self.root,original,images,auto=seed)
+        epoch=mode(self.db)[1]
+        evidence(self.db,epoch)
+        with sqlite3.connect(self.db) as c:
+            c.execute("UPDATE mgmt_meta SET hub_image_id=?,worker_image_id=?",tuple(images.values()))
+        self.conf.write_text('ADMIN_PASSWORD=fixture\nWORKER_TOKEN=fixture\n'+''.join(k+'='+v+'\n' for k,v in runtime.items()))
+        admission(self.db,'release-inplace',epoch,reviewed=True,
+                 auto=dict(proof={**seed,'archive':sha},hub_image=images['hub'],worker_image=images['worker'],cli=cfg['cli']))
+        def prove(other_images=images,other_runtime=runtime):
+            return completed_marker(self.root,marker_path,other_images,VERSION,cfg['cli'],other_runtime)
+        self.assertEqual(prove(),epoch)
+        self.assertNotIn(RECOVERY_BINDING_KEY,self.store.status()['settings'])
+        self.assertNotIn(RECOVERY_BINDING_KEY,self.store.web_snapshot()['settings'])
+        # Normal later job/artifact data and an ordinary sealed backup are
+        # unrelated to the original completion, and must not be rolled back.
+        job=self.store.submit('new after upgrade','fixture')
+        current=self.store.claim('w')
+        self.store.finish(job['id'],current['lease'],'w','succeeded',artifacts={'new.txt':b'new'})
+        next_epoch='e'*32
+        admission(self.db,'begin',next_epoch);evidence(self.db,next_epoch)
+        admission(self.db,'seal',next_epoch)
+        with self.assertRaises(ValueError):prove()
+        ordinary=self.root/'ordinary.tar.gz'
+        archive(self.root,ordinary,VERSION,images=images)
+        admission(self.db,'release-sealed',next_epoch,reviewed=True)
+        self.assertEqual(prove(),epoch)
+        with self.store.db(True) as c:
+            health_stop(c,'fixture');c.execute("UPDATE settings SET value='true' WHERE key='paused'")
+            c.execute("DELETE FROM mgmt_audit WHERE effect='maintenance.release-inplace'")
+        self.assertEqual(prove(),epoch) # new durable receipt independent of audit
+        self.assertTrue(self.store.settings()['paused'])
+        self.assertEqual(self.store.get(job['id'])['status'],'succeeded')
+        self.assertEqual(hashlib.sha256(original.read_bytes()).hexdigest(),sha)
+        with self.assertRaises(ValueError):prove({**images,'worker':'sha256:'+'f'*64})
+        with self.assertRaises(ValueError):prove(other_runtime={**runtime,'HUB_PORT':'17777'})
+        with self.assertRaises(ValueError):require_unstarted_marker(self.root,marker_path)
+        saved=original.with_suffix('.hidden');original.rename(saved)
+        with self.assertRaises(OSError):prove()
+        with self.assertRaises(ValueError):require_unstarted_marker(self.root,marker_path)
+        saved.rename(original)
+        # Reproduce exact v042/v043 binding lacking durable config/receipt.
+        with sqlite3.connect(self.db) as c:
+            b=json.loads(c.execute("SELECT value FROM settings WHERE key=?",(RECOVERY_BINDING_KEY,)).fetchone()[0])
+            b.pop('completion');b['auto'].pop('config')
+            c.execute("UPDATE settings SET value=? WHERE key=?",(json.dumps(b),RECOVERY_BINDING_KEY))
+        with self.assertRaisesRegex(ValueError,'evidence unavailable'):prove()
+        with sqlite3.connect(self.db) as c:
+            c.execute("INSERT INTO mgmt_audit(created,actor_ref,effect,target,state,detail) VALUES(?,?,?,?,?,?)",
+                (int(time.time()),'local','maintenance.release-inplace',epoch,'open',json.dumps({**images,'cli':cfg['cli']})))
+        self.assertEqual(prove(),epoch)
+        with sqlite3.connect(self.db) as c:
+            restore_epoch=c.execute("SELECT restore_epoch FROM mgmt_meta").fetchone()[0]
+            c.execute("UPDATE mgmt_meta SET restore_epoch=?",('f'*32,))
+        with self.assertRaises(ValueError):prove()
+        with sqlite3.connect(self.db) as c:c.execute("UPDATE mgmt_meta SET restore_epoch=?",(restore_epoch,))
+        # Old evidence in place; new explicit options are separately persisted.
+        replacement={**marker,'nonce':'c'*32,'tree':'1'*64,'config':{**cfg,'port':'18888','tls':'0'}}
+        publish_auto_marker(marker_path,replacement,previous=marker)
+        self.assertEqual(read_auto_marker(marker_path),replacement)
+        self.assertEqual(marker_path.stat().st_nlink,1)
+        require_unstarted_marker(self.root,marker_path)
+        with self.assertRaises(ValueError):publish_auto_marker(marker_path,previous=marker)
+        self.assertEqual(mode(self.db)[0],'open')
+        publish_auto_marker(marker_path,previous=replacement)
+        self.assertFalse(marker_path.exists())
+        self.assertEqual(hashlib.sha256(original.read_bytes()).hexdigest(),sha)
+        self.assertTrue(ordinary.exists())
+
+    def test_manual_backup_pressure_rejects_before_maintenance(self):
+        script=self.root/'scripts';script.mkdir()
+        shutil.copyfile(ROOT/'scripts/backup.sh',script/'backup.sh')
+        binpath=self.temp/'fakebin';binpath.mkdir()
+        python=binpath/'python3'
+        python.write_text("""#!/bin/sh
+echo "$*" >> "$CALLS"
+if [ "$*" = '-m hub.maintenance protocol' ]; then echo "$SCHEMA"; exit 0; fi
+if [ "$2" = hub.recovery_admin ] && [ "$3" = preflight ]; then exit 42; fi
+exit 99
+""");python.chmod(0o755)
+        docker=binpath/'docker';docker.write_text('#!/bin/sh\necho docker-called >> "$CALLS"\nexit 99\n');docker.chmod(0o755)
+        calls=self.temp/'calls'
+        initial=mode(self.db)
+        for schema,args in (('v040',[]),('legacy',['--legacy-cold','--confirm-ingress-blocked','--confirm-reconciled','0.3.4'])):
+            calls.write_text('')
+            env={**os.environ,'SCHEMA':schema,'CALLS':str(calls),'PATH':str(binpath)+':'+os.environ['PATH']}
+            result=subprocess.run(['bash',str(script/'backup.sh'),*args,str(self.target)],env=env,capture_output=True,text=True,timeout=10)
+            self.assertEqual(result.returncode,42)
+            self.assertEqual(len(calls.read_text().splitlines()),2)
+            self.assertIn('hub.recovery_admin preflight',calls.read_text())
+            self.assertNotIn('docker-called',calls.read_text())
+            self.assertEqual(mode(self.db),initial)
+            self.assertFalse(self.target.exists())
+
     def test_interrupted_private_archive_not_candidate_source_or_docker_context(self):
         # Real Git ignore behavior plus the actual installer digest function;
         # leave the unknown private partial archive untouched.

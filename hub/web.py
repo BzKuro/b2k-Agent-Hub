@@ -59,21 +59,26 @@ def approval_complete(redirect):
     return response
 
 FIELD_LIMITS={"title":240,"instruction":32000,"name":100,"repo":240,"branch":250,"token":500,"rules":12000,"knowledge_bank":100,"q":240,"note":4000,"challenge":128}
+BYTE_LIMITS={"title":240,"instruction":32000}
 NUMBER_LIMITS={"concurrency":(1,4),"daily_limit":(1,100),"timeout":(30,7200),"log_retention_days":(1,90),"max_turns":(1,100)}
 ERR_MAP={"Invalid concurrency":("concurrency","并发上限为 1–4。"),"Invalid daily_limit":("daily_limit","每日任务上限为 1–100。"),"Invalid timeout":("timeout","超时为 30–7200 秒。"),"Invalid log_retention_days":("log_retention_days","日志保留为 1–90 天。"),"Max turns must be 1–100":("max_turns","最大回合数为 1–100。"),"Invalid repo or branch":("repo","请检查仓库 owner/repo 和目标分支格式。"),"Project token required":("token","请输入有效的 GitHub Token。"),"Select registered project":("project_id","请选择已启用的项目。"),"Project mode required":("project_id","只有 GitHub 项目任务可关联项目。"),"Unknown or disabled project":("project_id","项目不存在或已停用。"),"Select an enabled model":("model","请选择已勾选且可用的模型。"),"Enable at least one discovered model":("enabled_models","启用白名单时至少勾选一个已发现的模型。"),"Selected model does not advertise that effort":("effort","所选模型不支持此推理强度。"),"Selected model does not advertise that context window":("context_window","所选模型不支持此上下文窗口。"),"Context window must be auto/default/max or 32k–16m":("context_window","请输入 auto/default/max 或 32k–16m 范围内的窗口。"),"Create a new project for a different repository or base branch":("repo","仓库或分支变更需要添加新项目。"),"请选择通过或需修改。":("verdict","请选择通过或需修改。")}
-def err_info(message):return ERR_MAP.get(str(message),(None,str(message)))
+def err_info(message):
+    for name,label in (("title","任务名称"),("instruction","执行要求")):
+        if str(message)==name.capitalize()+" must be nonempty and ≤ "+str(BYTE_LIMITS[name])+" bytes":
+            return name,label+"不能为空，UTF-8 最多 "+str(BYTE_LIMITS[name])+" 字节。"
+    return ERR_MAP.get(str(message),(None,str(message)))
 def err_banner(message):return '<div class="error" role="alert">'+e(err_info(message)[1])+'</div>' if message else ''
 def error_for(name,error):
     return '<span class="field-message">'+e(err_info(error)[1])+'</span>' if error and err_info(error)[0]==name else ''
 def field(name,label,value="",kind="text",required=False,error=None,readonly=False):
     bounds=(' min="'+str(NUMBER_LIMITS[name][0])+'" max="'+str(NUMBER_LIMITS[name][1])+'" step="1"' if kind=="number" and name in NUMBER_LIMITS else '')
-    limit=' maxlength="'+str(FIELD_LIMITS[name])+'"' if name in FIELD_LIMITS else ''
+    limit=' data-byte-limit="'+str(BYTE_LIMITS[name])+'"' if name in BYTE_LIMITS else ' maxlength="'+str(FIELD_LIMITS[name])+'"' if name in FIELD_LIMITS else ''
     autocomplete=' autocomplete="current-password"' if name=="password" else ' autocomplete="off"' if name in ("token","challenge") else ''
     msg=error_for(name,error)
-    return '<label class="field'+(' has-error' if msg else '')+'">'+e(label)+f'<input name="{e(name)}" type="{kind}" value="{e(value)}" {"required" if required else ""}'+bounds+limit+autocomplete+(' readonly' if readonly else '')+(' aria-invalid="true"' if msg else '')+'>'+msg+'</label>'
+    return '<label class="field'+(' has-error' if msg else '')+'">'+e(label)+f'<input name="{e(name)}" type="{kind}" value="{e(value)}" {"required" if required else ""}'+bounds+limit+autocomplete+(' readonly' if readonly else '')+(' aria-invalid="true"' if msg else '')+'>'+('<span class="row-label" data-byte-count>UTF-8 最多 '+str(BYTE_LIMITS[name])+' 字节</span>' if name in BYTE_LIMITS else '')+msg+'</label>'
 def area(name,label,value="",required=False,error=None):
     msg=error_for(name,error)
-    return '<label class="field'+(' has-error' if msg else '')+'">'+e(label)+'<textarea name="'+e(name)+'" '+('required' if required else '')+(' maxlength="'+str(FIELD_LIMITS[name])+'"' if name in FIELD_LIMITS else '')+(' aria-invalid="true"' if msg else '')+'>'+e(value)+'</textarea>'+msg+'</label>'
+    return '<label class="field'+(' has-error' if msg else '')+'">'+e(label)+'<textarea name="'+e(name)+'" '+('required' if required else '')+(' data-byte-limit="'+str(BYTE_LIMITS[name])+'"' if name in BYTE_LIMITS else ' maxlength="'+str(FIELD_LIMITS[name])+'"' if name in FIELD_LIMITS else '')+(' aria-invalid="true"' if msg else '')+'>'+e(value)+'</textarea>'+('<span class="row-label" data-byte-count>UTF-8 最多 '+str(BYTE_LIMITS[name])+' 字节</span>' if name in BYTE_LIMITS else '')+msg+'</label>'
 def select(name,label,choices,value="",error=None,required=False):
     msg=error_for(name,error);return '<label class="field'+(' has-error' if msg else '')+'">'+e(label)+'<select name="'+e(name)+'"'+(' required' if required else '')+(' aria-invalid="true"' if msg else '')+'>'+''.join('<option value="'+e(v)+'" '+('selected' if str(v)==str(value) else '')+'>'+e(t)+'</option>' for v,t in choices)+'</select>'+msg+'</label>'
 def exec_fields(st,current=None,inherit=True,include_model=True,allow_project=True,error=None):
@@ -296,6 +301,8 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False,management=None):
         state=await asyncio.to_thread(oauth.approval_status,request_id)
         if state=="expired":return render("授权","<section><h1>授权请求已过期</h1><p>请返回 ChatGPT 重新发起连接。</p></section>",False,400)
         if state=="completed":return render("授权","<section><h1>授权码已被客户端使用</h1><p>请返回 ChatGPT 完成工具扫描，若连接仍失败，请重新发起连接。</p></section>",False)
+        if state=="approved_management":
+            return render("授权",'<section><h1>管理授权已确认</h1><p>若原授权页面仍打开，请使用其中的客户端回跳链接。若返回客户端失败，请重新发起连接并确认新的授权请求。</p></section>',False)
         notice='<div class="error">'+e(message)+'</div>' if message else ''
         if state=="approved":notice+='<p>此前已确认授权。如果返回客户端失败，可再输入密码重试回跳。</p>'
         details=await asyncio.to_thread(oauth.approval_details,request_id)
@@ -357,9 +364,11 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False,management=None):
         # The inline details remain available without JavaScript; the main action opens a dialog.
         usage_dialog='<dialog id="usage-dialog"><div class="dialog-head"><h2>今日积分详情</h2><button type="button" data-close-dialog>关闭</button></div><div class="dialog-body"><strong class="num">'+e(shown)+'</strong>'+usage_detail+'</div></dialog><noscript>'+folded('今日用量明细',usage_detail)+'</noscript>'
         reasons=snap.get('claim_blocked',[]);worker='<span class="status '+('ok' if r['workers'] else 'fail')+'">Worker '+('已连接' if r['workers'] else '离线')+'</span>'
-        block_labels={"maintenance":"维护锁生效，暂不可提交或领取任务。","health":("独立健康锁生效，请核对 Worker 故障。" if setup else "独立健康锁生效，请前往管理页核对故障。"),"paused":"队列已暂停。确认执行条件恢复后，在设置取消暂停并保存。","management":"管理操作进行中，任务领取已暂停。","catalog":"正在刷新模型目录。","daily_limit":"今日任务数已达上限。","concurrency":"执行并发已达上限。"}
+        block_labels={"maintenance":"维护锁生效，暂不可提交或领取任务。","health":("独立健康锁生效，请核对 Worker 故障。" if setup else "独立健康锁生效，请前往管理页核对故障。"),"paused":"队列已暂停。确认执行条件恢复后，在设置取消暂停并保存。","management":"管理操作进行中，任务领取已暂停。","catalog":"正在刷新模型目录。","daily_limit":"今日任务数已达上限。","concurrency":"执行并发已达上限。","worker_version":"全部近期 Worker 版本不匹配或尚未上报版本，请同时重建 Hub 与 Worker。"}
         # All are actual current conditions, not a guarantee that the Worker has a valid CLI/model.
         alerts=''.join('<div class="'+('error' if v in ('maintenance','health') else 'notice-inline')+'">'+e(block_labels.get(v,v))+'</div>' for v in reasons)
+        if r['workers'] and any(w['worker_version']!=VERSION for w in r['workers']) and 'worker_version' not in reasons:
+            alerts+='<p class="notice-inline">部分 Worker 版本不匹配，请核对部署；当前有同版本 Worker。</p>'
         if invalid:alerts+='<p class="notice-inline">部分筛选条件已失效，已清除。</p>'
         nexturl=list_url({**params,'offset':str(offset+50)});prevurl=list_url({**params,'offset':str(max(0,offset-50))})
         pagination='<div class="pagination"><span>第 '+str(offset//50+1)+' 页 · '+(str(offset+1)+'–'+str(offset+len(items))+' 条' if items else '无记录')+'</span><div class="actions">'+(link(prevurl,"上一页",True) if offset else '<button disabled>上一页</button>')+(link(nexturl,"下一页",True) if next_page else '<button disabled>下一页</button>')+'</div></div>'
@@ -448,10 +457,12 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False,management=None):
         snap=s.web_snapshot(catalog=True);r=snap['status'];st=snap['settings'];catalog=snap['catalog'];data=data or {}
         workers=''.join('<div class="executor-identity"><strong class="identity">Worker '+e(w['worker_version'] or '版本未上报')+'</strong><span class="muted">CLI '+e(w['version'] or '未知')+'</span><span class="muted">最近连接 '+dt(w['seen'])+'</span></div><p class="muted">'+e({'running':'执行中','catalog':'刷新模型中'}.get(w['info'],w['info']))+'</p>' for w in r['workers']) or '<p class="muted">没有近期 Worker 心跳。</p>'
         if any(w['worker_version']!=VERSION for w in r['workers']):workers+='<div class="error">Hub 与 Worker 版本不一致，请同时重建两个服务。</div>'
-        refresh=catalog['refresh'];observed=catalog.get('observed_at');refreshed='<p class="sub">最近成功刷新：'+dt(observed)+'</p>' if observed else '<p class="sub">尚无成功刷新记录。</p>'
-        if refresh.get('finished') and refresh['finished']!=observed:refreshed+='<p class="sub">上次刷新尝试：'+dt(refresh['finished'])+'</p>'
+        refresh=catalog['latest_attempt'];observed=catalog.get('observed_at');refreshed='<p class="sub">最近成功刷新：'+dt(observed)+'</p>' if observed else '<p class="sub">尚无成功刷新记录。</p>'
+        if refresh.get('status')=='unknown':refreshed+='<p class="sub">最近刷新顺序无法确定。</p>'
+        if refresh.get('finished') and (refresh['finished']!=observed or refresh.get('status')=='failed'):refreshed+='<p class="sub">上次刷新尝试：'+dt(refresh['finished'])+'</p>'
         if refresh.get('error'):refreshed+='<p class="error">'+e(refresh['error'])+'</p>'
-        if refresh.get('status') in ('queued','running'):refreshed+='<p class="notice-inline">模型目录刷新中，完成后请刷新页面。</p>'
+        if refresh.get('status')=='needs_recovery':refreshed+='<p class="notice-inline">模型刷新待核对，请前往管理页检查。</p>'
+        if refresh.get('status') in ('queued','draining','running'):refreshed+='<p class="notice-inline">模型目录刷新中，完成后请刷新页面。</p>'
         help_body='<pre>cd /opt/b2k-agent-hub\ndocker compose exec --user 10001:10001 -e HOME=/home/buddy worker env -u WORKER_TOKEN -u HUB_INTERNAL_URL codebuddy</pre><p>登录后刷新模型；在线仅代表 Worker 已连接。</p><p>修复登录或额度后，在设置取消暂停并保存；若另有健康锁，须先按恢复证据处理。</p>'+form(a['csrf'],'/action',hidden('test')+request_field(),'提交最小调用测试（消耗积分）','')
         body=heading('执行器',link('/executors?help=1','登录与测试',True),'WorkBuddy')+'<div class="panel executor-info"><div><span class="status '+('ok' if r['workers'] else 'fail')+'">'+('已连接' if r['workers'] else '离线')+'</span>'+workers+refreshed+'</div><div class="actions">'+form(a['csrf'],'/action',hidden('catalog')+request_field(),'刷新账户模型（不发起推理）','')+'</div></div>'
         if req.query_params.get('help')=='1':body+=panel('登录与测试',help_body)

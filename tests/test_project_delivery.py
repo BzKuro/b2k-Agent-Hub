@@ -1,5 +1,6 @@
 """GitHub project snapshots, collection and durable delivery."""
 import unittest
+import sys
 import tempfile
 import base64
 from contextlib import nullcontext
@@ -253,6 +254,56 @@ Path('../out/report.txt').write_bytes(b'report\x00\xff\r\n')
         self.assertEqual(report["name"], "report.txt")
         page = server.get_artifact(report["id"], encoding="base64")
         self.assertEqual(base64.b64decode(page["data"]), b"report\x00\xff\r\n")
+
+    def test_failed_project_preserves_private_changes_without_publication(self):
+        box=Outbox(self.root/'outbox')
+        client=TestClient(server.app,base_url="http://localhost:8080")
+        self.addCleanup(client.close)
+        def persist(result):
+            box.save({**result,**{k:self.task[k] for k in ("id","lease","worker")}})
+        def api(action,body):
+            reply=client.post("/worker/"+action,headers=H,json=body)
+            self.assertEqual(reply.status_code,200,reply.text[:200])
+            return reply.json()
+        script="""from pathlib import Path
+import json,sys
+Path('README.md').write_text('partial change')
+Path('../out/report.txt').write_bytes(b'partial report')
+print(json.dumps({'type':'result','result':'failed','_meta':{'codebuddy.ai/sessionCost':{'totalCredits':0.4}}}),flush=True)
+sys.exit(3)
+"""
+        result=runner.run_task(self.task,lambda:False,OfflineCLI(script),persist=persist)
+        self.assertEqual(result['status'],'failed');self.assertEqual(result['error'],'CLI exited 3')
+        self.assertEqual(result['usage']['credits'],0.4)
+        self.assertTrue(result['changes'])
+        self.assertTrue(Outbox(box.root).reconcile(api))
+        pending,=box.root.glob('*.unresolved')
+        body,_=box._read(pending)
+        self.assertEqual(body['changes'],result['changes'])
+        got=self.store.get(self.task['id'])
+        self.assertEqual(got['status'],'failed');self.assertFalse(got['pr_url'])
+        self.assertEqual(self.projects.calls,[])
+        self.assertIn('report.txt',[x['name'] for x in got['artifacts']])
+
+    def test_partial_timeout_and_secondary_collection_preserve_primary_error(self):
+        script="from pathlib import Path\nimport time\nPath('README.md').write_text('partial')\n"
+        result=runner.run_task({**self.task,'timeout':0.5},lambda:False,OfflineCLI(script+"time.sleep(4)"))
+        self.assertEqual(result['status'],'failed');self.assertIn('timed out',result['error']);self.assertTrue(result['changes'])
+        class InvalidResultCLI:
+            def command(self,task,prompt):
+                return [sys.executable,"-c",script+"print('{\"type\":\"result\",\"is_error\":true,\"result\":\"failed\"}')"]
+        invalid=runner.run_task(self.task,lambda:False,InvalidResultCLI())
+        self.assertEqual(invalid['status'],'failed');self.assertIn('Invalid CLI result',invalid['error']);self.assertTrue(invalid['changes'])
+        result=runner.run_task(self.task,lambda:True,OfflineCLI(script))
+        self.assertEqual(result['status'],'cancelled');self.assertEqual(result['changes'],[])
+        with patch.object(runner,'collect_results',return_value='Git change count exceeds 32'):
+            failed=runner.run_task(self.task,lambda:False,OfflineCLI("import sys;sys.exit(7)"))
+        self.assertEqual(failed['status'],'failed');self.assertTrue(failed['error'].startswith('CLI exited 7'))
+        self.assertIn('Git change count',failed['error']);self.assertFalse(failed['pause'])
+        with patch.object(runner,'collect_results',return_value='workspace storage failure'):
+            failed=runner.run_task(self.task,lambda:False,OfflineCLI("import sys;sys.exit('login required')"))
+        self.assertTrue(failed['pause']);self.assertNotIn('pause_reason',failed)
+        self.assertTrue(failed['error'].startswith('CLI exited 1'));self.assertIn('storage failure',failed['error'])
 
     def test_change_boundary_and_unsafe_changes(self):
         result = runner.run_task(self.task, lambda: False, OfflineCLI("""
