@@ -1,5 +1,5 @@
 """One-shot ACP account capability discovery, without inference."""
-import json, subprocess, select, os, time, tempfile, pathlib
+import json, subprocess, select, os, time, tempfile, pathlib, re
 from contextlib import nullcontext
 from hub import VERSION
 def discover(root, env, user_args, owned, kill, launch_guard=None):
@@ -30,7 +30,7 @@ def discover(root, env, user_args, owned, kill, launch_guard=None):
             session=rpc(2,"session/new",{"cwd":dirname,"mcpServers":[]})
             models=session.get("models",{}).get("availableModels",[])
             if not models:raise ValueError("No account models returned")
-            return [{"id":m["modelId"],"name":m.get("name"),"max_input":m.get("maxInputTokens"),"efforts":m.get("effortOptions",[]),"credits":m.get("credits",""),"windows":[x.get("value") for x in m.get("contextWindowOptions",[]) if isinstance(x,dict)]} for m in models]
+            return [{"id":m["modelId"],"name":m.get("name"),"max_input":m.get("maxInputTokens"),"efforts":m.get("effortOptions",[]),"credits":m.get("credits") if m.get("credits") is not None else m.get("description","") if isinstance(m.get("description"),str) and re.fullmatch(r"x[0-9]+(?:\.[0-9]+)?",m["description"]) else "","windows":[x.get("value") for x in m.get("contextWindowOptions",[]) if isinstance(x,dict)]} for m in models]
         finally:
             kill(proc)
             proc.stdin.close();proc.stdout.close()

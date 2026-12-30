@@ -54,8 +54,19 @@ fi
         env = dict(os.environ, PATH=str(self.root)+":"+os.environ["PATH"],
                    ACTIVE=active, CALLS=str(self.root / "calls"), PYTHON=sys.executable,
                    PYTHONPATH=str(ROOT), HUB_DB=str(self.db.path))
-        return subprocess.run(["bash", str(self.script), str(target or self.out)], cwd=self.root,
-                              text=True, capture_output=True, env=env, timeout=15)
+        # This class exercises the historical archive/gate format. Present
+        # the actual pre-mgmt schema to the legacy branch; new sealed backup
+        # and credential-invalidating restore are covered in test_backup_v040.
+        import sqlite3
+        with sqlite3.connect(self.db.path) as db:
+            db.execute("PRAGMA foreign_keys=OFF")
+            for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'mgmt_%'").fetchall():
+                db.execute('DROP TABLE "'+name+'"')
+        try:
+            return subprocess.run(["bash", str(self.script), str(target or self.out)], cwd=self.root,
+                                  text=True, capture_output=True, env=env, timeout=15)
+        finally:
+            self.db=Store(self.db.path)
 
     def stops_and_starts(self):
         return [s for s in (self.root/"calls").read_text().splitlines() if s.startswith(("compose stop ","compose start "))]
@@ -68,14 +79,19 @@ fi
         dest = self.root / "restore"
         dest.mkdir()
         subprocess.run(["tar", "-xzf", self.out, "-C", dest], check=True)
+        # Inspect historical locked backup before additive migration; v0.4.0
+        # restore must be a separate recovery workflow rather than this legacy unlock.
+        import sqlite3,json
+        with sqlite3.connect(dest / "data/hub/hub.sqlite3") as legacy:
+            self.assertTrue(json.loads(legacy.execute("SELECT value FROM settings WHERE key='backup_lock'").fetchone()[0]))
+        gate(dest / "data/hub/hub.sqlite3","unlock-restored")
         restored = Store(dest / "data/hub/hub.sqlite3")
         self.assertEqual(restored.get(self.result["id"])["status"], "succeeded")
         self.assertEqual(restored.artifact(self.result["artifacts"][0]["id"])["data"], b"verified")
         self.assertTrue(restored.settings()["paused"])
-        self.assertTrue(restored.settings()["backup_lock"])
+        self.assertFalse(restored.settings().get("backup_lock"))
         self.assertFalse(self.db.settings().get("backup_lock"))
         self.assertEqual((dest/"data/outbox/result").read_text(),"fixture-pending-result")
-        gate(restored.path, "unlock-restored")
         self.assertFalse(restored.settings().get("backup_lock"))
         self.assertTrue(restored.settings()["paused"])
         self.assertEqual((dest/".env").read_bytes(), (self.install/".env").read_bytes())
@@ -123,7 +139,7 @@ fi
         self.db.configure(paused=False)
         self.db.submit("queued","fixture")
         gate(self.db.path,"acquire","a"*32)
-        self.db.configure(paused=False)
+        with self.assertRaises(ValueError):self.db.configure(paused=False)
         self.assertIsNone(self.db.claim("racing"))
         self.db.catalog_request()
         self.assertIsNone(self.db.catalog_claim("racing","",""))

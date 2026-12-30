@@ -42,7 +42,7 @@ with TestClient(app,base_url="http://203.0.113.10:8765") as c:
     done=c.post('/worker/finish',headers=headers,json={'worker':'w','id':task['id'],'lease':task['lease'],'status':'succeeded','summary':'OK'})
     assert done.status_code==200,done.text
     assert 'OK' in c.get(resp.headers['location']).text
-    assert 'bash install.sh --https' in c.get('/connect').text
+    assert 'bash install.sh --upgrade' in c.get('/connect').text
     assert c.get('/',headers={'Host':'wrong.example'}).status_code==400
 """
         with tempfile.TemporaryDirectory() as d:

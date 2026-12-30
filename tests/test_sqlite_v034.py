@@ -34,10 +34,10 @@ class LockedWriterTests(unittest.TestCase):
         attempts = Semaphore(0)
         db = self.store.db
 
-        def observed(write=False):
+        def observed(write=False,kind='new'):
             if write:
                 attempts.release()
-            return db(write)
+            return db(write,kind=kind)
 
         with db(True), patch.object(self.store, "db", observed):
             pending = [self.pool.submit(post) for post in posts]

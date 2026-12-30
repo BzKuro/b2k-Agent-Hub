@@ -25,6 +25,7 @@ jobs:
           python -m compileall -q hub worker tests
           bash -n install.sh
           bash -n scripts/backup.sh
+          bash -n scripts/restore.sh
           python -m unittest discover -s tests -v
       - name: Build, start and back up disposable services
         shell: bash

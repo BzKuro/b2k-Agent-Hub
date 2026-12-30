@@ -28,6 +28,13 @@ from worker import runner
 from worker.outbox import Outbox
 
 
+class IdleManagementFixture:
+    def __init__(self,*args,**kwargs):
+        from worker.admin_coordinator import DrainGate
+        self.gate=DrainGate();self.gate.set(False)
+    def run(self):pass
+    def snapshot_plugin(self):return None
+
 class ClaimVersionTests(unittest.TestCase):
     def setUp(self):
         d=tempfile.TemporaryDirectory();self.addCleanup(d.cleanup)
@@ -45,7 +52,7 @@ class ClaimVersionTests(unittest.TestCase):
         job=self.s.submit("fixture","offline")
         self.s.catalog_request()
         for extra in ({}, {"worker_version":""}, {"worker_version":"0.3.1"},
-                      {"worker_version":"0.4.0"}):
+                      {"worker_version":"0.3.4"}):
             result=self.call("claim",{"worker":"old","version":"2.192.0",**extra})
             self.assertIsNone(result["task"])
             self.assertNotIn("maintenance",result)
@@ -268,6 +275,7 @@ class WorkspaceFailureTests(unittest.TestCase):
             env={"WORKER_TOKEN":"fixture","HUB_INTERNAL_URL":"http://no-real-service",
                  "HOSTNAME":"fixture","OUTBOX_DIR":str(outbox),"WORKER_SLOTS":"1"}
             with patch.dict(os.environ,env),patch.object(runner,"ROOT",root), \
+                 patch("worker.admin.SkillManager"),patch("worker.admin_coordinator.Coordinator",IdleManagementFixture), \
                  patch.object(runner,"HOME",home),patch.object(runner,"urlopen",side_effect=http), \
                  patch.object(runner.subprocess,"run",return_value=SimpleNamespace(stdout=b"2.192.0")), \
                  patch.object(runner.subprocess,"Popen",side_effect=AssertionError("CLI started")) as cli, \
@@ -341,6 +349,7 @@ class WorkspaceFailureTests(unittest.TestCase):
             env={"WORKER_TOKEN":"fixture","HUB_INTERNAL_URL":"http://no-real-service",
                  "HOSTNAME":"fixture","OUTBOX_DIR":str(outbox),"WORKER_SLOTS":"2"}
             with patch.dict(os.environ,env),patch.object(runner,"ROOT",root), \
+                 patch("worker.admin.SkillManager"),patch("worker.admin_coordinator.Coordinator",IdleManagementFixture), \
                  patch.object(runner,"HOME",home),patch.object(runner,"urlopen",side_effect=http), \
                  patch.object(runner.subprocess,"run",return_value=SimpleNamespace(stdout=b"2.192.0")), \
                  patch.object(runner.subprocess,"Popen",side_effect=AssertionError("CLI started")) as cli, \

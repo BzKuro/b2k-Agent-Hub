@@ -1,0 +1,405 @@
+"""Offline P0 checks of OAuth authorization/family lifecycle and atomic races."""
+import asyncio
+import hashlib
+import json
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import patch
+from contextlib import contextmanager
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from mcp.server.auth.provider import AuthorizationParams, TokenError, AuthorizeError, RegistrationError
+from mcp.shared.auth import OAuthClientInformationFull
+from hub.auth import OAuth, hash_key
+from hub.admin_auth import init_auth_schema, resolve_actor, revoke_client, revoke_family, invalidate_restored_auth, downgrade_management
+from hub.store import now
+
+REDIRECT="https://chatgpt.com/connector_platform_oauth_redirect"
+BASE="https://fixture.invalid"
+PASSWORD="owner-password-test-fictional"
+
+
+class AuthDB:
+    """Single SQLite DB fixture; schema and admission signature match Store."""
+    def __init__(self,path):
+        self.path=path
+        with self.db(True) as c:
+            c.execute("CREATE TABLE auth(kind TEXT NOT NULL,key TEXT NOT NULL,value TEXT NOT NULL,expires INTEGER NOT NULL,PRIMARY KEY(kind,key))")
+            c.execute("CREATE TABLE mgmt_meta(owner_id TEXT,restore_epoch TEXT,enabled INTEGER)")
+            c.execute("INSERT INTO mgmt_meta VALUES('owner','0123456789abcdef0123456789abcdef',1)")
+            init_auth_schema(c)
+    @contextmanager
+    def db(self,write=False,kind="new"):
+        c=sqlite3.connect(self.path,timeout=4);c.row_factory=sqlite3.Row
+        try:
+            if write:c.execute("BEGIN IMMEDIATE")
+            yield c
+            c.commit()
+        except BaseException:
+            c.rollback()
+            raise
+        finally:c.close()
+    def auth_get(self,kind,key):
+        from hub.admin_auth import read_auth
+        with self.db() as c:return read_auth(c,kind,key)
+
+
+class AdminAuthTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        tmp=self.enterContext(tempfile.TemporaryDirectory())
+        self.s=AuthDB(Path(tmp)/"auth.db")
+        self.o=OAuth(self.s,BASE,PASSWORD)
+        self.cid=OAuthClientInformationFull(client_id="test-client",redirect_uris=[REDIRECT],
+            token_endpoint_auth_method="none",scope="jobs offline_access worker.manage")
+        await self.o.register_client(self.cid)
+    async def pending(self,scopes=None,oauth=None):
+        oauth=oauth or self.o
+        p=AuthorizationParams(state="fictional-state",scopes=scopes,
+            code_challenge="fictional-PKCE-challenge",redirect_uri=REDIRECT,
+            redirect_uri_provided_explicitly=True,resource=oauth.resource)
+        url=await oauth.authorize(self.cid,p)
+        return parse_qs(urlsplit(url).query)["request"][0]
+    async def code(self,rid,groups=None,ttl=None,oauth=None):
+        oauth=oauth or self.o
+        redirect=await oauth.approve(rid,PASSWORD,groups,ttl)
+        self.assertIsNotNone(redirect)
+        code=parse_qs(urlsplit(redirect).query)["code"][0]
+        return await oauth.load_authorization_code(self.cid,code)
+    def actor(self,token):
+        with self.s.db() as c:return resolve_actor(c,token)
+    async def grant(self,groups=("skills.read","skills.write"),ttl=7200):
+        rid=await self.pending(["jobs","offline_access","worker.manage"])
+        code=await self.code(rid,groups,ttl)
+        return await self.o.exchange_authorization_code(self.cid,code)
+
+    async def test_default_registration_and_scope_request_do_not_grant_management(self):
+        for scopes in (None,["jobs","offline_access","worker.manage"]):
+            rid=await self.pending(scopes)
+            details=self.o.approval_details(rid)
+            self.assertIn("client_id",details)
+            self.assertNotIn("state",details)
+            self.assertNotIn("code_challenge",details)
+            code=await self.code(rid)
+            self.assertNotIn("worker.manage",code.scopes)
+            token=await self.o.exchange_authorization_code(self.cid,code)
+            actor=self.actor(token.access_token)
+            self.assertEqual((actor["kind"],actor["groups"]),("jobs",[]))
+        with self.assertRaises(TokenError):
+            self.o.issue(self.cid.client_id,["jobs","worker.manage"])
+
+    async def test_required_https_real_requested_scope_groups_and_ttl(self):
+        rid=await self.pending(["jobs"])
+        self.assertIsNone(await self.o.approve(rid,PASSWORD,["skills.write"],7200))
+        rid=await self.pending(["jobs","worker.manage"])
+        self.assertIsNone(await self.o.approve(rid,PASSWORD,["unknown"],7200))
+        self.assertIsNone(await self.o.approve(rid,PASSWORD,["skills.write"],100*86400))
+        self.assertIsNone(await self.o.approve(rid,PASSWORD,["skills.write"],True))
+        self.assertIsNone(await self.o.approve(rid,"incorrect",["skills.write"],7200))
+        insecure=OAuth(self.s,"http://localhost:8080",PASSWORD)
+        rid=await self.pending(["jobs","worker.manage"],insecure)
+        self.assertFalse(insecure.approval_details(rid)["manage_allowed"])
+        self.assertIsNone(await insecure.approve(rid,PASSWORD,["skills.write"],7200))
+        with self.s.db(True) as c:c.execute("UPDATE mgmt_meta SET enabled=0")
+        rid=await self.pending(["jobs","worker.manage"])
+        self.assertFalse(self.o.approval_details(rid)["manage_allowed"])
+        self.assertIsNone(await self.o.approve(rid,PASSWORD,["skills.write"],7200))
+
+    async def test_management_code_exchange_and_refresh_stable_and_scope_narrows(self):
+        token=await self.grant()
+        a=self.actor(token.access_token)
+        self.assertEqual(a["kind"],"grant")
+        self.assertEqual(a["groups"],["skills.read","skills.write"])
+        self.assertNotIn("token",a)
+        old=await self.o.load_refresh_token(self.cid,token.refresh_token)
+        replacement=await self.o.exchange_refresh_token(self.cid,old,old.scopes)
+        self.assertIsNone(self.actor(token.access_token))
+        self.assertEqual(self.actor(replacement.access_token),a)
+        fresh=await self.o.load_refresh_token(self.cid,replacement.refresh_token)
+        narrowed=await self.o.exchange_refresh_token(self.cid,fresh,["jobs"])
+        b=self.actor(narrowed.access_token)
+        self.assertEqual((b["kind"],b["key"],b["groups"]),("jobs",a["key"],[]))
+        self.assertGreater(b["grant_epoch"],a["grant_epoch"])
+        current=await self.o.load_refresh_token(self.cid,narrowed.refresh_token)
+        with self.assertRaises(TokenError):
+            await self.o.exchange_refresh_token(self.cid,current,["jobs","worker.manage"])
+        self.assertIsNotNone(self.actor(narrowed.access_token))
+
+    async def test_legacy_access_and_refresh_never_gain_proposal_actor_or_management(self):
+        t=now();a="legacy-access-fixture";r="legacy-refresh-fixture"
+        d=dict(client_id=self.cid.client_id,scopes=["jobs","offline_access"],expires_at=t+3600,subject="owner")
+        with self.s.db(True) as c:
+            c.execute("INSERT INTO auth VALUES('access',?,?,?)",(hash_key(a),json.dumps(dict(d,resource=self.o.resource,paired=hash_key(r))),t+3600))
+            c.execute("INSERT INTO auth VALUES('refresh',?,?,?)",(hash_key(r),json.dumps(dict(d,paired=hash_key(a))),t+3600))
+        self.assertIsNotNone(await self.o.load_access_token(a))
+        self.assertIsNone(self.actor(a))
+        rt=await self.o.load_refresh_token(self.cid,r)
+        with self.assertRaises(TokenError):
+            await self.o.exchange_refresh_token(self.cid,rt,["jobs","worker.manage"])
+        out=await self.o.exchange_refresh_token(self.cid,rt,["jobs"])
+        self.assertIsNotNone(await self.o.load_access_token(out.access_token))
+        self.assertIsNone(self.actor(out.access_token))
+        self.assertIsNone(await self.o.load_access_token(a))
+
+    async def test_concurrent_code_exchange_refresh_single_winner(self):
+        rid=await self.pending(["jobs","worker.manage"])
+        code=await self.code(rid,["skills.read"],7200)
+        results=await asyncio.gather(*(self.o.exchange_authorization_code(self.cid,code) for _ in range(6)),return_exceptions=True)
+        ok=[x for x in results if not isinstance(x,Exception)]
+        self.assertEqual(len(ok),1)
+        self.assertTrue(all(isinstance(x,TokenError) for x in results if isinstance(x,Exception)))
+        rt=await self.o.load_refresh_token(self.cid,ok[0].refresh_token)
+        results=await asyncio.gather(*(self.o.exchange_refresh_token(self.cid,rt,rt.scopes) for _ in range(6)),return_exceptions=True)
+        self.assertEqual(sum(not isinstance(x,Exception) for x in results),1)
+        self.assertTrue(all(isinstance(x,TokenError) for x in results if isinstance(x,Exception)))
+        with self.s.db() as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM mgmt_grants").fetchone()[0],1)
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM auth WHERE kind IN ('access','refresh')").fetchone()[0],2)
+
+    async def test_wrong_client_and_changed_code_record_do_not_consume(self):
+        rid=await self.pending(["jobs","worker.manage"])
+        code=await self.code(rid,["skills.read"],7200)
+        other=OAuthClientInformationFull(client_id="other",redirect_uris=[REDIRECT],
+            token_endpoint_auth_method="none",scope="jobs worker.manage")
+        await self.o.register_client(other)
+        with self.assertRaises(TokenError):await self.o.exchange_authorization_code(other,code)
+        changed=code.model_copy(update={"scopes":["jobs"]})
+        with self.assertRaises(TokenError):await self.o.exchange_authorization_code(self.cid,changed)
+        self.assertIsNotNone(await self.o.exchange_authorization_code(self.cid,code))
+
+    async def test_family_revocation_client_revocation_and_restore_invalidate(self):
+        t=await self.grant()
+        actor=self.actor(t.access_token)
+        rid=await self.pending(["jobs","worker.manage"])
+        pending=await self.code(rid,["skills.read"],7200)
+        with self.s.db(True) as c:revoke_family(c,actor["family_id"])
+        self.assertIsNone(self.actor(t.access_token))
+        self.assertIsNone(await self.o.load_refresh_token(self.cid,t.refresh_token))
+        t=await self.o.exchange_authorization_code(self.cid,pending)
+        rid=await self.pending(["jobs","worker.manage"])
+        pending=await self.code(rid,["skills.read"],7200)
+        with self.s.db(True) as c:revoke_client(c,self.cid.client_id)
+        self.assertIsNone(self.actor(t.access_token))
+        self.assertIsNone(await self.o.load_authorization_code(self.cid,pending.code))
+        await self.o.register_client(self.cid)
+        t=await self.grant()
+        rid=await self.pending(["jobs","worker.manage"])
+        pending=await self.code(rid,["skills.read"],7200)
+        rid2=await self.pending(["jobs","worker.manage"])
+        with self.s.db(True) as c:
+            c.execute("INSERT INTO auth VALUES('admin','fictional-session','{}',?)",(now()+600,))
+            invalidate_restored_auth(c)
+            c.execute("UPDATE mgmt_meta SET restore_epoch='abcdef0123456789abcdef0123456789'")
+        self.assertIsNotNone(await self.o.get_client(self.cid.client_id))
+        self.assertIsNone(self.actor(t.access_token))
+        self.assertIsNone(await self.o.load_authorization_code(self.cid,pending.code))
+        self.assertIsNone(self.o.approval_details(rid2))
+        with self.s.db() as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM auth WHERE kind!='client'").fetchone()[0],0)
+
+    async def test_grant_revoke_race_refresh_no_surviving_token(self):
+        tok=await self.grant()
+        family=self.actor(tok.access_token)["family_id"]
+        rt=await self.o.load_refresh_token(self.cid,tok.refresh_token)
+        def revoke():
+            with self.s.db(True) as c:revoke_family(c,family)
+        results=await asyncio.gather(self.o.exchange_refresh_token(self.cid,rt,rt.scopes),
+                                    asyncio.to_thread(revoke),return_exceptions=True)
+        self.assertIsNone(self.actor(tok.access_token))
+        if not isinstance(results[0],Exception):
+            self.assertIsNone(self.actor(results[0].access_token))
+            self.assertIsNone(await self.o.load_refresh_token(self.cid,results[0].refresh_token))
+
+    async def test_manage_expiry_and_restore_epoch_checked_on_every_access(self):
+        tok=await self.grant(ttl=60)
+        actor=self.actor(tok.access_token)
+        with self.s.db(True) as c:c.execute("UPDATE mgmt_grants SET expires=? WHERE family_id=?",(now()-1,actor["family_id"]))
+        self.assertIsNone(self.actor(tok.access_token))
+        self.assertIsNone(await self.o.load_access_token(tok.access_token))
+        tok=await self.grant()
+        with self.s.db(True) as c:c.execute("UPDATE mgmt_meta SET restore_epoch='changed'")
+        self.assertIsNone(self.actor(tok.access_token))
+        self.assertIsNone(await self.o.load_refresh_token(self.cid,tok.refresh_token))
+
+
+    async def test_global_management_disable_preserves_jobs_and_invalidates_pending_consent(self):
+        token=await self.grant()
+        before=self.actor(token.access_token)
+        stolen_scope=await self.o.load_refresh_token(self.cid,token.refresh_token)
+        rid=await self.pending(["jobs","worker.manage"])
+        code=await self.code(rid,["skills.write"],7200)
+        waiting=await self.pending(["jobs","worker.manage"])
+        jobs_pending=await self.pending(["jobs"])
+        jobs_code=await self.code(jobs_pending)
+        with self.s.db(True) as c:
+            self.assertEqual(downgrade_management(c),1)
+            c.execute("UPDATE mgmt_meta SET enabled=0")
+        jobs=await self.o.load_access_token(token.access_token)
+        self.assertEqual(jobs.scopes,["jobs","offline_access"])
+        actor=self.actor(token.access_token)
+        self.assertEqual((actor["kind"],actor["key"],actor["groups"]),("jobs",before["key"],[]))
+        self.assertGreater(actor["grant_epoch"],before["grant_epoch"])
+        self.assertIsNone(await self.o.load_authorization_code(self.cid,code.code))
+        self.assertIsNone(self.o.approval_details(waiting))
+        self.assertEqual(self.o.approval_status(rid),"expired")
+        self.assertIsNotNone(await self.o.load_authorization_code(self.cid,jobs_code.code))
+        with self.s.db(True) as c:
+            c.execute("UPDATE mgmt_meta SET enabled=1")
+        self.assertEqual(self.actor(token.access_token)["kind"],"jobs")
+        with self.assertRaises(TokenError):
+            await self.o.exchange_authorization_code(self.cid,code)
+        with self.assertRaises(TokenError):
+            await self.o.exchange_refresh_token(self.cid,stolen_scope,stolen_scope.scopes)
+        rt=await self.o.load_refresh_token(self.cid,token.refresh_token)
+        self.assertNotIn("worker.manage",rt.scopes)
+        renewed=await self.o.exchange_refresh_token(self.cid,rt,rt.scopes)
+        self.assertEqual(self.actor(renewed.access_token)["key"],before["key"])
+        self.assertEqual(self.actor(renewed.access_token)["kind"],"jobs")
+        self.assertEqual((await self.o.load_access_token(renewed.access_token)).scopes,["jobs","offline_access"])
+
+    async def test_selective_management_revoke_preserves_jobs_but_oauth_revoke_is_full(self):
+        one=await self.grant()
+        two=await self.grant()
+        one_family=self.actor(one.access_token)["family_id"]
+        waiting=await self.pending(["jobs","worker.manage"])
+        code=await self.code(waiting,["skills.write"],7200)
+        with self.s.db(True) as c:
+            self.assertEqual(downgrade_management(c,one_family),1)
+            self.assertEqual(downgrade_management(c,one_family),0)
+        self.assertEqual(self.actor(one.access_token)["kind"],"jobs")
+        self.assertEqual(self.actor(two.access_token)["kind"],"grant")
+        self.assertIsNone(await self.o.load_authorization_code(self.cid,code.code))
+        access=await self.o.load_access_token(one.access_token)
+        await self.o.revoke_token(access)
+        self.assertIsNone(await self.o.load_access_token(one.access_token))
+        self.assertIsNone(await self.o.load_refresh_token(self.cid,one.refresh_token))
+        self.assertEqual(self.actor(two.access_token)["kind"],"grant")
+
+    async def test_downgrade_refresh_race_no_management_survives(self):
+        token=await self.grant()
+        family=self.actor(token.access_token)["family_id"]
+        refresh=await self.o.load_refresh_token(self.cid,token.refresh_token)
+        def downgrade():
+            with self.s.db(True) as c:downgrade_management(c,family)
+        results=await asyncio.gather(self.o.exchange_refresh_token(self.cid,refresh,refresh.scopes),
+                                    asyncio.to_thread(downgrade),return_exceptions=True)
+        surviving=token if isinstance(results[0],Exception) else results[0]
+        self.assertEqual(self.actor(surviving.access_token)["kind"],"jobs")
+        rt=await self.o.load_refresh_token(self.cid,surviving.refresh_token)
+        self.assertIsNotNone(rt)
+        self.assertNotIn("worker.manage",rt.scopes)
+
+
+    async def test_anonymous_dcr_capacity_and_record_size(self):
+        from hub import admin_auth
+        with patch.object(admin_auth,"AUTH_ROW_CAPS",dict(admin_auth.AUTH_ROW_CAPS,client=(3,None))):
+            for n in range(2):
+                client=self.cid.model_copy(update={"client_id":f"new-{n}"})
+                await self.o.register_client(client)
+            with self.assertRaises(RegistrationError):
+                await self.o.register_client(self.cid.model_copy(update={"client_id":"overflow"}))
+            with self.s.db() as c:
+                self.assertEqual(c.execute("SELECT count(*) FROM auth WHERE kind='client'").fetchone()[0],3)
+        with self.assertRaises(RegistrationError):
+            await self.o.register_client(self.cid.model_copy(update={"client_id":"huge","client_name":"x"*9000}))
+        self.assertIsNone(await self.o.get_client("huge"))
+
+    async def test_pending_flood_caps_global_per_client_and_expiry_reclaims(self):
+        from hub import admin_auth
+        with patch.object(admin_auth,"AUTH_ROW_CAPS",dict(admin_auth.AUTH_ROW_CAPS,pending=(3,2))):
+            await self.pending(["jobs"])
+            await self.pending(["jobs"])
+            with self.assertRaises(AuthorizeError):await self.pending(["jobs"])
+            other=self.cid.model_copy(update={"client_id":"other"})
+            await self.o.register_client(other)
+            args=AuthorizationParams(state=None,scopes=["jobs"],code_challenge="fixture",
+                redirect_uri=REDIRECT,redirect_uri_provided_explicitly=True,resource=self.o.resource)
+            await self.o.authorize(other,args)
+            with self.assertRaises(AuthorizeError):await self.o.authorize(other,args)
+            with self.s.db(True) as c:
+                c.execute("UPDATE auth SET expires=? WHERE kind='pending' AND json_extract(value,'$.client_id')=?",(now()-1,self.cid.client_id))
+            await self.pending(["jobs"])
+            with self.s.db() as c:
+                self.assertEqual(c.execute("SELECT count(*) FROM auth WHERE kind='pending'").fetchone()[0],2)
+        huge=args.model_copy(update={"state":"x"*9000})
+        with self.assertRaises(AuthorizeError):await self.o.authorize(other,huge)
+
+    async def test_approved_receipt_cap_never_partially_inserts_or_removes_pending(self):
+        from hub import admin_auth
+        rid=await self.pending(["jobs"])
+        first=await self.code(rid)
+        rid2=await self.pending(["jobs"])
+        with patch.object(admin_auth,"AUTH_ROW_CAPS",dict(admin_auth.AUTH_ROW_CAPS,approved=(1,1))):
+            self.assertIsNone(await self.o.approve(rid2,PASSWORD))
+            self.assertEqual(self.o.approval_status(rid2),"pending")
+            with self.s.db() as c:
+                self.assertEqual(c.execute("SELECT count(*) FROM auth WHERE kind='code'").fetchone()[0],1)
+            await self.o.exchange_authorization_code(self.cid,first)
+            # Completed but unexpired receipt still exists, preventing a repeat.
+            self.assertEqual(self.o.approval_status(rid),"completed")
+            self.assertIsNone(await self.o.approve(rid2,PASSWORD))
+            with self.s.db(True) as c:
+                c.execute("UPDATE auth SET expires=? WHERE kind='approved'",(now()-1,))
+            self.assertIsNotNone(await self.o.approve(rid2,PASSWORD))
+
+    async def test_active_and_historical_family_caps_do_not_block_rotation_or_revocation(self):
+        from hub import admin_auth
+        first=await self.grant()
+        rid=await self.pending(["jobs"])
+        code=await self.code(rid)
+        with patch.object(admin_auth,"MAX_ACTIVE_FAMILIES",1):
+            with self.assertRaises(TokenError):await self.o.exchange_authorization_code(self.cid,code)
+            self.assertIsNotNone(await self.o.load_authorization_code(self.cid,code.code))
+            old=await self.o.load_refresh_token(self.cid,first.refresh_token)
+            still=await self.o.exchange_refresh_token(self.cid,old,old.scopes)
+            self.assertEqual(self.actor(still.access_token)["kind"],"grant")
+            with patch.object(admin_auth,"MAX_TOTAL_FAMILIES",1):
+                act=await self.o.load_access_token(still.access_token)
+                await self.o.revoke_token(act)
+                self.assertIsNone(await self.o.load_access_token(still.access_token))
+                with self.assertRaises(TokenError):await self.o.exchange_authorization_code(self.cid,code)
+                self.assertIsNotNone(await self.o.load_authorization_code(self.cid,code.code))
+        second=await self.o.exchange_authorization_code(self.cid,code)
+        self.assertIsNotNone(self.actor(second.access_token))
+        with patch.object(admin_auth,"MAX_CLIENT_FAMILIES",1):
+            with self.assertRaises(TokenError):self.o.issue(self.cid.client_id,["jobs"])
+            old=await self.o.load_refresh_token(self.cid,second.refresh_token)
+            self.assertIsNotNone(await self.o.exchange_refresh_token(self.cid,old,old.scopes))
+
+
+    async def test_real_store_grant_lifecycle_audit_is_minimal_and_atomic(self):
+        from hub.store import Store
+        tmp=self.enterContext(tempfile.TemporaryDirectory())
+        self.s=Store(Path(tmp)/"real.db")
+        self.o=OAuth(self.s,BASE,PASSWORD)
+        with self.s.db(True) as c:c.execute("UPDATE mgmt_meta SET enabled=1")
+        await self.o.register_client(self.cid)
+        rid=await self.pending(["jobs","worker.manage"])
+        code=await self.code(rid,["skills.read"],7200)
+        with patch("hub.management.audit",side_effect=RuntimeError("audit fixture failed")):
+            with self.assertRaises(RuntimeError):
+                await self.o.exchange_authorization_code(self.cid,code)
+        # Audit failure rolls back both the family and code consumption.
+        with self.s.db() as c:
+            self.assertEqual(c.execute("SELECT count(*) FROM mgmt_grants").fetchone()[0],0)
+        self.assertIsNotNone(await self.o.load_authorization_code(self.cid,code.code))
+        token=await self.o.exchange_authorization_code(self.cid,code)
+        family=self.actor(token.access_token)["family_id"]
+        with self.s.db(True) as c:downgrade_management(c,family)
+        access=await self.o.load_access_token(token.access_token)
+        await self.o.revoke_token(access)
+        token2=await self.grant()
+        with self.s.db(True) as c:revoke_client(c,self.cid.client_id)
+        with self.s.db() as c:
+            rows=[dict(r) for r in c.execute("SELECT effect,target,detail FROM mgmt_audit ORDER BY seq")]
+        self.assertEqual([r["effect"] for r in rows],["oauth.grant.created","oauth.grant.downgraded",
+            "oauth.family.revoked","oauth.grant.created","oauth.client.family_revoked"])
+        self.assertEqual(rows[0]["target"],family)
+        detail=json.loads(rows[0]["detail"])
+        self.assertEqual((detail["client_id"],detail["groups"]),("test-client",["skills.read"]))
+        self.assertIn("expires",detail)
+        serialized=json.dumps(rows)
+        for secret in (token.access_token,token.refresh_token,token2.access_token,token2.refresh_token,
+                       code.code,"fictional-state","fictional-PKCE-challenge",PASSWORD,REDIRECT):
+            self.assertNotIn(secret,serialized)

@@ -1,7 +1,7 @@
 """Small server-rendered owner console; no frontend build or external assets."""
 from html import escape
-from urllib.parse import quote, parse_qsl
-import secrets,time,asyncio,json,re
+from urllib.parse import quote, parse_qsl, urlsplit
+import secrets,time,asyncio,json,re,hashlib,hmac
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from starlette.responses import HTMLResponse, RedirectResponse, Response
@@ -15,6 +15,8 @@ from .dispatch import offload
 from .store import now, TERMINAL
 from .options import EFFORTS,usage
 from .uploads import bounded_body
+from . import admin_protocol as AP
+from .management import owner_nonce
 
 CSS="""*{box-sizing:border-box}body{margin:0;background:#f4f6f9;color:#182538;font:14px/1.6 system-ui,-apple-system,'Microsoft YaHei',sans-serif}header{background:#152338;color:#fff;padding:17px max(22px,calc((100vw - 1100px)/2));display:flex;align-items:center;gap:28px;flex-wrap:wrap}header strong{font-size:18px;letter-spacing:.2px}header a{color:#c9d5e5;text-decoration:none}header a:hover{color:white}main{max-width:1100px;margin:32px auto;padding:0 20px}h1{font-size:26px;margin:0 0 19px}h2{font-size:17px;margin:0 0 16px}section{background:white;border:1px solid #dce2eb;border-radius:9px;padding:21px;margin-bottom:18px}label{display:block;color:#44556b;font-weight:600;margin:12px 0 4px}input,textarea,select{width:100%;border:1px solid #cdd6e1;background:#fff;border-radius:5px;padding:9px;font:inherit;color:inherit}textarea{min-height:100px}input[type=checkbox]{width:auto}button{background:#263e61;color:white;border:0;border-radius:5px;padding:9px 15px;font:inherit;cursor:pointer;margin-top:12px}button:hover{background:#142d4f}a{color:#305e9b}table{width:100%;border-collapse:collapse}th,td{text-align:left;border-bottom:1px solid #e7ebf1;padding:12px 8px;vertical-align:top}th{color:#52647c;font-size:13px}tr:last-child td{border-bottom:0}.scroll{overflow:auto}.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:18px}.metric{border:1px solid #dce2eb;background:white;border-radius:8px;padding:16px}.metric b{display:block;font-size:25px;line-height:1.2;margin-top:6px}.muted,small{color:#65768d}.pill{padding:3px 8px;border-radius:4px;background:#e8eef5;white-space:nowrap}.succeeded{background:#dcefe5;color:#22623e}.failed,.interrupted{background:#fae5e3;color:#9b332e}.running,.publishing{background:#dfe9fb;color:#245aa1}.grid{display:grid;grid-template-columns:1fr 1fr;gap:18px}.error{color:#a22828;background:#fce9e8;padding:12px;margin-bottom:16px;border-radius:6px}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f2f5fa;padding:14px;border-radius:5px}details{margin:12px 0}.login{max-width:440px;margin:10vh auto}form.inline{display:inline}form.inline button{margin:0}.align{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px}footer{color:#65768d;font-size:12px;padding:10px 0 25px}@media(max-width:700px){.grid{grid-template-columns:1fr}header{gap:13px}main{margin:20px auto}section{padding:15px}th,td{min-width:80px}}"""
 CSS += """body{background:#f4f6f8;color:#202b39}header{background:#fff;color:#202b39;border-right:1px solid #dce2eb}header a{color:#43536b;padding:10px 12px;border-radius:5px}header a:hover,header a:focus-visible{background:#edf2f7;color:#215f91}header strong{font-size:17px}h1{font-size:24px;letter-spacing:-.4px}section{border-radius:7px;padding:20px}button{background:#215f91}button:hover{background:#17476e}a{color:#215f91}input:focus,textarea:focus,select:focus,button:focus-visible,a:focus-visible{outline:2px solid #839ec5;outline-offset:2px}summary{cursor:pointer;font-weight:600}.actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.options{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 18px}.model-list label{margin:0;padding:9px 0;border-bottom:1px solid #edf0f3;display:flex;gap:9px;align-items:flex-start}.model-list small{display:block;font-weight:400}.model-list input{margin-top:5px}label input:not([type=checkbox]),label textarea,label select{display:block;margin-top:4px;font-weight:400}.filters{display:flex;align-items:end;gap:10px;flex-wrap:wrap}.filters>*{flex:1;min-width:125px}.filters button{flex:0;min-width:70px}.metric b{font-size:24px}.metric{border-radius:7px}td{overflow-wrap:anywhere}.login{max-width:440px;margin:8vh auto}footer{padding-top:15px}.auth header{position:static;width:auto;flex-direction:row}.auth main{margin:auto;max-width:600px}.auth .login{margin:8vh auto}@media(min-width:900px){body:not(.auth) header{position:fixed;left:0;top:0;bottom:0;width:184px;padding:26px 14px;flex-direction:column;align-items:stretch;gap:6px;flex-wrap:nowrap}body:not(.auth) header strong{margin:0 6px 18px}body:not(.auth) main{margin:28px 30px 0 214px;max-width:1250px}}@media(max-width:899px){header{padding:12px 16px;gap:4px}header strong{width:100%;margin-bottom:3px}header a{padding:6px 9px}main{margin:20px auto}}@media(max-width:600px){.options{grid-template-columns:1fr}.metrics{grid-template-columns:1fr 1fr}.filters>*{min-width:110px}section{padding:14px}}"""
@@ -26,7 +28,7 @@ def status(v):return '<span class="pill '+e(v)+'">'+e(LABEL.get(v,v))+'</span>'
 def page(title,body,nav=True,httpcode=200,setup=False):
     # In browser form POSTs, no-referrer can turn Origin into "null".
     # strict-origin preserves same-origin CSRF protection and omits paths/query data.
-    header='<header><strong>B2K Agent Hub</strong>'+(('<a href="/">任务中心</a><a href="/executors">执行器</a>'+('' if setup else '<a href="/projects">项目</a>')+'<a href="/settings">设置</a><a href="/connect">接入</a>') if nav else '')+'</header>'
+    header='<header><strong>B2K Agent Hub</strong>'+(('<a href="/">任务中心</a><a href="/executors">执行器</a>'+('' if setup else '<a href="/projects">项目</a>')+('<a href="/manage">管理</a>' if not setup else '')+'<a href="/settings">设置</a><a href="/connect">接入</a>') if nav else '')+'</header>'
     return HTMLResponse('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+e(title)+' · B2K Agent Hub</title><style>'+CSS+'</style><body class="'+('console' if nav else 'auth')+'">'+header+'<main>'+('<div class="error">临时 HTTP 测试模式：仅用于 WorkBuddy 测试，不要输入项目令牌或敏感数据。MCP 未启用。</div>' if setup else '')+body+'<footer>Agent Hub v'+VERSION+'</footer></main></body></html>',httpcode,headers={"Cache-Control":"no-store","X-Content-Type-Options":"nosniff","X-Frame-Options":"DENY","Content-Security-Policy":"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'","Referrer-Policy":"strict-origin"})
 def approval_complete(redirect):
     # A form POST must NOT redirect cross-origin: some browsers apply form-action
@@ -116,8 +118,23 @@ async def bounded_form(req,limit):
             raise HTTPException(400,"Malformed form") from exc
     raise HTTPException(415,"Unsupported form encoding")
 
-def install_web(mcp,s,p,oauth,base,dev,setup=False):
+def install_web(mcp,s,p,oauth,base,dev,setup=False,management=None):
     def render(title,body,nav=True,httpcode=200):return page(title,body,nav,httpcode,setup)
+    https_management=not setup and base.startswith("https://") and management is not None
+    def strict_origin(req):
+        return https_management and req.headers.get("origin")==base and req.headers.get("host")==urlsplit(base).netloc
+    def owner_key(req):
+        return hash_key(req.cookies.get("b2k_session",""))
+    def input_hidden(name,value):
+        return '<input type="hidden" name="'+e(name)+'" value="'+e(value)+'">'
+    def mg_redirect(result,default="/manage"):
+        if result.get("proposal_id") and result.get("state")=="awaiting_approval":
+            return RedirectResponse("/manage/approve/"+result["proposal_id"],303)
+        return RedirectResponse(default,303)
+    def oauth_nonce(request_id,details,expiry,random):
+        raw=AP.canonical({"request":request_id,"details":details,"expires":expiry,"random":random})
+        return hmac.new(oauth.password.encode(),raw,hashlib.sha256).hexdigest()
+
     # Global bounded password attempts. No account names or password in logs.
     attempts=[]
     def allowed():
@@ -152,7 +169,16 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False):
             f=await bounded_form(req,AUTH_FORM_LIMIT);request_id=str(f.get("request",""))
             if not allowed():message="授权尝试过多，请等待 60 秒后重试。";httpcode=429
             else:
-                redirect=await oauth.approve(request_id,f.get("password"))
+                groups=None;ttl=None
+                if f.get("manage_all")=="yes":
+                    details=await asyncio.to_thread(oauth.approval_details,request_id)
+                    value=str(f.get("manage_nonce",""));parts=value.split(".")
+                    ok=(strict_origin(req) and details and details["manage_allowed"] and req.cookies.get("b2k_manage_nonce")==value and
+                        len(parts)==3 and parts[0].isdecimal() and now()<=int(parts[0])<=now()+180 and
+                        AP.ID.fullmatch(parts[1]) and hmac.compare_digest(parts[2],oauth_nonce(request_id,details,int(parts[0]),parts[1])))
+                    if not ok:return render("拒绝","<section>管理授权已过期或来源不符，请重新打开授权页。</section>",False,403)
+                    groups=list(AP.GROUPS);ttl=30*86400
+                redirect=await oauth.approve(request_id,f.get("password"),groups,ttl)
                 if redirect:return approval_complete(redirect)
                 message="管理员密码不正确或授权请求失效。";httpcode=401
         state=await asyncio.to_thread(oauth.approval_status,request_id)
@@ -160,7 +186,17 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False):
         if state=="completed":return render("授权","<section><h1>授权码已被客户端使用</h1><p>请返回 ChatGPT 完成工具扫描，若连接仍失败，请重新发起连接。</p></section>",False)
         notice='<div class="error">'+e(message)+'</div>' if message else ''
         if state=="approved":notice+='<p>此前已确认授权。如果返回客户端失败，可再输入密码重试回跳。</p>'
-        return render("授权",'<div class="login"><section><h1>授权 MCP 客户端</h1>'+notice+'<p>授权后，该客户端可提交任务、读取成果及操作已登记的项目。不会获得宿主机权限。</p><form method="post" action="/oauth/approve"><input type="hidden" name="request" value="'+e(request_id)+'">'+field("password","管理员密码",kind="password",required=True)+'<button>确认授权</button></form></section></div>',False,httpcode)
+        details=await asyncio.to_thread(oauth.approval_details,request_id)
+        extra="";nonce=None
+        if details:
+            extra='<p>客户端：'+e(details["client_name"] or "MCP client")+'<br><small>'+e(details["client_id"])+'</small></p>'
+            if https_management and details["manage_allowed"]:
+                expires=now()+180;random=secrets.token_hex(16)
+                nonce=str(expires)+"."+random+"."+oauth_nonce(request_id,details,expires,random)
+                extra+=input_hidden("manage_nonce",nonce)+'<label><input type="checkbox" name="manage_all" value="yes"> 同时授予 WorkBuddy 管理权限（30 天）</label><p class="muted">只管理审核 Skill、模型、执行设置、队列、存储及审计，不可执行任意 Shell、操作宿主机或读登录凭据。高风险操作仍需确认；可在管理面板撤销。</p>'
+        response=render("授权",'<div class="login"><section><h1>授权 MCP 客户端</h1>'+notice+'<p>授权后，该客户端可提交任务、读取成果及操作已登记的项目。不会获得宿主机权限。</p><form method="post" action="/oauth/approve"><input type="hidden" name="request" value="'+e(request_id)+'">'+extra+field("password","管理员密码",kind="password",required=True)+'<button>确认授权</button></form></section></div>',False,httpcode)
+        if nonce:response.set_cookie("b2k_manage_nonce",nonce,max_age=180,httponly=True,secure=True,samesite="strict",path="/oauth/approve")
+        return response
     @mcp.custom_route("/",methods=["GET"])
     @offload
     def dashboard(req):
@@ -245,14 +281,14 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False):
         if any(w["worker_version"]!=VERSION for w in r["workers"]):
             workers+='</p><p class="error">请核对 Hub 与 Worker 版本，升级时需同时重建两个服务。'
         refresh=catalog["refresh"]
-        body='<h1>执行器</h1><section><div class="align"><h2>WorkBuddy CLI</h2>'+('<span class="pill succeeded">在线</span>' if r["workers"] else '<span class="pill failed">离线</span>')+'</div><p>'+workers+'</p><p>在线表示 Worker 已连接。账号登录和积分状态需通过模型读取和实际调用核对。</p><details><summary>登录 / 重新登录</summary><pre>cd /opt/b2k-agent-hub\ndocker compose exec --user 10001:10001 -e HOME=/home/buddy worker env -u WORKER_TOKEN -u HUB_INTERNAL_URL codebuddy</pre><p>按 CLI 官方提示完成登录，再刷新模型。</p></details>'+form(a["csrf"],"/action",hidden("catalog"),"刷新账户模型（不发起推理）")+'<p class="muted">'+e(refresh.get("status","尚未刷新"))+' '+e(refresh.get("error",""))+' '+dt(refresh.get("finished"))+'</p>'+form(a["csrf"],"/action",hidden("test")+request_field(),"提交最小调用测试（消耗积分）")+'</section>'
+        body='<h1>执行器</h1><section><div class="align"><h2>WorkBuddy CLI</h2>'+('<span class="pill succeeded">在线</span>' if r["workers"] else '<span class="pill failed">离线</span>')+'</div><p>'+workers+'</p><p>在线表示 Worker 已连接。账号登录和积分状态需通过模型读取和实际调用核对。</p><details><summary>登录 / 重新登录</summary><pre>cd /opt/b2k-agent-hub\ndocker compose exec --user 10001:10001 -e HOME=/home/buddy worker env -u WORKER_TOKEN -u HUB_INTERNAL_URL codebuddy</pre><p>按 CLI 官方提示完成登录，再刷新模型。</p></details>'+form(a["csrf"],"/action",hidden("catalog")+request_field(),"刷新账户模型（不发起推理）")+'<p class="muted">'+e(refresh.get("status","尚未刷新"))+' '+e(refresh.get("error",""))+' '+dt(refresh.get("finished"))+'</p>'+form(a["csrf"],"/action",hidden("test")+request_field(),"提交最小调用测试（消耗积分）")+'</section>'
         checkboxes=''.join('<label><input name="enabled_models" type="checkbox" value="'+e(m["id"])+'" '+("checked" if m["id"] in st["enabled_models"] else "")+'><span>'+e(m["name"])+' <small>'+e(m["id"])+' · '+e(m.get("max_input","未知"))+' token · '+e(m.get("credits") or "倍率未报告")+' · '+e(", ".join(m.get("efforts",[])))+'</small></span></label>' for m in catalog["models"])
         defaults=[("","CLI 默认")]+[(m["id"],m["name"]+" · "+m["id"]) for m in catalog["models"]]
         if st["model"] and st["model"] not in {key for key,_ in defaults}:
             defaults.append((st["model"],st["model"]+"（当前不可用）"))
         warning=('<p class="error">'+e(catalog["warning"])+'。请重新选择默认模型、窗口和推理强度。</p>'
                  if catalog["warning"] else "")
-        fields=(hidden("models")+'<div class="model-list">'+(checkboxes or "尚未获取账户模型。")+'</div>'
+        fields=(hidden("models")+request_field()+'<div class="model-list">'+(checkboxes or "尚未获取账户模型。")+'</div>'
                 +'<div class="options">'+select("model","默认模型",defaults,st["model"])
                 +field("context_window","全局上下文窗口",st["context_window"],required=True)
                 +select("effort","全局推理强度",[("","CLI 默认")]+[(x,x) for x in EFFORTS],st["effort"])+'</div>'
@@ -265,7 +301,7 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False):
         a=session(req)
         if not a:return RedirectResponse("/login",303)
         st=s.settings()
-        body='<input type="hidden" name="do" value="settings">'+''.join(field(k,l,st[k],"number",True) for k,l in [("concurrency","并发上限（1–4）"),("daily_limit","每日任务数上限"),("timeout","单任务超时（秒）"),("log_retention_days","日志保留天数")])+exec_fields(st,inherit=False,include_model=False,allow_project=not setup)+'<label><input type="checkbox" name="paused" '+('checked' if st["paused"] else '')+'> 暂停领取新任务</label>'
+        body='<input type="hidden" name="do" value="settings">'+request_field()+''.join(field(k,l,st[k],"number",True) for k,l in [("concurrency","并发上限（1–4）"),("daily_limit","每日任务数上限"),("timeout","单任务超时（秒）"),("log_retention_days","日志保留天数")])+exec_fields(st,inherit=False,include_model=False,allow_project=not setup)+'<label><input type="checkbox" name="paused" '+('checked' if st["paused"] else '')+'> 暂停领取新任务</label>'
         storage=s.storage_status()
         stats=''.join('<li>'+e(k)+'：'+str(v["count"])+' 个，'+str(v["bytes"])+' B</li>' for k,v in storage["files"].items())
         storage_line='<section><h2>存储</h2><p>SQLite（数据库及 WAL） '+str(storage["db_bytes"])+' B</p><ul>'+stats+'</ul><p>附件、事件和未解决的结果不会随日志自动删除，请定期私有归档。</p></section>'
@@ -275,9 +311,107 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False):
     def connect(req):
         a=session(req)
         if not a:return RedirectResponse("/login",303)
-        if setup:return render("连接",'<h1>MCP 接入</h1><section><h2>暂未启用</h2><p>当前可以正常测试 WorkBuddy。准备好 HTTPS 域名后，在安装目录执行：</p><pre>bash install.sh --https</pre><p>任务和 WorkBuddy 登录目录保留；管理员密码将重新生成。</p></section>')
+        if setup:return render("连接",'<h1>MCP 接入</h1><section><h2>暂未启用</h2><p>当前可以正常测试 WorkBuddy。准备好 HTTPS 域名后，先关闭入口、完成最终密封冷备份，在安装目录执行：</p><pre>bash install.sh --upgrade /绝对路径/final.tar.gz --confirm-ingress-blocked --https</pre><p>任务和 WorkBuddy 登录目录保留；管理员密码将重新生成。</p></section>')
         clients=''.join('<tr><td>'+e(x["name"])+'<br><small>'+e(x["id"])+'</small></td><td>'+str(x["active"])+'</td><td>'+form(a["csrf"],"/action",hidden("revoke_client",x["id"]),"撤销授权")+'</td></tr>' for x in s.clients())
         return render("连接",'<h1>MCP 接入</h1><section><h2>Streamable HTTP</h2><pre>'+e(base+'/mcp')+'</pre><p>在支持自定义 MCP 的客户端添加此地址，按 OAuth 提示输入管理员密码授权。</p><p>Worker 登录与真实积分验收见 GitHub README。积分余额不由本服务估算。</p></section><section><h2>已注册 MCP 客户端</h2><p>撤销后，该客户端需要重新连接；已提交任务不会被取消。</p><div class="scroll"><table><thead><tr><th>客户端</th><th>有效刷新令牌</th><th>操作</th></tr></thead><tbody>'+(clients or '<tr><td colspan="3">暂无客户端</td></tr>')+'</tbody></table></div></section>')
+    def mg_form(a,operation,payload,label):
+        b=input_hidden("do","request")+input_hidden("operation",operation)+request_field()
+        for k,v in payload.items():b+=input_hidden(k,v)
+        return form(a["csrf"],"/manage/action",b,label)
+    @mcp.custom_route("/manage",methods=["GET"])
+    @offload
+    def manage_page(req):
+        if not https_management:return Response("HTTPS management unavailable",404)
+        a=session(req)
+        if not a:return RedirectResponse("/login",303)
+        try:v=management.owner_view(owner_key(req))
+        except ValueError:return RedirectResponse("/login",303)
+        st=v["status"];w=st["worker"] or {};enabled=st["enabled"]
+        nonce=owner_nonce(a["csrf"],"enable:"+str(int(not enabled)))
+        label="管理已激活" if enabled and v["grants"] else "后台允许 · MCP 需一次重新授权" if enabled else "仅任务 · 管理已关闭"
+        toggle=form(a["csrf"],"/manage/action",input_hidden("do","enable")+input_hidden("enabled",int(not enabled))+input_hidden("nonce",nonce)+field("password","管理员密码",kind="password",required=True),"关闭远程管理" if enabled else "启用远程管理")
+        body='<h1>WorkBuddy 管理</h1><section><div class="align"><h2>管理权限</h2><span class="pill '+("succeeded" if enabled else "failed")+'">'+e(label)+'</span></div><p>开启后，MCP 客户端重新授权一次并勾选管理权限即可操作。旧令牌不会自动获得权限；不支持新授权的客户端仅能提交待确认提议。</p><p>Hub '+e(st["hub_version"])+' · Worker '+e(w.get("release","未知"))+' · CLI '+e(w.get("cli_version","未知"))+' · '+("固定镜像已核验" if w.get("compatible") else "管理能力未核验")+'</p>'+toggle+'</section>'
+        grants=[]
+        for g in v["grants"]:
+            revoke_nonce=owner_nonce(a["csrf"],"revoke:"+g["family_id"])
+            revoke=form(a["csrf"],"/manage/action",input_hidden("do","revoke")+input_hidden("family_id",g["family_id"])+input_hidden("nonce",revoke_nonce)+field("password","管理员密码",kind="password",required=True),"撤销管理权限（保留任务）")
+            grants.append('<tr><td>'+e(g["client_id"])+'</td><td>'+dt(g["expires"])+'</td><td>'+revoke+'</td></tr>')
+        body+='<section><h2>管理授权</h2><table><thead><tr><th>客户端 ID</th><th>到期时间</th><th>操作</th></tr></thead><tbody>'+("".join(grants) or '<tr><td colspan="3">暂无管理授权</td></tr>')+'</tbody></table></section>'
+        inv=v["inventory"].get("inventory") or {};g=inv.get("generation","");skillrows=[]
+        for item in inv.get("skills",[]):
+            name=item["skill_id"];pkg=AP.PACKAGE_DIGESTS[name]
+            actions=mg_form(a,"skills.verify",{"skill_id":name},"验证发现")
+            if g:
+                fields={"skill_id":name,"expected_generation":g}
+                if not item["enabled"]:actions+=mg_form(a,"skills.install",{**fields,"package_digest":pkg},"安装 / 启用")
+                if item["enabled"]:actions+=mg_form(a,"skills.disable",fields,"禁用")
+                if item["installed"]:actions+=mg_form(a,"skills.update",{**fields,"package_digest":pkg},"核准更新")+mg_form(a,"skills.remove",fields,"移除")
+                actions+=mg_form(a,"skills.rollback",{**fields,"package_digest":pkg},"回滚")
+            skillrows.append('<tr><td><strong>'+e(name)+'</strong><br><small>'+e(pkg[:12])+'</small></td><td>'+("已启用" if item["enabled"] else "已禁用" if item["installed"] else "未安装")+'</td><td>'+actions+'</td></tr>')
+        body+='<section><h2>托管 Skills</h2><p class="muted">仅两个审核包。字节校验、特定 ACP 发现与模型实际调用是独立状态；不保证普通任务调用，也不删除项目/用户同名 Skill。</p><p>'+("清单已过期，请核对 Worker" if v["inventory"]["stale"] else "已读取 Worker 清单")+'</p><table><thead><tr><th>Skill</th><th>状态</th><th>操作</th></tr></thead><tbody>'+("".join(skillrows) or '<tr><td colspan="3">等待兼容 Worker 上报</td></tr>')+'</tbody></table></section>'
+        body+='<section><h2>队列与维护</h2><p>操作员暂停：'+("是" if st["operator_paused"] else "否")+' · 写栅栏 '+e(st["admission"])+'</p>'+mg_form(a,"queue.pause",{},"暂停队列")+mg_form(a,"queue.resume",{},"恢复队列")
+        if st.get("health_fence"):body+='<p class="error">独立健康锁仍生效，请确认故障已修复。</p>'+mg_form(a,"queue.clear_health",{},"申请解除健康锁")
+        body+=mg_form(a,"models.refresh",{},"刷新模型目录")+mg_form(a,"storage.inspect",{},"检查托管存储")+'<p><a href="/executors">模型策略</a> · <a href="/settings">运行设置</a> · <a href="/manage/audit">审计记录</a></p></section>'
+        prs=''.join('<li><a href="/manage/approve/'+e(x["proposal_id"])+'">'+e(x["operation"])+'</a> · '+dt(x["expires"])+'</li>' for x in v["proposals"])
+        body+='<section><h2>待确认操作</h2><ul>'+(prs or '<li>暂无</li>')+'</ul></section>'
+        ops=[]
+        for x in v["operations"]:
+            result=x["result"];b='<details><summary>结果 / 证据</summary><pre>'+e(json.dumps(result,ensure_ascii=False,indent=2)[:12000])+'</pre></details>'
+            if x["operation"]=="storage.inspect" and result.get("cache_plan_id") and result.get("reclaimable_count",0)>0:b+=mg_form(a,"cache.cleanup",{"cache_plan_id":result["cache_plan_id"]},"申请清理可重建缓存")
+            if x["phase"] in ("queued","draining","claimed_no_permit"):b+=mg_form(a,"operation.cancel",{"operation_id":x["operation_id"]},"取消（尚未发许可）")
+            ops.append('<tr><td>'+e(x["operation"])+'<br><small>'+dt(x["created"])+'</small></td><td>'+e(x["state"])+' / '+e(x["phase"])+'</td><td>'+b+'</td></tr>')
+        return render("管理",body+'<section><h2>最近管理操作</h2><table><tbody>'+("".join(ops) or '<tr><td>暂无</td></tr>')+'</tbody></table></section>')
+    @mcp.custom_route("/manage/approve/{id}",methods=["GET"])
+    @offload
+    def manage_approval(req):
+        if not https_management:return Response("HTTPS management unavailable",404)
+        a=session(req)
+        if not a:return RedirectResponse("/login",303)
+        pid=req.path_params["id"]
+        try:v=management.owner_preview(owner_key(req),pid)
+        except ValueError as exc:return render("操作已变化",'<section>'+e(exc)+'</section><a href="/manage">返回</a>',True,409)
+        b=input_hidden("do","approve")+input_hidden("proposal_id",pid)
+        for k in ("expires","effect_digest","signature"):b+=input_hidden(k,v[k])
+        b+=field("password","管理员密码（确认此项高风险操作）",kind="password",required=True)
+        return render("确认管理操作",'<h1>确认 '+e(v["operation"])+'</h1><section><p>仅批准以下精确变更，状态或版本变化后须重新确认。</p><p class="muted">'+e(v["fee_warning"])+'</p><h2>当前</h2><pre>'+e(json.dumps(v["before"],ensure_ascii=False,indent=2))+'</pre><h2>变更</h2><pre>'+e(json.dumps(v["after"],ensure_ascii=False,indent=2))+'</pre>'+form(a["csrf"],"/manage/action",b,"确认执行")+form(a["csrf"],"/manage/action",input_hidden("do","deny")+input_hidden("proposal_id",pid),"拒绝")+'</section>')
+    @mcp.custom_route("/manage/audit",methods=["GET"])
+    @offload
+    def manage_audit(req):
+        if not https_management:return Response("HTTPS management unavailable",404)
+        a=session(req)
+        if not a:return RedirectResponse("/login",303)
+        from .management import _actor_owner
+        raw=req.query_params.get("cursor","0");cursor=int(raw) if raw.isdecimal() and len(raw)<19 else 0
+        with s.db() as c:r=management._read(c,_actor_owner(c,owner_key(req)),"audit.list",{"cursor":cursor,"limit":30})
+        rows=''.join('<tr><td>'+dt(x["created"])+'</td><td>'+e(x["effect"])+'</td><td>'+e(x["state"])+'</td><td>'+e(x["target"])+'</td></tr>' for x in r["items"])
+        return render("审计",'<h1>管理审计</h1><section><table>'+rows+'</table><p><a href="/manage/audit?cursor='+e(r["next_cursor"] or cursor)+'">下一页</a> · <a href="/manage">返回管理</a></p></section>')
+    @mcp.custom_route("/manage/action",methods=["POST"])
+    async def manage_action(req):
+        if not strict_origin(req):return Response("HTTPS same-origin required",403)
+        a=await asyncio.to_thread(session,req)
+        if not a:return RedirectResponse("/login",303)
+        f=await bounded_form(req,AUTH_FORM_LIMIT)
+        if not csrf(req,f,a) or any(len(f.getlist(k))!=1 for k in f.keys()):return Response("Invalid management form",403)
+        try:
+            key=owner_key(req);do=f.get("do")
+            if do in ("enable","revoke","approve"):
+                if not allowed() or not equal(f.get("password"),oauth.password):return render("拒绝","<section>管理员确认失败。</section>",True,403)
+            if do=="enable":
+                if f.get("enabled") not in ("0","1"):raise ValueError("Invalid management toggle")
+                await asyncio.to_thread(management.owner_enable,key,f["csrf"],f["enabled"]=="1",f["nonce"])
+            elif do=="revoke":await asyncio.to_thread(management.owner_revoke,key,f["csrf"],f["family_id"],f["nonce"])
+            elif do=="approve":await asyncio.to_thread(management.owner_approve,key,f["csrf"],f["proposal_id"],int(f["expires"]),f["effect_digest"],f["signature"])
+            elif do=="deny":await asyncio.to_thread(management.owner_deny,key,f["csrf"],f["proposal_id"])
+            elif do=="request":
+                operation=str(f["operation"])
+                payload={k:f[k] for k in ("skill_id","package_digest","expected_generation","cache_plan_id","operation_id") if k in f}
+                if set(f.keys())-{"csrf","do","operation","request_id",*payload.keys()}:raise ValueError("Unknown management form field")
+                result=await asyncio.to_thread(management.owner_request,key,f["csrf"],operation,payload,f["request_id"])
+                return mg_redirect(result)
+            else:raise ValueError("Unknown management action")
+            return RedirectResponse("/manage",303)
+        except (ValueError,KeyError,TypeError) as exc:return render("管理操作失败",'<section class="error">'+e(exc)+'</section><a href="/manage">返回管理</a>',True,400)
+
     @mcp.custom_route("/action",methods=["POST"])
     async def action(req):
         a=await asyncio.to_thread(session,req)
@@ -285,6 +419,7 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False):
         if req.headers.get("origin",base)!=base:return render("拒绝","<section>无效请求。</section>",True,403)
         f=await bounded_form(req,ACTION_FORM_LIMIT)
         if not csrf(req,f,a):return render("拒绝","<section>无效请求。</section>",True,403)
+        if https_management and f.get("do") in ("catalog","models","settings","revoke_client") and not strict_origin(req):return render("拒绝","<section>需要 HTTPS 同源请求。</section>",True,403)
         return await apply_action(req,f)
 
     @offload
@@ -296,11 +431,16 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False):
             if op=="submit":
                 t=s.submit(f["title"],f["instruction"],f["mode"],"web",project_id=f.get("project_id") or None,execution=read_exec(f),request_id=f.get("request_id") or None)
                 return RedirectResponse("/task/"+t["id"],303)
-            if op=="catalog":s.catalog_request();return RedirectResponse("/executors",303)
+            if op=="catalog":
+                if https_management:
+                    result=management.owner_request(owner_key(req),f["csrf"],"models.refresh",{},f.get("request_id") or secrets.token_hex(16))
+                    return mg_redirect(result)
+                s.catalog_request();return RedirectResponse("/executors",303)
             if op=="models":
                 capabilities={k:f[k] for k in ("context_window","effort") if k in f}
-                s.configure(enabled_models=f.getlist("enabled_models"),model=f.get("model",""),
-                            model_policy="model_policy" in f,**capabilities)
+                values=dict(enabled_models=f.getlist("enabled_models"),model=f.get("model",""),model_policy="model_policy" in f,**capabilities)
+                if https_management:return mg_redirect(management.owner_legacy_request(owner_key(req),f["csrf"],values,f.get("request_id") or secrets.token_hex(16)),"/executors")
+                s.configure(**values)
                 return RedirectResponse("/executors",303)
             if op=="test":
                 t=s.submit("WorkBuddy 调用测试","仅回复 B2K_OK，不调用任何工具，不读取文件。","text","web",execution={"max_turns":1,"context_mode":"independent"},request_id=f.get("request_id") or None)
@@ -317,7 +457,9 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False):
                 s.review(f["id"],f["verdict"],f.get("note",""))
                 return RedirectResponse("/task/"+f["id"],303)
             if op=="settings":
-                s.configure(**{k:int(f[k]) for k in ("concurrency","daily_limit","timeout","log_retention_days")},paused="paused" in f,**{**read_exec(f),"effort":f.get("effort","")})
+                values=dict(**{k:int(f[k]) for k in ("concurrency","daily_limit","timeout","log_retention_days")},paused="paused" in f,**{**read_exec(f),"effort":f.get("effort","")})
+                if https_management:return mg_redirect(management.owner_legacy_request(owner_key(req),f["csrf"],values,f.get("request_id") or secrets.token_hex(16)),"/settings")
+                s.configure(**values)
                 return RedirectResponse("/settings",303)
             if op=="project":
                 p.save(f["name"],f["repo"],f["branch"],f.get("token",""),f.get("rules",""),f.get("knowledge_bank",""),f.get("id") or None,read_exec(f), "enabled" in f)

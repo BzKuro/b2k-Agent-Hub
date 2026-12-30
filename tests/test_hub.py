@@ -89,9 +89,12 @@ class HubTest(unittest.TestCase):
             # clients, rather than relying on Python signatures or a local cache.
             tools={x["name"]:x for x in rpc("tools/list")["tools"]}
             reads={"get_task","list_tasks","wait_task","get_artifact","list_projects","list_models","get_usage"}
-            writes={"submit_task","follow_up","cancel_task","review_task","get_worker_status"}
+            writes={"submit_task","follow_up","cancel_task","review_task","get_worker_status","manage_workbuddy"}
             self.assertEqual(set(tools),reads|writes)
-            self.assertEqual(len(tools),12)
+            self.assertEqual(len(tools),13)
+            self.assertEqual(tools["manage_workbuddy"]["inputSchema"].get("additionalProperties"),False)
+            baseline=json.loads((pathlib.Path(__file__).with_name("contract-v034-tools.json")).read_text())
+            self.assertEqual({k:tools[k] for k in baseline},baseline)
             for name in reads:
                 self.assertIs(tools[name]["annotations"]["readOnlyHint"],True,name)
             for name in writes:

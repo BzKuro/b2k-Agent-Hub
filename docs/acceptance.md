@@ -132,3 +132,16 @@ git diff --check
 另用独立的 Uvicorn 进程启动 Hub。测试程序持有约 750 毫秒的 SQLite 写锁，发起领取后约 40 毫秒请求健康检查。一次对照中，原版在领取开始后约 860 毫秒完成健康检查，修复版约 48 毫秒完成。回归判据是响应先于解锁，具体耗时随环境变化。
 
 这些检查使用临时数据库和离线任务。真实 VPS、目标客户端连接、实际模型计费及生产备份恢复需另行验收。
+
+
+## v0.4.0 候选验收
+
+以 [v0.3.4 · 6b9671bd](https://github.com/BzKuro/b2k-agent-hub/commit/6b9671bd3ec62388165f05007ddb66bc9f999dad) 为基线。依据用户批准的收窄范围：不实现 required Skill profile，不声明实际模型调用；管理字节、特定真实 ACP 会话的发现和命名碰撞/禁用分别验证。其余 P0 不豁免。
+
+- 原 134 项回归保留；旧工具快照 `tests/contract-v034-tools.json` 对比完整 SDK JSON 合约，新增唯一个管理工具。
+- `tests/test_admin_auth_v040.py`：新管理 family、scope、刷新/撤权竞态、旧 token 无提权、仅降管理保留 jobs、访问与配额。
+- `tests/test_managed_skills_v040.py`：固定包和完整树、permission/mtime/链接/额外字节、原子代切换、单次许可、不同 boot、丢回执后只对账、旧身份冷旋转。
+- `tests/test_management_v040.py` 与 `_wire_v040.py`：实际 SDK 合成 HTTPS OAuth/CSRF、旧 12 和新工具、真实 SQLite 与保护管理器、H/F、1/4槽 reserve、同 request id、精确审批、jobs-only 无副作用、撤权。
+- `tests/test_backup_v040.py`：冻结/密封/恢复、合法在途回执、历史密码/旧 access/refresh/code/session 失效、镜像和归档哈希、保留外部凭据核验门。测试数据和账号均合成。
+- 真实 Docker / CLI 场景与目标实际客户端验收必须分别记录。合成 SDK wire 并非目标 ChatGPT 真实授权。生产账号、实际推理与消费不属于本候选自动测试。**S12 目标客户端未验证前不允许发布/合并。** P0 未闭环不得声称通过。
+本候选本地运行 `python3 -m unittest discover -s tests -v`：**213 项全部通过、无失败或跳过**（含原134项），2026-12-30。真实目标 ChatGPT 不属于此合成 SDK 结果；候选 CI、隔离 Docker 及独立审查各自另验。

@@ -100,7 +100,7 @@ class Projects:
                 for chunk in ar.iter_bytes():
                     data.extend(chunk)
                     if len(data)>MAX_TOTAL:raise ProjectError("Repository archive exceeds 16 MiB")
-        with self.s.db(True) as conn:
+        with self.s.db(True,kind='reconcile') as conn:
             if self.s._lease(conn,task["id"],task["lease"],task["worker"])["cancel"]:
                 raise ProjectError("Cancelled before dispatch")
             conn.execute("UPDATE tasks SET base_commit=? WHERE id=?",(sha,task["id"]))
@@ -110,7 +110,7 @@ class Projects:
     def finish(self, task_id, lease, worker, changes, **result):
         """Reserve one publication, then store delivery and final state together."""
         check_files(result.get("artifacts") or {})
-        with self.s.db(True) as conn:
+        with self.s.db(True,kind='reconcile') as conn:
             task = self.s._lease(conn,task_id,lease,worker)
             if not task["cancel"]:
                 conn.execute("UPDATE tasks SET status='publishing',lease_until=? WHERE id=?",

@@ -7,6 +7,8 @@ services:
     environment:
       HUB_BASE_URL: ${HUB_BASE_URL:?set origin}
       HUB_MODE: ${HUB_MODE:-https}
+      HUB_IMAGE_ID: ${HUB_IMAGE_ID:-}
+      WORKER_IMAGE_ID: ${WORKER_IMAGE_ID:-}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set admin password}
       WORKER_TOKEN: ${WORKER_TOKEN:?set worker token}
       HINDSIGHT_MCP_URL: ${HINDSIGHT_MCP_URL:-}
@@ -45,10 +47,13 @@ services:
       HUB_INTERNAL_URL: http://hub:8080
       WORKER_SLOTS: ${WORKER_SLOTS:-1}
       BUDDY_HOME: /home/buddy
+      MANAGED_ROOT: /managed
+      WORKER_IMAGE_ID: ${WORKER_IMAGE_ID:-}
       TZ: Asia/Shanghai
     volumes:
       - ./data/worker:/home/buddy
       - ./data/outbox:/outbox
+      - ./data/managed:/managed
     cap_drop: [ALL]
     cap_add: [SETUID, SETGID, CHOWN, KILL, DAC_OVERRIDE]
     security_opt: [no-new-privileges:true]
