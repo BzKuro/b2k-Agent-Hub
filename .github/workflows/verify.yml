@@ -31,12 +31,23 @@ jobs:
         shell: bash
         run: |
           test ! -e .env && test ! -e data || exit 1
+          # actions/checkout belongs to the runner UID. Exercise the real
+          # root-maintained installation from a fresh trusted copy rather
+          # than relaxing the cold Skill bundle ownership checks.
+          owned="/var/tmp/b2k-agent-hub-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          test ! -e "$owned"
+          sudo mkdir -m 755 "$owned"
+          sudo cp -a --no-preserve=ownership "$GITHUB_WORKSPACE/." "$owned/"
+          cd "$owned"
           sudo env HUB_BASE_URL=http://127.0.0.1:18765 bash install.sh --setup | sed '/管理员密码/d'
           sudo docker compose exec -T --user 10001:10001 worker env -u WORKER_TOKEN -u HUB_INTERNAL_URL python3 -m worker.selftest
-          sudo bash scripts/backup.sh "$RUNNER_TEMP/test-only.tar.gz"
-          sudo tar -tzf "$RUNNER_TEMP/test-only.tar.gz" | grep -Fx data/hub/hub.sqlite3
+          sudo bash scripts/backup.sh "$owned/test-only.tar.gz"
+          sudo tar -tzf "$owned/test-only.tar.gz" | grep -Fx data/hub/hub.sqlite3
           sudo docker compose ps
       - name: Clean up disposable services
         if: always()
         run: |
-          if sudo test -f .env; then sudo docker compose down --volumes; fi
+          owned="/var/tmp/b2k-agent-hub-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if sudo test -f "$owned/.env"; then
+            sudo bash -c 'cd "$1" && docker compose down --volumes' _ "$owned"
+          fi
