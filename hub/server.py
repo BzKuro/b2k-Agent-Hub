@@ -23,6 +23,7 @@ from .dispatch import offload
 from .projects import Projects, project_error
 from .web import install_web
 from .uploads import UploadGate,bounded_body
+from .origin import canonical_origin,origin_variants,host_variants
 from starlette.exceptions import HTTPException
 
 os.umask(0o077)
@@ -42,6 +43,9 @@ if SETUP:
     except ValueError:raise RuntimeError("Setup mode requires http://IPv4:port") from None
 elif parts.scheme!="https" and not (DEV and parts.scheme=="http" and parts.hostname in ("localhost","127.0.0.1")):
     raise RuntimeError("HUB_BASE_URL must be an HTTPS origin")
+BASE=canonical_origin(BASE)
+if BASE is None:raise RuntimeError("HUB_BASE_URL must be a valid HTTP(S) origin")
+parts=urlsplit(BASE)
 PASSWORD=os.environ["ADMIN_PASSWORD"]
 WORKER_KEY=os.environ["WORKER_TOKEN"]
 if len(PASSWORD)<20 or len(WORKER_KEY)<32:raise RuntimeError("Generate strong administrator and worker secrets")
@@ -97,7 +101,7 @@ mcp=FastMCP("B2K Agent Hub",instructions="Delegate independent, non-sensitive re
     revocation_options=RevocationOptions(enabled=True),required_scopes=["jobs"]),
     host="0.0.0.0",port=8080,stateless_http=True,json_response=True,streamable_http_path="/mcp",
     max_request_body_size=24*1024*1024,
-    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True,allowed_hosts=[parts.netloc,"hub:8080","127.0.0.1:8080","localhost:8080"],allowed_origins=[BASE]))
+    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True,allowed_hosts=list(dict.fromkeys([*host_variants(BASE),"hub:8080","127.0.0.1:8080","localhost:8080"])),allowed_origins=origin_variants(BASE)))
 def decode_files(files):
     files=files or {}
     if not isinstance(files,dict) or len(files)>MAX_FILES:raise ValueError("Invalid files")
@@ -317,7 +321,8 @@ async def worker(req):
             files=decode_files(body.get("artifacts"))
             result=dict(summary=summary,error=error,artifacts=files,log=str(body.get("log","")),
                         session_id=str(body.get("session_id","")),pause=body.get("pause") is True,
-                        reported_usage=body.get("usage"),receipt_digest=payload_hash)
+                        reported_usage=body.get("usage"),receipt_digest=payload_hash,
+                        pause_reason=body.get("pause_reason"))
             if status=="succeeded" and (await asyncio.to_thread(store.get,args[0]))["mode"]=="project":
                 r=await asyncio.to_thread(projects.finish,*args,body.get("changes",[]),**result)
             else:
@@ -338,6 +343,6 @@ app.router.lifespan_context=lifecycle
 if SETUP:
     # The official SDK has an anonymous MCP route when auth is unset.
     # Make it unreachable, rather than simply hiding the URL in the UI.
-    allowed={"/healthz","/worker/{action}","/worker/admin/{action}","/login","/","/task/{id}","/artifact/{id}","/settings","/connect","/action","/executors"}
+    allowed={"/healthz","/worker/{action}","/worker/admin/{action}","/login","/","/task/new","/task/{id}","/artifact/{id}","/settings","/connect","/action","/executors"}
     app.router.routes[:]=[r for r in app.router.routes if getattr(r,"path",None) in allowed]
     app.add_middleware(TrustedHostMiddleware,allowed_hosts=[parts.hostname,"hub","127.0.0.1","localhost"])

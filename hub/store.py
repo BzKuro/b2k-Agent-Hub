@@ -356,7 +356,11 @@ class Store:
         mg.sweep(c)
         expire=now()-settings["log_retention_days"]*86400
         c.execute("UPDATE tasks SET log='' WHERE finished<? AND log<>''",(expire,))
-        c.execute("DELETE FROM auth WHERE expires>0 AND expires<?",(now(),))
+        from .admin_auth import reap_auth
+        t=now()
+        reap_auth(c,t)
+        c.execute("""DELETE FROM auth WHERE kind NOT IN ('client','pending','code','approved','access','refresh')
+                    AND expires>0 AND expires<?""",(t,))
     def reap(self):
         with self.db() as c:
             if mg.admission(c)["mode"] not in ("open","freezing"):return
@@ -478,8 +482,12 @@ class Store:
             if not c.execute("SELECT 1 FROM tasks WHERE id=?",(task_id,)).fetchone():return {"state":"stale"}
             return self._receipt(c,task_id,lease,worker,payload_hash)
 
-    def finish(self,task_id,lease,worker,status,summary="",error="",artifacts=None,log="",session_id="",pause=False,reported_usage=None,*,publication=None,receipt_digest=None):
+    def finish(self,task_id,lease,worker,status,summary="",error="",artifacts=None,log="",session_id="",pause=False,reported_usage=None,*,publication=None,receipt_digest=None,pause_reason=None):
         if status not in ("succeeded","failed","cancelled"): raise ValueError("Invalid result status")
+        # Optional private Worker diagnostic. Old durable results and ambiguous
+        # or other failure reasons retain the original independent health fence.
+        account_pause=(pause is True and status=="failed" and
+                       pause_reason in ("account_login","account_credits"))
         artifacts=artifacts or {}
         check_files(artifacts)
         with self.db(True,kind="delivery") as c:
@@ -499,7 +507,11 @@ class Store:
                 c.execute("INSERT INTO result_receipts VALUES(?,?,?,?)",(task_id,worker,digest(lease.encode()),receipt_digest))
             if pause:
                 c.execute("UPDATE settings SET value='true' WHERE key='paused'")
-                mg.health_stop(c,"task_failure")
+                if account_pause:
+                    # Account repair is a human action followed by an explicit
+                    # operator resume; never clear an existing independent fence.
+                    mg.bump(c);mg.audit(c,"system","account.pause",task_id,"active",{"reason":pause_reason})
+                else:mg.health_stop(c,"task_failure")
             self._event(c,"task."+status,task_id,{"summary":summary[:500]})
         return self.get(task_id)
     def review(self,task_id,verdict,note=""):
@@ -559,7 +571,27 @@ class Store:
             status=self._status_read(c,st,start,gate)
             status["health_fence"]=bool(gate["health_fence"])
             result={"status":status,"settings":{k:v for k,v in st.items() if k not in ("catalog_job","backup_lock","restore_recovery_proof")}}
-            if usage:result["usage"]=self._usage_totals(c,start)
+            # Web-only truthful display and queue admission hints. The MCP
+            # status/usage wire contracts and write paths stay unchanged.
+            counts=status["counts"];reasons=[]
+            if status["maintenance"]:reasons.append("maintenance")
+            if status["health_fence"]:reasons.append("health")
+            if st["paused"]:reasons.append("paused")
+            if mg.active(c):reasons.append("management")
+            if st["catalog_job"].get("status") in ("queued","running"):reasons.append("catalog")
+            if status["today_started"]>=st["daily_limit"]:reasons.append("daily_limit")
+            if counts.get("running",0)+counts.get("publishing",0)>=st["concurrency"]:reasons.append("concurrency")
+            result["claim_blocked"]=reasons
+            if usage:
+                from decimal import Decimal,localcontext
+                from .usage import aggregate_usage
+                from .options import usage as sanitize_usage
+                rows=[json.loads(r[0]) for r in c.execute("SELECT usage FROM tasks WHERE started>=?",(start,))]
+                result["usage"]=aggregate_usage(rows)
+                values=[Decimal(str(v["credits"])) for row in rows if "credits" in (v:=sanitize_usage(row))]
+                with localcontext() as ctx:
+                    ctx.prec=400
+                    result["usage_credits_display"]=str(sum(values,Decimal(0))) if values else None
             if catalog:
                 result["catalog"]=self._catalog_status(st)
                 # Evidence of a successful directory refresh, not the most

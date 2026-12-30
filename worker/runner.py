@@ -233,8 +233,10 @@ def reported_usage(raw):
     return parse_usage(v)
 
 
-def account_problem(raw, stderr):
+def account_problem(raw, stderr, *, confirmed=False):
     # Tool output and assistant prose can quote account errors unrelated to the CLI.
+    # A recoverable account pause needs actual CLI diagnostics, not a successful
+    # result's ordinary narrative, even if the process later exited nonzero.
     messages=[stderr]
     for line,parsed in stream_events(raw):
         if parsed is None:
@@ -244,6 +246,10 @@ def account_problem(raw, stderr):
         for event in parsed if isinstance(parsed,list) else [parsed]:
             if not isinstance(event,dict):continue
             if event.get("type") in ("result","error") or ("type" not in event and ("result" in event or "error" in event)):
+                if confirmed and not (
+                    event.get("type")=="error" or event.get("is_error") is True or
+                    str(event.get("subtype","")).startswith("error") or bool(event.get("error"))):
+                    continue
                 messages.extend(str(event.get(k,"")) for k in ("error","subtype","message","result"))
     evidence="\n".join(messages)
     if re.search(r"not logged in|login required|please log.?in|authentication required|请登录|登录已过期|未登录|登录失效",evidence,re.I):
@@ -424,16 +430,22 @@ def run_task(task,heartbeat,executor=None,persist=None,workspace_failed=None,lau
                 problem=account_problem(raw,err)
                 if problem:
                     output["pause"]=True;output["error"]+=f"; check {problem} (queue paused)"
+                    if account_problem(raw,err,confirmed=True)==problem:
+                        output["pause_reason"]="account_"+problem
             if output["error"]:output["log"]+="\n"+output["error"]
         if output["status"]!="cancelled":
             problem=collect_results(root,baseline,bool(project and output["status"]=="succeeded"),output,
                                     allow_patch=not expected_tree or baseline==expected_tree,raw=raw_archive)
             if problem:
+                # A failure during result collection is no longer a pure
+                # account diagnosis. Preserve the previous hard-stop semantics.
+                output.pop("pause_reason",None)
                 output.update(status="failed",error="Incomplete result collection: "+problem)
                 if problem=="workspace storage failure":
                     output["pause"]=True
                     if workspace_failed is not None:workspace_failed()
     except Exception as e:
+        output.pop("pause_reason",None)
         output["status"]="failed";output["error"]=str(e)[:500]
         storage_error=isinstance(e,OSError) and (
             not workspace_prepared or e.errno in STORAGE_ERRNOS or

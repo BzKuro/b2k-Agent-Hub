@@ -33,7 +33,7 @@ from fixture_app import app
 from hub.server import BASE as WIRE_BASE
 from hub.server import oauth
 from hub.store import Store
-from hub.uploads import REGISTRATION_LIMIT
+from hub.uploads import REGISTRATION_LIMIT, OAUTH_FORM_LIMIT
 
 
 REDIRECT="https://chatgpt.com/connector_platform_oauth_redirect"
@@ -125,6 +125,69 @@ class AdminAuthTests(unittest.IsolatedAsyncioTestCase):
         rid=await self.pending(["jobs","worker.manage"])
         self.assertFalse(self.o.approval_details(rid)["manage_allowed"])
         self.assertIsNone(await self.o.approve(rid,PASSWORD,["skills.write"],7200))
+
+    async def test_default_port_equivalent_legacy_resource_code_and_tokens(self):
+        legacy=BASE+":443/mcp"
+        # A legitimate client may have serialized the prior configured port.
+        o=OAuth(self.s,BASE+":443",PASSWORD)
+        self.assertEqual(o.resource,BASE+"/mcp")
+        params=AuthorizationParams(state=None,scopes=["jobs","offline_access"],code_challenge="fixture",
+            redirect_uri=REDIRECT,redirect_uri_provided_explicitly=True,resource=legacy)
+        rid=parse_qs(urlsplit(await o.authorize(self.cid,params)).query)["request"][0]
+        code=await self.code(rid,oauth=o)
+        # Earlier releases persisted the explicit standard port in issued codes.
+        with self.s.db(True) as c:
+            k=hash_key(code.code);v=json.loads(c.execute("SELECT value FROM auth WHERE kind='code' AND key=?",(k,)).fetchone()[0])
+            v["resource"]=legacy;c.execute("UPDATE auth SET value=? WHERE kind='code' AND key=?",(json.dumps(v),k))
+        code=await o.load_authorization_code(self.cid,code.code)
+        self.assertEqual(code.resource,legacy)
+        tokens=await o.exchange_authorization_code(self.cid,code)
+        with self.s.db(True) as c:
+            for kind,raw in (("access",tokens.access_token),("refresh",tokens.refresh_token)):
+                k=hash_key(raw);v=json.loads(c.execute("SELECT value FROM auth WHERE kind=? AND key=?",(kind,k)).fetchone()[0])
+                v["resource"]=legacy;c.execute("UPDATE auth SET value=? WHERE kind=? AND key=?",(json.dumps(v),kind,k))
+        access=await o.load_access_token(tokens.access_token)
+        self.assertEqual(access.resource,BASE+"/mcp")
+        identity=self.actor(tokens.access_token)
+        other=OAuth(self.s,BASE+":8443",PASSWORD)
+        self.assertIsNone(await other.load_access_token(tokens.access_token))
+        old=await o.load_refresh_token(self.cid,tokens.refresh_token)
+        rotated=await o.exchange_refresh_token(self.cid,old,old.scopes)
+        self.assertEqual(self.actor(rotated.access_token),identity)
+        self.assertEqual((await o.load_access_token(rotated.access_token)).resource,BASE+"/mcp")
+        with self.assertRaises(AuthorizeError):
+            await o.authorize(self.cid,params.model_copy(update={"resource":BASE+":8443/mcp"}))
+
+    async def test_periodic_reaper_preserves_waiting_and_historical_client_references(self):
+        from hub import admin_auth
+        tmp=self.enterContext(tempfile.TemporaryDirectory())
+        s=Store(Path(tmp)/"periodic.db");o=OAuth(s,BASE,PASSWORD)
+        client=self.cid.model_copy(update={"client_id":"waiting"})
+        abandoned=self.cid.model_copy(update={"client_id":"abandoned-periodic"})
+        legacy=self.cid.model_copy(update={"client_id":"legacy-permanent"})
+        for x in (client,abandoned,legacy):await o.register_client(x)
+        params=AuthorizationParams(state=None,scopes=["jobs"],code_challenge="fixture",redirect_uri=REDIRECT,
+            redirect_uri_provided_explicitly=True,resource=o.resource)
+        rid=parse_qs(urlsplit(await o.authorize(client,params)).query)["request"][0]
+        with s.db(True) as c:
+            c.execute("UPDATE auth SET expires=? WHERE kind='client' AND key=?",(now()-1,abandoned.client_id))
+            c.execute("UPDATE auth SET expires=0 WHERE kind='client' AND key=?",(legacy.client_id,))
+            # A persisted older expiry cannot override a still-live consent
+            # reference during periodic sweep. Test the preservation rule itself.
+            c.execute("UPDATE auth SET expires=? WHERE kind='client' AND key=?",(now()-1,client.client_id))
+        s.reap()
+        with s.db() as c:
+            self.assertIsNotNone(c.execute("SELECT 1 FROM auth WHERE kind='client' AND key=?",(client.client_id,)).fetchone())
+            self.assertIsNotNone(c.execute("SELECT 1 FROM auth WHERE kind='pending' AND key=?",(hash_key(rid),)).fetchone())
+            self.assertIsNone(c.execute("SELECT 1 FROM auth WHERE kind='client' AND key=?",(abandoned.client_id,)).fetchone())
+        # An actual owner can explicitly retire an unused legacy registration;
+        # the normal registration capacity becomes available without deleting history.
+        with patch.object(admin_auth,"AUTH_ROW_CAPS",dict(admin_auth.AUTH_ROW_CAPS,client=(2,None))):
+            with self.assertRaises(RegistrationError):
+                await o.register_client(self.cid.model_copy(update={"client_id":"replacement"}))
+            s.revoke_client(legacy.client_id)
+            await o.register_client(self.cid.model_copy(update={"client_id":"replacement"}))
+        self.assertIsNotNone(await o.get_client("replacement"))
 
     async def test_management_code_exchange_and_refresh_stable_and_scope_narrows(self):
         token=await self.grant()
@@ -325,6 +388,32 @@ class AdminAuthTests(unittest.IsolatedAsyncioTestCase):
             await self.o.register_client(self.cid.model_copy(update={"client_id":"huge","client_name":"x"*9000}))
         self.assertIsNone(await self.o.get_client("huge"))
 
+    async def test_temporary_registration_reclaims_only_expired_unapproved_clients(self):
+        from hub import admin_auth
+        with self.s.db(True) as c:
+            c.execute("UPDATE auth SET expires=? WHERE kind='client' AND key=?",(now()+10,self.cid.client_id))
+        rid=await self.pending(["jobs"])
+        with self.s.db() as c:
+            client_expiry=c.execute("SELECT expires FROM auth WHERE kind='client' AND key=?",(self.cid.client_id,)).fetchone()[0]
+            pending_expiry=c.execute("SELECT expires FROM auth WHERE kind='pending'").fetchone()[0]
+            self.assertGreaterEqual(client_expiry,pending_expiry)
+        code=await self.code(rid)
+        self.assertIsNotNone(code)
+        with self.s.db() as c:
+            self.assertEqual(c.execute("SELECT expires FROM auth WHERE kind='client' AND key=?",(self.cid.client_id,)).fetchone()[0],0)
+        abandoned=self.cid.model_copy(update={"client_id":"abandoned"})
+        await self.o.register_client(abandoned)
+        with self.s.db(True) as c:
+            c.execute("UPDATE auth SET expires=? WHERE kind='client' AND key='abandoned'",(now()-1,))
+            # Legacy registration has no trustworthy approval timestamp; keep it.
+            c.execute("INSERT INTO auth VALUES('client','legacy',?,0)",(json.dumps(self.cid.model_dump(mode="json")),))
+        with patch.object(admin_auth,"AUTH_ROW_CAPS",dict(admin_auth.AUTH_ROW_CAPS,client=(3,None))):
+            await self.o.register_client(self.cid.model_copy(update={"client_id":"replacement"}))
+        self.assertIsNone(await self.o.get_client("abandoned"))
+        self.assertIsNotNone(await self.o.get_client(self.cid.client_id))
+        with self.s.db() as c:
+            self.assertIsNotNone(c.execute("SELECT 1 FROM auth WHERE kind='client' AND key='legacy'").fetchone())
+
     async def test_pending_flood_caps_global_per_client_and_expiry_reclaims(self):
         from hub import admin_auth
         with patch.object(admin_auth,"AUTH_ROW_CAPS",dict(admin_auth.AUTH_ROW_CAPS,pending=(3,2))):
@@ -503,6 +592,20 @@ class PairLifecycleTests(unittest.IsolatedAsyncioTestCase):
     def approve(self,code):
         from hub.admin_auth import approve_pair
         with self.s.db(True) as c:return approve_pair(c,code,["skills.read"],3600)
+    async def test_old_explicit_default_port_pair_survives_normal_refresh(self):
+        token=self.issue()
+        with self.s.db(True) as c:
+            for kind,raw in (("access",token.access_token),("refresh",token.refresh_token)):
+                k=hash_key(raw);v=json.loads(c.execute("SELECT value FROM auth WHERE kind=? AND key=?",(kind,k)).fetchone()[0])
+                v["resource"]=BASE+":443/mcp";c.execute("UPDATE auth SET value=? WHERE kind=? AND key=?",(json.dumps(v),kind,k))
+        self.approve(self.challenge(token.access_token))
+        authority=self.actor(token.access_token)
+        self.assertEqual(authority["kind"],"paired")
+        refresh=await self.o.load_refresh_token(self.cid,token.refresh_token)
+        new=await self.o.exchange_refresh_token(self.cid,refresh,refresh.scopes)
+        self.assertEqual(self.actor(new.access_token),authority)
+        self.assertEqual((await self.o.load_access_token(new.access_token)).resource,BASE+"/mcp")
+
     async def test_pair_has_separate_fixed_authority_preserves_oauth_jobs(self):
         from hub.admin_auth import paired_authority_valid,revoke_pair
         token=self.issue();before=self.actor(token.access_token)
@@ -635,10 +738,10 @@ class PairLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RegistrationTests(unittest.IsolatedAsyncioTestCase):
-    async def register(self, chunks, headers=(), method="POST"):
-        scope = dict(type="http", method=method, path="/register", scheme="http",
+    async def register(self, chunks, headers=(), method="POST", path="/register", content_type=b"application/json"):
+        scope = dict(type="http", method=method, path=path, scheme="http",
                      query_string=b"", headers=[(b"host", b"localhost:8080"),
-                                                (b"content-type", b"application/json"), *headers])
+                                                (b"content-type", content_type), *headers])
         sent = []
         reads = 0
 
@@ -675,6 +778,32 @@ class RegistrationTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(headers=headers):
                 self.assertEqual((await self.register([b"{}"], headers))[:2], (400, reads))
 
+    async def test_oauth_form_routes_total_body_limit(self):
+        # Normal form-sized request boundary: both routes report an OAuth
+        # invalid_request before parsing when total declared bytes exceed cap.
+        for path in ("/token","/revoke"):
+            with self.subTest(path=path):
+                status,reads,result=await self.register([b""],
+                    [(b"content-length",str(OAUTH_FORM_LIMIT+1).encode())],
+                    path=path,content_type=b"application/x-www-form-urlencoded")
+                self.assertEqual((status,reads),(413,0))
+                self.assertEqual(result["error"],"invalid_request")
+
+    async def test_oauth_form_streams_actual_total_boundary(self):
+        # A conventional form payload with a harmless trailing separator.
+        # At the bound, the SDK may reject an unknown client normally; only
+        # exceeding the actual body total should give 413.
+        form=b"client_id=fixture-unregistered&grant_type=refresh_token&refresh_token=fixture"
+        full=form.ljust(OAUTH_FORM_LIMIT,b"&")
+        for path in ("/token","/revoke"):
+            with self.subTest(path=path):
+                status,reads,_=await self.register([full[:4096],full[4096:]],[],
+                    path=path,content_type=b"application/x-www-form-urlencoded")
+                self.assertNotEqual(status,413);self.assertEqual(reads,2)
+                status,reads,result=await self.register([full[:4096],full[4096:],b"&"],[],
+                    path=path,content_type=b"application/x-www-form-urlencoded")
+                self.assertEqual((status,reads,result["error"]),(413,3,"invalid_request"))
+
     async def test_chunked_registration_at_limit_and_reauthorization(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(patch.object(oauth, "store", Store(Path(tmp) / "auth.db")))
@@ -709,3 +838,10 @@ class RegistrationTests(unittest.IsolatedAsyncioTestCase):
                 "Content-Length": str(24 * 1024 * 1024 + 1),
             }, json={})
             self.assertEqual(response.status_code, 413)
+            rotated=await client.post("/token",data=dict(client_id=client_id,grant_type="refresh_token",refresh_token=token.json()["refresh_token"]))
+            self.assertEqual(rotated.status_code,200,rotated.text)
+            rt=rotated.json()
+            self.assertIsNotNone(await oauth.load_access_token(rt["access_token"]))
+            revoked=await client.post("/revoke",data=dict(client_id=client_id,token=rt["refresh_token"],token_type_hint="refresh_token",client_secret=""))
+            self.assertEqual(revoked.status_code,200,revoked.text)
+            self.assertIsNone(await oauth.load_access_token(rt["access_token"]))

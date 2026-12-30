@@ -249,6 +249,37 @@ class JobTests(unittest.TestCase):
         self.s.finish(t["id"],t["lease"],"w","failed",pause=True)
         self.assertIsNone(self.s.claim("w"))
         self.assertEqual(self.s.status()["counts"], {"failed":1,"queued":1})
+        self.assertTrue(self.s.web_snapshot()["status"]["health_fence"])
+        with self.assertRaises(ValueError):self.s.configure(paused=False)
+
+    def test_classified_account_pause_allows_explicit_recovery_but_keeps_real_fence(self):
+        for reason in ("account_login","account_credits"):
+            self.s.submit("account check","fixture")
+            next_id=self.s.submit("next","fixture")["id"]
+            task=self.s.claim("w")
+            self.s.finish(task["id"],task["lease"],"w","failed",pause=True,pause_reason=reason)
+            self.assertTrue(self.s.settings()["paused"])
+            self.assertFalse(self.s.web_snapshot()["status"]["health_fence"])
+            self.assertIsNone(self.s.claim("w"))
+            with self.s.db() as c:
+                row=c.execute("SELECT detail FROM mgmt_audit WHERE effect='account.pause' AND target=?",(task["id"],)).fetchone()
+                self.assertEqual(json.loads(row["detail"])["reason"],reason)
+            self.s.configure(paused=False)
+            next_task=self.s.claim("w");self.assertEqual(next_task["id"],next_id)
+            self.s.finish(next_task["id"],next_task["lease"],"w","succeeded")
+        self.s.configure(concurrency=2)
+        self.s.submit("storage failure","fixture")
+        self.s.submit("in-flight account failure","fixture")
+        first=self.s.claim("a");second=self.s.claim("b")
+        self.s.configure(paused=True)
+        self.s.finish(first["id"],first["lease"],"a","failed",pause=True)
+        with self.s.db() as c:
+            original=c.execute("SELECT health_fence FROM mgmt_admission").fetchone()[0]
+        self.s.finish(second["id"],second["lease"],"b","failed",pause=True,pause_reason="account_login")
+        with self.s.db() as c:self.assertEqual(c.execute("SELECT health_fence FROM mgmt_admission").fetchone()[0],original)
+        self.assertTrue(original)
+        self.assertTrue(self.s.settings()["paused"])
+        with self.assertRaises(ValueError):self.s.configure(paused=False)
 
     def test_workers_table_remains_compatible_with_previous_release(self):
         self.s.claim("worker","v2","ready","0.2.1")
@@ -299,6 +330,18 @@ class RunnerTests(unittest.TestCase):
         result = self.execute("import sys; sys.exit('积分不足')")
         self.assertEqual(result["status"], "failed")
         self.assertTrue(result["pause"])
+        self.assertEqual(result["pause_reason"],"account_credits")
+
+    def test_account_reason_requires_cli_diagnostic_and_complete_collection(self):
+        result=self.execute("import sys; sys.exit('login required')")
+        self.assertEqual(result["pause_reason"],"account_login")
+        # An ordinary final narrative is not proof of an actual account error.
+        self.assertEqual(runner.account_problem('{"type":"result","result":"login required"}',"",confirmed=True),"")
+        with patch.object(runner,"collect_results",return_value="workspace storage failure"):
+            failed=self.execute("import sys; sys.exit('login required')")
+        self.assertTrue(failed["pause"])
+        self.assertNotIn("pause_reason",failed)
+        self.assertEqual(failed["error"],"Incomplete result collection: workspace storage failure")
 
     def test_output_and_telemetry_are_separate(self):
         result = self.execute("""import json, sys

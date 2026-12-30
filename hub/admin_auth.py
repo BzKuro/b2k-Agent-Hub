@@ -15,6 +15,9 @@ DEFAULT_SCOPES = ("jobs", "offline_access")
 MANAGE_TTL_MIN = 60
 MANAGE_TTL_MAX = 30 * 86400
 JOBS_TTL = 30 * 86400
+# Zero expiry remains permanent (including legacy clients whose approval
+# history cannot safely be reconstructed). New unapproved clients are temporary.
+REGISTRATION_TTL = 24 * 3600
 # Only new registrations/consents/families compete for these bounded slots.
 # Rotation and revocation of existing credentials do not consume them.
 AUTH_ROW_CAPS = {"client": (512, None), "pending": (128, 16),
@@ -35,6 +38,14 @@ def reap_auth(c, t):
     # history, a still-valid receipt, or admin/other namespaces.
     c.execute("""DELETE FROM auth WHERE kind IN ('pending','code','approved','access','refresh')
                  AND expires>0 AND expires<=?""",(t,))
+    # Only explicitly temporary registrations are reclaimable. Preserve every
+    # live consent/credential reference and all historical family evidence.
+    c.execute("""DELETE FROM auth AS client WHERE kind='client' AND expires>0 AND expires<=?
+                 AND NOT EXISTS (SELECT 1 FROM auth AS ref WHERE ref.kind IN
+                     ('pending','code','approved','access','refresh') AND (ref.expires=0 OR ref.expires>?)
+                     AND json_extract(ref.value,'$.client_id')=client.key)
+                 AND NOT EXISTS (SELECT 1 FROM mgmt_grants WHERE client_id=client.key)""",(t,t))
+
 
 
 def auth_row_json(c, kind, key, value, t):
@@ -46,8 +57,9 @@ def auth_row_json(c, kind, key, value, t):
     limits = AUTH_ROW_CAPS.get(kind)
     if limits is not None:
         global_cap, client_cap = limits
-        if c.execute("SELECT count(*) FROM auth WHERE kind=? AND (expires=0 OR expires>?)",
-                     (kind,t)).fetchone()[0] >= global_cap:
+        query=("SELECT count(*) FROM auth WHERE kind=?" if kind=="client" else
+               "SELECT count(*) FROM auth WHERE kind=? AND (expires=0 OR expires>?)")
+        if c.execute(query,(kind,) if kind=="client" else (kind,t)).fetchone()[0] >= global_cap:
             raise AuthCapacityError("OAuth capacity reached")
         if client_cap is not None and c.execute(
                 """SELECT count(*) FROM auth WHERE kind=? AND (expires=0 OR expires>?)

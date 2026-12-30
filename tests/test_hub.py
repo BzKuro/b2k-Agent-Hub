@@ -865,5 +865,184 @@ with TestClient(app,base_url='https://fixture.invalid') as c:
             p=subprocess.run([sys.executable,"-c",script],cwd=Path(__file__).resolve().parents[1],env=env,capture_output=True,text=True,timeout=30)
             self.assertEqual(p.returncode,0,p.stdout+"\n"+p.stderr)
 
+
+class WebV043InteractionTests(unittest.TestCase):
+    def test_owner_frontend_navigation_forms_accounting_and_confirmations(self):
+        # Real isolated HTTPS owner endpoints, no external requests/inference.
+        import subprocess
+        script=r'''
+import html,json,re,time
+from unittest.mock import patch
+from urllib.parse import urlsplit,parse_qs,unquote
+from starlette.testclient import TestClient
+from hub.server import app,store
+from hub import VERSION
+from hub.web import task_credits
+n=int(time.time());pid='b'*32;origin={'Origin':'https://ui-fixture.invalid'}
+with store.db(True) as db:
+    for count in (49,50,51):
+        for i in range(count):
+            db.execute('INSERT INTO tasks(id,title,instruction,mode,executor,origin,status,created,finished,timeout,summary,usage,options) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',(f'{count*100+i:032x}',f'g{count}-title-{i}','PROMPT_ONLY','text','workbuddy','web','succeeded',n-i,n,1800,'RESULT_ONLY','{}','{}'))
+    for i,v in enumerate((0,0.4,0.73,0.21),1):
+        db.execute('INSERT INTO tasks(id,title,instruction,mode,executor,origin,status,created,started,finished,timeout,summary,usage,options) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(f'{i:032x}',f'Credit-{i}','instructions','text','workbuddy','web','succeeded',n-i,n,n,1800,'ok',json.dumps({'credits':v,'credit_status':'known'}),'{}'))
+    db.execute('INSERT INTO projects(id,name,repo,branch,token,rules,knowledge_bank,options,enabled,last_check) VALUES(?,?,?,?,?,?,?,?,?,?)',(pid,'Fixture','example/repo','main','TOKEN_MUST_NOT_RENDER','rules','bank','{}',1,'{}'))
+    catalog=[{'id':'ds-free','name':'DeepSeek V4.1 Flash','credits':'x0.00','efforts':['low'],'windows':['64k'],'max_input':64000},{'id':'ds-paid','name':'DeepSeek V4.1 Flash','credits':'x0.03','efforts':['high'],'windows':['128k'],'max_input':128000}]
+    db.execute("UPDATE settings SET value=? WHERE key='catalog'",(json.dumps(catalog),))
+    db.execute('INSERT INTO workers VALUES(?,?,?,?)',('fixture',n,'2.192.0','heartbeat'))
+    db.execute('INSERT INTO worker_builds VALUES(?,?)',('fixture',VERSION))
+    db.execute('UPDATE mgmt_meta SET enabled=1')
+    db.execute('DELETE FROM mgmt_audit')
+    for i in range(30):db.execute('INSERT INTO mgmt_audit(created,actor_ref,effect,target,state,detail) VALUES(?,?,?,?,?,?)',(n,'fixture','owner.config','','committed','{}'))
+with TestClient(app,base_url='https://ui-fixture.invalid') as c:
+    denied=c.get('/executors',follow_redirects=False);assert denied.status_code==303 and parse_qs(urlsplit(denied.headers['location']).query)['next']==['/executors']
+    login=c.post('/login',headers=origin,data={'password':'f'*24,'next':'//untrusted.invalid/path'},follow_redirects=False);assert login.headers['location']=='/'
+    login=c.post('/login',headers=origin,data={'password':'f'*24,'next':'/executors'},follow_redirects=False);assert login.headers['location']=='/executors'
+    dash=c.get('/').text;assert '1.34' in dash and '1.3399999999999999' not in dash
+    assert task_credits({'credits':0,'credit_status':'partial'})=='0（部分）' and task_credits({'credits':5e-9})=='0.000000005' and task_credits({'credit_status':'unknown'})=='未知'
+    csrf=re.search(r'name="csrf" value="([^"]+)"',dash)[1]
+    def post(values,path='/action'):return c.post(path,headers=origin,data={'csrf':csrf,**values},follow_redirects=False)
+    for count,expected in ((49,False),(50,False),(51,True)):
+        page=c.get('/',params={'q':f'g{count}-title-'}).text
+        assert ('href="/?q=g'+str(count)+'-title-&amp;offset=50"' in page)==expected,(count,page[-200:])
+        assert len(re.findall(r'href="/task/[a-f0-9]{32}\?',page))==min(count,50)
+    assert '没有匹配任务' in c.get('/?q=PROMPT_ONLY').text
+    assert '部分筛选条件已失效' in c.get('/?status=bogus&project=bogus').text
+    page=c.get('/?q=g51-title-&status=succeeded&offset=50').text
+    task=html.unescape(re.search(r'href="(/task/[a-f0-9]{32}\?[^\"]+)"',page)[1]);detail=c.get(task).text
+    assert 'href="/?q=g51-title-&amp;status=succeeded&amp;offset=50"' in detail
+    assert 'log=1' in detail and 'aria-current="page">任务</a>' in detail
+    assert 'href="/?q=g51-title-&amp;status=succeeded&amp;offset=50"' in page
+    invalid=post({'do':'submit','title':'KEEP-TITLE','instruction':'KEEP-PROMPT <script>alert(1)</script>','mode':'text','project_id':pid,'request_id':'a'*32,'back':'/?q=keep'})
+    assert invalid.status_code==400 and 'KEEP-TITLE' in invalid.text and 'KEEP-PROMPT &lt;script&gt;' in invalid.text and 'aria-invalid="true"' in invalid.text and 'href="/?q=keep"' in invalid.text
+    project=post({'do':'project','name':'KEEP-PROJECT','repo':'not-a-repo','branch':'main','token':'TOKEN_NEVER_ECHO','rules':'KEEP-RULES','enabled':'on'});assert project.status_code==400 and 'KEEP-PROJECT' in project.text and 'KEEP-RULES' in project.text and 'TOKEN_NEVER_ECHO' not in project.text
+    editor=c.get('/projects?edit='+pid).text;assert 'TOKEN_MUST_NOT_RENDER' not in editor and 'value="example/repo"' in editor and 'readonly' in editor
+    settings=c.get('/settings').text;assert all('name="'+key+'"' in settings for key in ('concurrency','daily_limit','timeout','log_retention_days','max_turns','context_window','effort','context_mode','paused','initial_paused'))
+    failed=post({'do':'settings','concurrency':'5','daily_limit':'17','timeout':'1800','log_retention_days':'14','context_window':'default','max_turns':'20','effort':'','context_mode':'project','initial_paused':'0'});assert failed.status_code==400 and 'value="17"' in failed.text and '并发上限为 1–4' in failed.text
+    # An unchanged pause control must follow a newly asserted pause after a failed submit.
+    with store.db(True) as db:db.execute("UPDATE settings SET value='true' WHERE key='paused'")
+    stale=post({'do':'settings','concurrency':'5','daily_limit':'17','timeout':'1800','log_retention_days':'14','context_window':'default','max_turns':'20','effort':'','context_mode':'project','initial_paused':'0'})
+    assert stale.status_code==400 and re.search(r'name="paused" checked',stale.text) and 'name="initial_paused" value="1"' in stale.text
+    with store.db(True) as db:db.execute("UPDATE settings SET value='false' WHERE key='paused'")
+    audit=c.get('/manage/audit').text;assert '下一页</button>' in audit and 'href="/manage/audit?cursor=' not in audit
+    with store.db(True) as db:db.execute('INSERT INTO mgmt_audit(created,actor_ref,effect,target,state,detail) VALUES(?,?,?,?,?,?)',(n,'fixture','owner.config','','committed','{}'))
+    audit=c.get('/manage/audit').text;assert re.search(r'href="/manage/audit\?cursor=\d+"[^>]*>下一页</a>',audit)
+    exe=c.get('/executors').text;assert 'ds-free' in exe and 'ds-paid' in exe and 'x0.00' in exe and 'x0.03' in exe and not re.search(r'name="model_policy"[^>]*checked',exe)
+    assert 'value="ds-free"' in c.get('/task/new').text and 'value="ds-paid"' in c.get('/task/new').text
+    prop=post({'do':'models','enabled_models':'ds-free','model':'ds-free','model_policy':'on','context_window':'64k','effort':'low','request_id':'c'*32});assert prop.status_code==303 and prop.headers['location'].startswith('/manage/approve/')
+    assert store.settings()['model']=='' and '变更待确认' in c.get('/executors').text
+    confirmation=c.get('/manage/confirm?do=enable&enabled=0').text;nonce=re.search(r'name="nonce" value="([^"]+)"',confirmation)[1]
+    assert 'name="nonce"' not in c.get('/manage').text
+    with patch('hub.management.now',return_value=int(nonce.split('.')[0])+1):
+        bad=post({'do':'enable','enabled':'0','nonce':nonce,'password':'f'*24},'/manage/action');assert bad.status_code==400 and '确认已过期' in bad.text and '重新核对' in bad.text
+    # Audit pagination is bounded by presence of a real following record.
+    end=c.get('/manage/audit?cursor=99999999').text;assert '暂无审计记录' in end and 'href="/manage/audit?cursor=99999999"' not in end
+    with store.db(True) as db:
+        db.execute("UPDATE mgmt_admission SET health_fence=?",(json.dumps({'time':n}),))
+        db.execute("UPDATE settings SET value='true' WHERE key='paused'")
+    dash=c.get('/').text;assert 'Worker 已连接' in dash and '队列已暂停' in dash and '独立健康锁' in dash
+    assert 'form-action \'self\'' in c.get('/').headers['content-security-policy'] and "script-src 'nonce-" in c.get('/').headers['content-security-policy']
+'''
+        with tempfile.TemporaryDirectory() as d:
+            env={**os.environ,'HUB_DB':str(Path(d)/'web-v043.sqlite3'),'HUB_MODE':'https','HUB_BASE_URL':'https://ui-fixture.invalid','ADMIN_PASSWORD':'f'*24,'WORKER_TOKEN':'a'*40,'ALLOW_HTTP_DEV':'0','PYTHONDONTWRITEBYTECODE':'1'}
+            p=subprocess.run([sys.executable,'-B','-c',script],cwd=Path(__file__).resolve().parents[1],env=env,capture_output=True,text=True,timeout=30)
+            self.assertEqual(p.returncode,0,p.stdout+'\n'+p.stderr)
+
+
+
+class OwnerConfirmationAndOriginTests(unittest.TestCase):
+    def test_canonical_origin_and_confirmation_windows(self):
+        from hub.origin import canonical_origin,same_origin,same_host,origin_variants,host_variants,canonical_mcp_resource
+        from hub.web import _PasswordBudget
+        self.assertEqual(canonical_origin('https://Example.invalid:443'),'https://example.invalid')
+        self.assertEqual(canonical_origin('http://192.0.2.10:80'),'http://192.0.2.10')
+        self.assertEqual(canonical_origin('https://example.invalid:8443'),'https://example.invalid:8443')
+        self.assertEqual(origin_variants('https://example.invalid:443'),['https://example.invalid','https://example.invalid:443'])
+        self.assertEqual(host_variants('https://example.invalid:443'),['example.invalid','example.invalid:443'])
+        self.assertEqual(origin_variants('https://example.invalid:8443'),['https://example.invalid:8443'])
+        self.assertTrue(same_origin('https://example.invalid','https://example.invalid:443'))
+        self.assertTrue(same_host('example.invalid:443','https://example.invalid'))
+        self.assertFalse(same_origin('https://example.invalid:8443','https://example.invalid'))
+        self.assertFalse(same_origin('http://example.invalid','https://example.invalid'))
+        self.assertFalse(same_origin('https://other.invalid','https://example.invalid'))
+        self.assertFalse(same_host('example.invalid:8443','https://example.invalid'))
+        self.assertIsNone(canonical_origin('https://example.invalid/path'))
+        self.assertIsNone(canonical_origin('https://example.invalid?'))
+        self.assertIsNone(canonical_origin('null'))
+        self.assertEqual(canonical_mcp_resource('https://example.invalid:443/mcp'),'https://example.invalid/mcp')
+        self.assertIsNone(canonical_mcp_resource('https://example.invalid/another-resource'))
+        self.assertEqual(canonical_mcp_resource('https://example.invalid:8443/mcp'),'https://example.invalid:8443/mcp')
+        public,owner=_PasswordBudget(),_PasswordBudget()
+        for t in range(10):self.assertTrue(public.take(t))
+        self.assertFalse(public.take(10));self.assertTrue(owner.take(10))
+        for t in range(11,20):self.assertTrue(owner.take(t))
+        self.assertFalse(owner.take(20));self.assertTrue(public.take(61));self.assertTrue(owner.take(71))
+
+    def test_normal_owner_confirmation_survives_public_budget_and_default_port(self):
+        import subprocess
+        script=r'''
+import re,time,json
+from starlette.testclient import TestClient
+from hub.server import app,store
+from hub.auth import hash_key
+from hub.store import now
+url='https://owner-fixture.invalid';normal={'Origin':url}
+with TestClient(app,base_url=url) as c:
+    # Normal successful sign-ins exercise the configured finite public window.
+    for i in range(10):
+        r=c.post('/login',headers=normal,data={'password':'f'*24},follow_redirects=False)
+        assert r.status_code==303,(i,r.status_code,r.text)
+    assert c.post('/login',headers=normal,data={'password':'f'*24},follow_redirects=False).status_code==429
+    # Represents a valid existing administrator session from the previous release
+    # that persisted the explicit default HTTPS port.
+    key=hash_key(c.cookies.get('b2k_session'));session=store.auth_get('admin',key)
+    session['origin']=url+':443';store.auth_put('admin',key,session,now()+86400)
+    assert c.get('/settings').status_code==200
+    with store.db(True) as db:db.execute('UPDATE mgmt_meta SET enabled=1')
+    conf=c.get('/manage/confirm?do=enable&enabled=0');assert conf.status_code==200,conf.text
+    csrf=re.search(r'name="csrf" value="([^"]+)"',conf.text)[1]
+    nonce=re.search(r'name="nonce" value="([^"]+)"',conf.text)[1]
+    form={'csrf':csrf,'do':'enable','enabled':'0','nonce':nonce,'password':'f'*24}
+    # A distinct origin/port is rejected as before; an explicit default port
+    # is equivalent to the normal serialized HTTPS browser origin.
+    assert c.post('/manage/action',headers={'Origin':url+':8443'},data=form,follow_redirects=False).status_code==403
+    assert c.post('/manage/action',headers={'Origin':url,'Host':'owner-fixture.invalid:8443'},data=form,follow_redirects=False).status_code==403
+    assert c.post('/manage/action',headers={'Origin':url+':443','Host':'owner-fixture.invalid:443'},data={**form,'csrf':'invalid'},follow_redirects=False).status_code==403
+    r=c.post('/manage/action',headers=normal,data=form,follow_redirects=False)
+    assert r.status_code==303,r.text
+    with store.db() as db:assert db.execute('SELECT enabled FROM mgmt_meta').fetchone()[0]==0
+    # Ordinary same-origin form keeps canonical default-port compatibility.
+    r=c.post('/action',headers={'Origin':url+':443','Host':'owner-fixture.invalid:443'},data={'csrf':csrf,'do':'catalog'},follow_redirects=False)
+    assert r.status_code==303,r.text
+'''
+        with tempfile.TemporaryDirectory() as d:
+            env={**os.environ,'HUB_DB':str(Path(d)/'owner-origin.sqlite3'),'HUB_MODE':'https','HUB_BASE_URL':'https://owner-fixture.invalid:443','ADMIN_PASSWORD':'f'*24,'WORKER_TOKEN':'a'*40,'ALLOW_HTTP_DEV':'0','PYTHONDONTWRITEBYTECODE':'1'}
+            p=subprocess.run([sys.executable,'-B','-c',script],cwd=Path(__file__).resolve().parents[1],env=env,capture_output=True,text=True,timeout=30)
+            self.assertEqual(p.returncode,0,p.stdout+'\n'+p.stderr)
+
+
+    def test_setup_default_http_port_and_preserved_execution_setting(self):
+        import subprocess
+        script=r'''
+import re
+from starlette.testclient import TestClient
+from hub.server import app,store
+url='http://192.0.2.10';origin={'Origin':url}
+with TestClient(app,base_url=url) as c:
+    assert c.get('/healthz').json()['mode']=='setup'
+    assert c.post('/login',headers=origin,data={'password':'f'*24},follow_redirects=False).status_code==303
+    assert c.get('/task/new').status_code==200 and 'value="project"' not in c.get('/task/new').text
+    assert c.get('/manage',follow_redirects=False).status_code==404
+    settings=c.get('/settings');assert settings.status_code==200,settings.text
+    assert 'value="project" selected' in settings.text and store.settings()['context_mode']=='project'
+    csrf=re.search(r'name="csrf" value="([^"]+)"',settings.text)[1]
+    values={'csrf':csrf,'do':'settings','concurrency':'1','daily_limit':'11','timeout':'1800','log_retention_days':'14','max_turns':'20','context_window':'default','effort':'','context_mode':'project','initial_paused':'0'}
+    r=c.post('/action',headers=origin,data=values,follow_redirects=False);assert r.status_code==303,r.text
+    assert store.settings()['context_mode']=='project' and store.settings()['daily_limit']==11
+'''
+        with tempfile.TemporaryDirectory() as d:
+            env={**os.environ,'HUB_DB':str(Path(d)/'owner-http.sqlite3'),'HUB_MODE':'setup','HUB_BASE_URL':'http://192.0.2.10:80','ADMIN_PASSWORD':'f'*24,'WORKER_TOKEN':'a'*40,'ALLOW_HTTP_DEV':'0','PYTHONDONTWRITEBYTECODE':'1'}
+            p=subprocess.run([sys.executable,'-B','-c',script],cwd=Path(__file__).resolve().parents[1],env=env,capture_output=True,text=True,timeout=30)
+            self.assertEqual(p.returncode,0,p.stdout+'\n'+p.stderr)
+
 if __name__ == "__main__":
     unittest.main()
