@@ -32,7 +32,7 @@ def call(c,token,name,arguments,ok=True):
     r=rpc(c,token,"tools/call",{"name":name,"arguments":arguments})
     assert not r.get("isError",False) if ok else r.get("isError",False),r
     return r.get("structuredContent") or (json.loads(r["content"][0]["text"]) if ok else r)
-def authorize(c,scope,manage=False):
+def authorize(c,scope,manage=False,custom=False):
     reg=c.post("/register",json={"client_name":"synthetic-client","redirect_uris":[callback],
         "grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"none","scope":scope})
     assert reg.status_code in (200,201),reg.text
@@ -46,7 +46,9 @@ def authorize(c,scope,manage=False):
     if manage:
         page=c.get("/oauth/approve",params={"request":rid})
         assert 'name="manage_all"' in page.text,page.text
+        assert "请求权限" in page.text and callback in page.text
         data.update(manage_all="yes",manage_nonce=hidden(page.text,"manage_nonce"))
+        if custom:data.update(manage_mode="custom",manage_days="1",manage_group="admin.read")
         assert c.post("/oauth/approve",data=data,headers={"Origin":"https://other.invalid"}).status_code==403
         assert c.post("/oauth/approve",data={**data,"manage_nonce":"invalid"},headers=origin).status_code==403
     r=c.post("/oauth/approve",headers=origin,data=data)
@@ -94,6 +96,9 @@ with TestClient(app,base_url=base) as c:
     # Explicitly requested scope + owner consent using same-origin one-time nonce.
     plain=authorize(c,"jobs offline_access worker.manage")
     assert "worker.manage" not in plain["scope"].split()
+    small=authorize(c,"jobs offline_access worker.manage",True,custom=True)["access_token"]
+    assert call(c,small,"manage_workbuddy",{"operation":"status"})["enabled"]
+    call(c,small,"manage_workbuddy",{"operation":"skills.list"},ok=False)
     grant=authorize(c,"jobs offline_access worker.manage",True)
     assert "worker.manage" in grant["scope"].split()
     token=grant["access_token"]
@@ -128,6 +133,18 @@ with TestClient(app,base_url=base) as c:
     assert len(rpc(c,token,"tools/list")["tools"])==13
     job=call(c,token,"submit_task",{"title":"synthetic queued only","instruction":"no actual execution","request_id":"fixture-queue"})
     assert job["status"]=="queued"
+    # Real entry point returns transient 503 on ordinary delivery pressure.
+    # No model launched. Temporarily create a synthetic lease on this queued
+    # job and verify rejection cannot consume either reserve.
+    from unittest.mock import patch
+    t=store.claim("wire-fixture")
+    assert t and t["id"]==job["id"]
+    result={"id":t["id"],"lease":t["lease"],"worker":"wire-fixture","status":"succeeded","summary":"fixture","artifacts":{"a.txt":base64.b64encode(b"fixture").decode()}}
+    with patch.object(store.control,"available",return_value=(1024,0)):
+        failure=c.post("/worker/finish",headers=private,json=result)
+        assert failure.status_code==503,failure.text
+        assert store.control.valid()
+    assert c.post("/worker/finish",headers=private,json=result).status_code==200
     # The post-commit inventory is not assumed to still have its physical
     # reserve; actual supervisor supplies a fresh protected snapshot before re-enable.
     obs["inventory"]=mgr.snapshot()

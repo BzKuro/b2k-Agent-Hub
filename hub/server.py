@@ -13,6 +13,7 @@ from pydantic import AnyHttpUrl, StrictStr, StrictInt, StrictBool
 from mcp.server.auth.middleware.auth_context import get_access_token
 from . import admin_protocol as AP
 from .management import Management
+from .control_space import DeferredDelivery
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.responses import JSONResponse, StreamingResponse
 from . import VERSION
@@ -64,18 +65,31 @@ async def lifecycle(application):
     # FastMCP's own server lifespan is per request in stateless mode.
     # Run one sweeper per ASGI app, even in setup mode with no MCP requests.
     async with sdk_lifespan(application) as state:
-        await asyncio.to_thread(store.reap)
-        # Image IDs are collected by the trusted local installer. They are
-        # deliberately not supplied by MCP or by an ordinary job.
-        with suppress(ValueError):
-            await asyncio.to_thread(management.set_expected_images,os.getenv("HUB_IMAGE_ID",""),os.getenv("WORKER_IMAGE_ID",""))
-        t=asyncio.create_task(reap())
+        # Keep WAL/SHM inode identities allocated for the server lifetime.
+        # Emergency transactions must reach their dedicated reserve even
+        # when the filesystem has no inode left for a fresh WAL/SHM pair.
+        keeper=sqlite3.connect(store.path,timeout=15,check_same_thread=False)
+        keeper.execute("SELECT name FROM sqlite_master").fetchall()
         try:
-            yield state
-        finally:
-            t.cancel()
-            with suppress(asyncio.CancelledError):
-                await t
+            await asyncio.to_thread(store.reap)
+            # Image IDs are supplied only by the trusted local installer.
+            # When admission is sealed or disk full a write may fail. An
+            # unchanged identity is safe; a changed identity must never
+            # inherit a persisted enabled grant by swallowing that failure.
+            h=os.getenv("HUB_IMAGE_ID","");w=os.getenv("WORKER_IMAGE_ID","")
+            h=h if AP.IMAGE.fullmatch(h) else "";w=w if AP.IMAGE.fullmatch(w) else ""
+            try:await asyncio.to_thread(management.set_expected_images,h,w)
+            except ValueError:
+                with store.db() as c:
+                    m=c.execute("SELECT hub_image_id,worker_image_id FROM mgmt_meta WHERE id=1").fetchone()
+                    if not m or (m[0],m[1])!=(h,w):
+                        raise RuntimeError("Cannot persist changed image identity; keep admission closed") from None
+            t=asyncio.create_task(reap())
+            try:yield state
+            finally:
+                t.cancel()
+                with suppress(asyncio.CancelledError):await t
+        finally:keeper.close()
 
 mcp=FastMCP("B2K Agent Hub",instructions="Delegate independent, non-sensitive repetitive tasks to WorkBuddy. Return short results and artifact IDs. You own review; never treat worker claims as verified. No automatic merge.",
     auth_server_provider=None if SETUP else oauth,auth=None if SETUP else AuthSettings(issuer_url=AnyHttpUrl(BASE),resource_server_url=AnyHttpUrl(BASE+"/mcp"),
@@ -310,6 +324,7 @@ async def worker(req):
                 r=await asyncio.to_thread(store.finish,*args,status,**result)
             return JSONResponse({"state":"acknowledged","status":r["status"],"pr_url":r["pr_url"]})
         return JSONResponse({"error":"Unknown action"},404)
+    except DeferredDelivery as e:return JSONResponse({"error":str(e)[:300],"retryable":True},503)
     except (ValueError,KeyError,TypeError) as e:return JSONResponse({"error":str(e)[:300]},400)
     except Exception:
         logger.exception("Worker request failed")

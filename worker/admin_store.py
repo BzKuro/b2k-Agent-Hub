@@ -32,6 +32,9 @@ MAX_VOLUME = 32 * 1024 * 1024
 RESERVED = 256 * 1024
 CONTROL_RESERVE = ".control-reserve"
 CONTROL_STATE = ".control-reserve-state.json"
+CONTROL_INODES_DIR = "control-inodes"
+CONTROL_INODES = 32
+INODE_NAMES = tuple(f"{i:02d}" for i in range(CONTROL_INODES))
 CONTROL_BYTES = 8 * 1024 * 1024
 MIN_FREE_BYTES = 2 * 1024 * 1024
 MIN_FREE_INODES = 32
@@ -347,30 +350,59 @@ class SkillManager:
             return allocated
         finally:os.close(fd)
 
+    def _inode_count(self):
+        fd=_child(self.private,CONTROL_INODES_DIR,self.owner,0o700)
+        try:
+            require(set(os.listdir(fd))==set(INODE_NAMES),"managed_control_inode_group_invalid")
+            seen=set()
+            for name in INODE_NAMES:
+                file=os.open(name,FILE_FLAGS,dir_fd=fd)
+                try:
+                    st=os.fstat(file)
+                    require(stat.S_ISREG(st.st_mode) and st.st_nlink==1 and _owned(st,self.owner)
+                            and _mode(st)==0o600 and st.st_size==0
+                            and (st.st_dev,st.st_ino) not in seen,"managed_control_inode_invalid")
+                    seen.add((st.st_dev,st.st_ino))
+                finally:os.close(file)
+            return len(seen)
+        finally:os.close(fd)
+
     def _reserve_marker(self,state,reason):
-        return {"format":1,"state":state,"reason":reason,"required_bytes":CONTROL_BYTES}
+        return {"format":2,"state":state,"reason":reason,"required_bytes":CONTROL_BYTES,
+                "required_inodes":CONTROL_INODES}
 
     def _control_status(self):
         # Stat only: the preallocation is not a data file and no bytes
         # from it (or any HOME/credential file) are read.
-        base={"state":"missing_unknown","allocated_bytes":0,"required_bytes":CONTROL_BYTES}
+        base={"state":"missing_unknown","allocated_bytes":0,"required_bytes":CONTROL_BYTES,
+              "allocated_inodes":0,"required_inodes":CONTROL_INODES}
         try:marker=_read_json(self.private,CONTROL_STATE,self.owner)
         except FileNotFoundError:return base
         except (OSError,ValueError,AdminFault):return {**base,"state":"invalid"}
-        valid={"held":{"initialized","rearmed"},"released":{"low_space","control_write_space"},
+        valid={"held":{"initialized","rearmed"},"released":{"low_space","control_write_space","rearm_started"},
                "allocation_unavailable":{"allocation_failed"}}
         try:
-            exact_fields(marker,("format","state","reason","required_bytes"))
+            exact_fields(marker,("format","state","reason","required_bytes","required_inodes"))
             state=marker["state"]
-            require(marker["format"]==1 and marker["required_bytes"]==CONTROL_BYTES
-                    and state in valid and marker["reason"] in valid[state],"managed_control_marker_invalid")
+            require(marker["format"]==2 and marker["required_bytes"]==CONTROL_BYTES
+                    and marker["required_inodes"]==CONTROL_INODES and state in valid
+                    and marker["reason"] in valid[state],"managed_control_marker_invalid")
             try:allocated=self._reserve_allocated()
             except FileNotFoundError:allocated=0
+            base["allocated_bytes"]=allocated
+            try:inodes=self._inode_count()
+            except FileNotFoundError:
+                # Missing directory is distinguishable from missing member of
+                # an existing group: a partial group is always untrusted.
+                try:os.stat(CONTROL_INODES_DIR,dir_fd=self.private,follow_symlinks=False)
+                except FileNotFoundError:inodes=0
+                else:raise AdminFault("managed_control_inode_group_invalid")
+            base.update(allocated_bytes=allocated,allocated_inodes=inodes)
             if state=="held":
-                return {**base,"state":"held" if allocated else "missing_unknown","allocated_bytes":allocated}
+                return {**base,"state":"held" if allocated and inodes==CONTROL_INODES else "missing_unknown"}
             if state=="released":
-                return {**base,"state":"release_pending" if allocated else "released","allocated_bytes":allocated}
-            return {**base,"state":"invalid" if allocated else "allocation_unavailable","allocated_bytes":allocated}
+                return {**base,"state":"release_pending" if allocated or inodes else "released"}
+            return {**base,"state":"invalid" if allocated or inodes else "allocation_unavailable"}
         except (OSError,ValueError,AdminFault,TypeError):return {**base,"state":"invalid"}
 
     def _allocate_reserve_file(self):
@@ -407,28 +439,88 @@ class SkillManager:
         if not discard:self._reserve_allocated()
         return not discard
 
+    def _allocate_inode_group(self):
+        """Create real distinct inodes, not a count of theoretical free slots."""
+        os.mkdir(CONTROL_INODES_DIR,0o700,dir_fd=self.private)
+        fd=_child(self.private,CONTROL_INODES_DIR,self.owner,0o700)
+        created=[]
+        discard=False
+        try:
+            try:
+                for name in INODE_NAMES:
+                    file=os.open(name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,
+                                 0o600,dir_fd=fd)
+                    created.append(name)
+                    try:
+                        os.fchmod(file,0o600);os.fsync(file)
+                    finally:os.close(file)
+                os.fsync(fd)
+            except OSError as exc:
+                if exc.errno not in ALLOC_UNAVAILABLE:raise
+                discard=True
+            if discard:
+                # Only exact newly created empty regular files may disappear.
+                # Unknown/partly written content is never removed.
+                require(set(os.listdir(fd))==set(created),"managed_control_inode_group_invalid")
+                for name in created:
+                    _read(fd,name,self.owner,0,0o600)
+                for name in created:os.unlink(name,dir_fd=fd)
+                os.fsync(fd)
+        finally:os.close(fd)
+        if discard:os.rmdir(CONTROL_INODES_DIR,dir_fd=self.private)
+        os.fsync(self.private)
+        if not discard:require(self._inode_count()==CONTROL_INODES,"managed_control_inode_group_invalid")
+        return not discard
+
+    def _release_inode_group(self):
+        require(self._inode_count()==CONTROL_INODES,"managed_control_inode_group_invalid")
+        fd=_child(self.private,CONTROL_INODES_DIR,self.owner,0o700)
+        try:
+            # All names, ownership, modes, nlink, size and distinct inode
+            # identities were checked before any removal. A crash mid-group
+            # leaves a detectable partial group and can never enable writes.
+            for name in INODE_NAMES:os.unlink(name,dir_fd=fd)
+            os.fsync(fd)
+        finally:os.close(fd)
+        os.rmdir(CONTROL_INODES_DIR,dir_fd=self.private)
+        os.fsync(self.private)
+
     def _initialize_control(self):
         # No automatic repair/overwrite of even a partially bootstrapped or
         # missing prior volume. A fresh volume alone receives a reserve.
         names=set(os.listdir(self.private))
-        require(CONTROL_RESERVE not in names and CONTROL_STATE not in names,
+        require(not ({CONTROL_RESERVE,CONTROL_STATE,CONTROL_INODES_DIR}&names),
                 "managed_control_bootstrap_unknown")
         allocated=self._allocate_reserve_file()
+        if allocated:
+            try:inode_ok=self._allocate_inode_group()
+            except OSError as exc:
+                if exc.errno not in ALLOC_UNAVAILABLE:raise
+                # mkdir itself can fail at full inode capacity. A partial
+                # existing group indicates uncertain state, not safe cleanup.
+                require(CONTROL_INODES_DIR not in os.listdir(self.private),"managed_control_inode_group_invalid")
+                inode_ok=False
+            if not inode_ok:
+                self._reserve_allocated()
+                os.unlink(CONTROL_RESERVE,dir_fd=self.private);os.fsync(self.private)
+                allocated=False
         state=self._reserve_marker("held","initialized") if allocated else self._reserve_marker(
             "allocation_unavailable","allocation_failed")
         _write_json(self.private,CONTROL_STATE,state,self.owner,True)
 
-    def _free_ok(self,extra_bytes=0):
+    def _free_ok(self,extra_bytes=0,extra_inodes=0):
         fs=os.fstatvfs(self.rootfd)
         return (fs.f_frsize>0 and fs.f_bavail>=0 and fs.f_bavail*fs.f_frsize>=MIN_FREE_BYTES+extra_bytes
-                and fs.f_files>0 and fs.f_favail>=MIN_FREE_INODES)
+                and fs.f_files>0 and fs.f_favail>=MIN_FREE_INODES+extra_inodes)
 
     def _release_control(self,reason):
         require(reason in ("low_space","control_write_space"),"managed_control_reason")
-        current=self._control_status()["state"]
+        reserve=self._control_status()
+        current=reserve["state"]
         if current=="released":return
         require(current in ("held","release_pending"),"managed_control_reserve_unavailable")
-        self._reserve_allocated()
+        if reserve["allocated_bytes"]:self._reserve_allocated()
+        if reserve["allocated_inodes"]:require(self._inode_count()==CONTROL_INODES,"managed_control_inode_group_invalid")
         desired=self._reserve_marker("released",reason)
         if current=="release_pending":
             # A prior durable release decision is already sufficient.
@@ -441,9 +533,14 @@ class SkillManager:
                 # The held marker + exact reserve inode proves the dedicated
                 # allocation; its absence after unlink is fail-closed even if
                 # a crash occurs before writing the release marker.
-        self._reserve_allocated()
-        os.unlink(CONTROL_RESERVE,dir_fd=self.private)
-        os.fsync(self.private)
+        # Release only the approved, intact inode group first. This creates
+        # actual free inode slots even if writing the marker initially met
+        # ENOSPC. A missing/partial group can never be treated as held.
+        if reserve["allocated_inodes"]:self._release_inode_group()
+        if reserve["allocated_bytes"]:
+            self._reserve_allocated()
+            os.unlink(CONTROL_RESERVE,dir_fd=self.private)
+            os.fsync(self.private)
         actual=_read_json(self.private,CONTROL_STATE,self.owner)
         if actual!=desired:
             require(actual==self._reserve_marker("held","initialized") or
@@ -467,7 +564,7 @@ class SkillManager:
                 "managed_generation_layout_unknown")
         required={"identity.json","journal","generations","staging","lock"}
         entries=set(os.listdir(self.private))
-        require(required<=entries<=required|{"supervisor.lock","delivery",CONTROL_RESERVE,CONTROL_STATE},"managed_private_layout_unknown")
+        require(required<=entries<=required|{"supervisor.lock","delivery",CONTROL_RESERVE,CONTROL_STATE,CONTROL_INODES_DIR},"managed_private_layout_unknown")
         if "supervisor.lock" in entries:
             _read(self.private,"supervisor.lock",self.owner,0,0o600)
         if "delivery" in entries:
@@ -662,14 +759,29 @@ class SkillManager:
                  "installed":meta["inventory"][n] is not None,
                  "enabled":bool(meta["inventory"][n] and meta["inventory"][n]["enabled"])}
                 for n in SKILLS]
+    def _terminal_summary(self,records):
+        journal=[]
+        for rec in records:
+            if rec["phase"]!="terminal":continue
+            receipt=rec["receipt"]
+            summary={k:receipt[k] for k in ("op_id","permit_id","fingerprint","journal_commitment",
+                       "outcome","instance_id","boot_id","before","after","observed","applied")}
+            summary["receipt_digest"]=commitment({k:v for k,v in receipt.items() if k!="recovery_boot_id"})
+            summary["operation"]=rec["intent"]["operation"]
+            summary["restore_epoch"]=(rec["permit"] or {}).get("restore_epoch","")
+            journal.append(summary)
+        return sorted(journal,key=lambda item:item["op_id"])
     def _snapshot(self):
         require(not self._faulted,"managed_local_fault")
         self._validate_private_layout()
         meta=self._current()
-        unresolved=[r["intent"]["op_id"] for r in self._records() if r["phase"]!="terminal"]
+        records=self._records()
+        unresolved=[r["intent"]["op_id"] for r in records if r["phase"]!="terminal"]
+        journal=self._terminal_summary(records)
         return {**_ref(meta),**self._identity_status(),"bundle_digest":BUNDLE_DIGEST,
                 "skills":self._inventory(meta),"unresolved":unresolved[:32],
                 "unresolved_count":len(unresolved),"bytes_integrity":"verified",
+                "journal_digest":commitment(journal),"journal_count":len(journal),
                 "control_reserve":self._control_status()}
     def snapshot(self):
         with self._lock():return self._snapshot()
@@ -1068,7 +1180,7 @@ def _cold_manager(root,package_root=None):
             private=_child(fd,"private",owner,0o700)
             try:
                 required={"identity.json","journal","generations","staging","lock",SUPERVISOR_LOCK,"delivery"}
-                require(required<=set(os.listdir(private))<=required|{CONTROL_RESERVE,CONTROL_STATE},
+                require(required<=set(os.listdir(private))<=required|{CONTROL_RESERVE,CONTROL_STATE,CONTROL_INODES_DIR},
                         "managed_restore_layout_unknown")
                 delivery=_child(private,"delivery",owner,0o700)
                 try:require(not os.listdir(delivery),"managed_delivery_pending")
@@ -1109,25 +1221,34 @@ def validate_cold_snapshot(root,package_root=None):
     with _cold_manager(root,package_root) as manager:
         if manager is None:return None
         meta=manager._current()
-        return {**_ref(meta),"skills":manager._inventory(meta),
-                "journal_count":len(manager._records()),"generations":len(os.listdir(manager.generations)),
+        records=manager._records()
+        journal=manager._terminal_summary(records)
+        return {**_ref(meta),"skills":manager._inventory(meta),"instance_id":manager.instance_id,
+                "previous_instances":list(manager.previous_instances),"journal":journal,
+                "journal_count":len(journal),"journal_digest":commitment(journal),
+                "generations":len(os.listdir(manager.generations)),
                 "bytes_integrity":"verified","control_reserve":manager._control_status()}
 
 def rearm_control_reserve(root,package_root=None):
     """Explicit offline rearm only; never auto-reallocate on service startup."""
     with _cold_manager(root,package_root) as manager:
         require(manager is not None,"managed_control_not_initialized")
-        state=manager._control_status()["state"]
-        if state=="held":return manager._control_status()
+        reserve=manager._control_status();state=reserve["state"]
+        if state=="held":return reserve
         require(state in ("released","release_pending","allocation_unavailable"),
                 "managed_control_rearm_unknown")
-        require(manager._free_ok(0 if state=="release_pending" else CONTROL_BYTES),
-                "managed_control_rearm_space")
-        require(manager._usage()+(0 if state=="release_pending" else CONTROL_BYTES)<=MAX_VOLUME-RESERVED,
-                "managed_storage_budget")
-        if state!="release_pending":
-            require(manager._allocate_reserve_file(),"managed_control_rearm_unavailable")
+        needed_bytes=0 if reserve["allocated_bytes"] else CONTROL_BYTES
+        needed_inodes=0 if reserve["allocated_inodes"] else CONTROL_INODES+1
+        require(manager._free_ok(needed_bytes,needed_inodes),"managed_control_rearm_space")
+        require(manager._usage()+needed_bytes<=MAX_VOLUME-RESERVED,"managed_storage_budget")
+        if state=="allocation_unavailable":
+            # A durable marker first makes an interrupted explicit rearm
+            # distinguishable from a missing/unknown prior allocation.
+            _write_json(manager.private,CONTROL_STATE,manager._reserve_marker("released","rearm_started"),manager.owner)
+        if needed_bytes:require(manager._allocate_reserve_file(),"managed_control_rearm_unavailable")
+        if needed_inodes:require(manager._allocate_inode_group(),"managed_control_rearm_unavailable")
         manager._reserve_allocated()
+        require(manager._inode_count()==CONTROL_INODES,"managed_control_inode_group_invalid")
         _write_json(manager.private,CONTROL_STATE,manager._reserve_marker("held","rearmed"),manager.owner)
         require(manager._control_status()["state"]=="held","managed_control_rearm_uncertain")
         return manager._control_status()

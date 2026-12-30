@@ -94,7 +94,11 @@ class Store:
               FOREIGN KEY(task_id) REFERENCES tasks(id));
             CREATE TABLE IF NOT EXISTS task_policy_snapshots(
               task_id TEXT PRIMARY KEY,model_id TEXT NOT NULL,catalog_digest TEXT NOT NULL,
-              FOREIGN KEY(task_id) REFERENCES tasks(id));
+              source TEXT NOT NULL DEFAULT 'submission',FOREIGN KEY(task_id) REFERENCES tasks(id));
+            CREATE TABLE IF NOT EXISTS task_launch_permits(
+              task_id TEXT PRIMARY KEY,permit_id TEXT NOT NULL UNIQUE,worker TEXT NOT NULL,
+              lease_hash TEXT NOT NULL,issued INTEGER NOT NULL,expires INTEGER NOT NULL,
+              policy_digest TEXT NOT NULL,revision INTEGER NOT NULL,FOREIGN KEY(task_id) REFERENCES tasks(id));
             CREATE TABLE IF NOT EXISTS result_receipts(
               task_id TEXT PRIMARY KEY, worker TEXT NOT NULL, lease_hash TEXT NOT NULL, payload_hash TEXT NOT NULL,
               FOREIGN KEY(task_id) REFERENCES tasks(id));
@@ -110,6 +114,15 @@ class Store:
             for k,v in SETTINGS.items():
                 c.execute("INSERT OR IGNORE INTO settings VALUES (?,?)",(k,json.dumps(v)))
             mg.init_schema(c)
+            if "source" not in {r["name"] for r in c.execute("PRAGMA table_info(task_policy_snapshots)")}:
+                c.execute("ALTER TABLE task_policy_snapshots ADD COLUMN source TEXT NOT NULL DEFAULT 'submission'")
+            # A legacy queued job has no recorded historical price. Baseline
+            # what is observable at migration, explicitly NOT at submission.
+            st=self.settings(c)
+            for row in c.execute("SELECT id,options FROM tasks WHERE status='queued' AND id NOT IN (SELECT task_id FROM task_policy_snapshots)").fetchall():
+                stored=json.loads(row["options"])
+                model=stored.get("model",st.get("model",""))
+                c.execute("INSERT INTO task_policy_snapshots VALUES(?,?,?,?)",(row["id"],model,self._catalog_fingerprint(st,model),"migration_baseline"))
         self.control=ControlSpace(self.path,allow_init=not had_management)
     @contextmanager
     def db(self, write=False, kind='new'):
@@ -139,18 +152,20 @@ class Store:
             mg.apply_config(self,c,values,"local","legacy.configure")
         return self.settings()
     def catalog_request(self):
-        with self.db(True) as c:
-            st=self.settings(c);j=st["catalog_job"]
-            if mg.active(c):raise ValueError("Management operation in progress")
-            if j.get("status") in ("queued","running") and j.get("expires",0)>=now():return
-            c.execute("UPDATE settings SET value=? WHERE key='catalog_job'",(json.dumps({"id":uid(),"status":"queued","expires":now()+86400}),))
-            mg.bump(c);mg.audit(c,"local","legacy.catalog.request","","queued")
+        with self.db(True) as c:self._catalog_request(c,"local")
+    def _catalog_request(self,c,actor):
+        st=self.settings(c);j=st["catalog_job"]
+        if st.get("backup_lock") or mg.active(c):raise ValueError("Management operation in progress")
+        if mg.admission(c)["health_fence"]:raise ValueError("Health recovery fence active; verify Worker and clear the fence before refreshing the catalog")
+        if j.get("status") in ("queued","running") and j.get("expires",0)>=now():return
+        c.execute("UPDATE settings SET value=? WHERE key='catalog_job'",(json.dumps({"id":uid(),"status":"queued","expires":now()+86400}),))
+        mg.bump(c);mg.audit(c,actor,"legacy.catalog.request","","queued")
     def catalog_claim(self,worker,version,info,worker_version=""):
         with self.db() as c:
             if mg.admission(c)["mode"]!="open":return None
         with self.db(True,kind="claim") as c:
             st=self.settings(c);j=st["catalog_job"]
-            if st.get("backup_lock") or mg.ordinary_blocked(c):return None
+            if st.get("backup_lock") or mg.active(c) or mg.admission(c)["health_fence"]:return None
             j=expire_catalog(c,j,now())
             if j.get("status")!="queued" or c.execute("SELECT 1 FROM tasks WHERE status IN ('running','publishing')").fetchone():return None
             self.worker_seen(c,worker,version,"catalog",worker_version)
@@ -158,7 +173,7 @@ class Store:
             c.execute("UPDATE settings SET value=? WHERE key='catalog_job'",(json.dumps(j),))
             return j
     def catalog_finish(self,worker,job,lease,items,error):
-        with self.db(True,kind="reconcile") as c:
+        with self.db(True,kind="delivery") as c:
             j=self.settings(c)["catalog_job"]
             if j.get("status")!="running" or j.get("id")!=job or j.get("worker")!=worker or not secrets.compare_digest(j.get("lease",""),lease) or j["expires"]<now():raise ValueError("Stale catalog request")
             if not error:
@@ -205,10 +220,13 @@ class Store:
         # Observable directory facts, never an assumption of actual cost or
         # account balance. Default/alias routing may remain unknown.
         selected=next((x for x in st.get("catalog",[]) if x.get("id")==model),None)
+        # Unknown/default routing remains unknown, not a known free price.
+        # Compare the selected observable model row; an unrelated discovery
+        # must not invalidate a previously accepted CLI-default task.
         return json_digest({"model":model,"directory":selected})
     def _check_model_snapshot(self,c,task_id,st,model):
         snapshot=c.execute("SELECT model_id,catalog_digest FROM task_policy_snapshots WHERE task_id=?",(task_id,)).fetchone()
-        if snapshot and (snapshot["model_id"]!=model or snapshot["catalog_digest"]!=self._catalog_fingerprint(st,model)):
+        if not snapshot or snapshot["model_id"]!=model or snapshot["catalog_digest"]!=self._catalog_fingerprint(st,model):
             raise ValueError("Account model directory or advertised cost/capability changed; resubmit after review")
     def submit(self,title,instruction,mode="workspace",origin="chatgpt",files=None,artifact_ids=None,
                parent_id=None,project_id=None,executor="workbuddy",execution=None,request_id=None,operation="submit"):
@@ -267,7 +285,7 @@ class Store:
             c.execute("""INSERT INTO tasks(id,title,instruction,mode,executor,origin,parent_id,project_id,status,created,timeout,options,handoff)
                          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                       (task_id,title,instruction,mode,executor,origin,parent_id,project_id,"queued",now(),self.settings(c)["timeout"],json.dumps(opts),handoff[:6000]))
-            c.execute("INSERT INTO task_policy_snapshots VALUES(?,?,?)",(task_id,opts["model"],self._catalog_fingerprint(self.settings(c),opts["model"])))
+            c.execute("INSERT INTO task_policy_snapshots VALUES(?,?,?,?)",(task_id,opts["model"],self._catalog_fingerprint(self.settings(c),opts["model"]),"submission"))
             for name,data in files.items(): self._file(c,task_id,"input",name,data)
             for aid in refs.values():
                 c.execute("""INSERT INTO files(id,task_id,kind,name,data,size,sha256)
@@ -373,15 +391,16 @@ class Store:
             raise ValueError("Stale or invalid lease")
         return r
     def heartbeat(self,task_id,lease,worker):
-        with self.db(True,kind="reconcile") as c:
+        with self.db(True,kind="heartbeat") as c:
             r=self._lease(c,task_id,lease,worker)
             c.execute("UPDATE tasks SET lease_until=? WHERE id=?",(now()+90,task_id))
             c.execute("UPDATE workers SET seen=?,info=? WHERE id=?",(now(),"running",worker))
             return {"cancel":bool(r["cancel"])}
     def authorize_launch(self,task_id,lease,worker):
-        self.control.guard("claim")
-        with self.db() as c:
-            c.execute("BEGIN")
+        # Durable, at-most-once short launch capability. Its transaction is
+        # the cutoff for competing cancel/pause/policy writes. A lost reply
+        # is never replayed and cannot produce a second CLI process.
+        with self.db(True,kind="claim") as c:
             r=self._lease(c,task_id,lease,worker)
             if r["cancel"]:return {"allowed":False,"code":"cancelled"}
             st=self.settings(c)
@@ -391,10 +410,17 @@ class Store:
                 self._check_model_snapshot(c,task_id,st,opts["model"])
             except ValueError:return {"allowed":False,"code":"execution_policy_changed"}
             if r["project_id"] and not c.execute("SELECT 1 FROM projects WHERE id=? AND enabled=1",(r["project_id"],)).fetchone():return {"allowed":False,"code":"project_disabled"}
-            return {"allowed":True}
+            if c.execute("SELECT 1 FROM task_launch_permits WHERE task_id=?",(task_id,)).fetchone():
+                return {"allowed":False,"code":"launch_permit_already_issued"}
+            permit=uid();issued=now();expires=issued+10
+            c.execute("INSERT INTO task_launch_permits VALUES(?,?,?,?,?,?,?,?)",
+                      (task_id,permit,worker,digest(lease.encode()),issued,expires,self._catalog_fingerprint(st,opts["model"]),mg.meta(c)["revision"]))
+            self._event(c,"task.launch_authorized",task_id,{"expires":expires})
+            return {"allowed":True,"permit_id":permit,"expires_at":expires}
     def cancel(self,task_id):
-        with self.db(True,kind="stoploss") as c:
+        with self.db(True,kind="stoploss_check") as c:
             r=self._task(c,task_id)
+            if r["status"] in ("queued","running"):self.control.guard("stoploss")
             if r["status"]=="queued":
                 c.execute("UPDATE tasks SET status='cancelled',finished=? WHERE id=?",(now(),task_id))
                 self._event(c,"task.cancelled",task_id,{})
@@ -424,7 +450,7 @@ class Store:
         if status not in ("succeeded","failed","cancelled"): raise ValueError("Invalid result status")
         artifacts=artifacts or {}
         check_files(artifacts)
-        with self.db(True,kind="reconcile") as c:
+        with self.db(True,kind="delivery") as c:
             expected=("publishing",) if publication is not None else ("running",)
             r=self._lease(c,task_id,lease,worker,expected)
             if r["cancel"]:status="cancelled"
@@ -484,7 +510,7 @@ class Store:
             workers=[dict(r) for r in c.execute("""SELECT w.*,coalesce(b.release,'') AS worker_version
                     FROM workers w LEFT JOIN worker_builds b USING(id)
                     WHERE seen>? ORDER BY seen DESC""",(now()-120,))]
-            return {"hub_version":VERSION,"maintenance":bool(self.settings(c).get("backup_lock")),"settings":{k:v for k,v in self.settings(c).items() if k not in ("catalog","catalog_job","backup_lock")},"counts":counts,"workers":workers,
+            return {"hub_version":VERSION,"maintenance":bool(self.settings(c).get("backup_lock")),"settings":{k:v for k,v in self.settings(c).items() if k not in ("catalog","catalog_job","backup_lock","restore_recovery_proof")},"counts":counts,"workers":workers,
                     "today_started":c.execute("SELECT COUNT(*) FROM tasks WHERE started>=?",(day_start(),)).fetchone()[0],
                     "credit_balance":None,"credit_note":"Check your WorkBuddy account; no verified balance API"}
     def events(self,after=0,limit=50):

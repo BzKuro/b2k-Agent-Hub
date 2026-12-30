@@ -369,6 +369,7 @@ def run_task(task,heartbeat,executor=None,persist=None,workspace_failed=None,lau
         if cancelled:
             output.update(status="cancelled",error="Cancelled before execution")
             return output
+        launch_expires=None
         if authorize_launch is not None:
             try:permission=authorize_launch()
             except Exception:
@@ -378,6 +379,11 @@ def run_task(task,heartbeat,executor=None,persist=None,workspace_failed=None,lau
                 output["error"]="Current execution policy or queue fence refused launch"
                 if permission.get("code")=="cancelled":output["status"]="cancelled"
                 return output
+            expires=permission.get("expires_at")
+            if not re.fullmatch(r"[0-9a-f]{32}",str(permission.get("permit_id",""))) or type(expires) is not int or not 0<expires-time.time()<=10:
+                output["error"]="Invalid or expired Hub launch permit"
+                return output
+            launch_expires=time.monotonic()+max(0,expires-time.time())
         # Keep logs outside the writable workspace, capped by kill-on-size checks.
         with tempfile.TemporaryFile() as stdout,tempfile.TemporaryFile() as stderr:
             # The supervisor serializes this final launch decision with its
@@ -386,6 +392,9 @@ def run_task(task,heartbeat,executor=None,persist=None,workspace_failed=None,lau
             with (launch_guard() if launch_guard else nullcontext("")) as blocked:
                 if blocked:
                     output.update(error="Worker halted before execution: "+blocked,pause=True)
+                    return output
+                if launch_expires is not None and time.monotonic()>=launch_expires:
+                    output["error"]="Hub launch permit expired before CLI start"
                     return output
                 proc=subprocess.Popen(cmd,cwd=repo,env=user_env(),stdin=subprocess.DEVNULL,stdout=stdout,stderr=stderr,start_new_session=True,**user_args())
             start=time.monotonic()

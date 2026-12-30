@@ -78,7 +78,7 @@ git diff --check
 
 ## v0.3.1 验收记录
 
-对照 [v0.3.0 · eea0c79](https://github.com/BzKuro/b2k-Agent-Hub/commit/eea0c796b79c81d99c9cae24be619676e6104890)。原有 74 项测试和新增 13 项回归在本地共 87 项通过，0 失败，0 跳过。新增检查见 `tests/test_release_v031.py` 和安装脚本测试。
+对照 [v0.3.0 · eea0c79](https://github.com/BzKuro/b2k-Agent-Hub/commit/eea0c796b79c81d99c9cae24be619676e6104890)。原有 74 项测试和新增 13 项回归在本地共 87 项通过，0 失败，0 跳过。新增检查见 `tests/test_deployment.py` 和安装脚本测试。
 
 | 范围 | 复现和修复验证 |
 | --- | --- |
@@ -116,7 +116,7 @@ git diff --check
 | A8 · 迁移 | 分别从 0.3.1 和 0.3.2 临时库升级、回退、再升级，核对未确认结果、请求重放、排队任务、文件、计量、模型策略、暂停、项目、客户端记录、完整性与外键。 |
 | 附件内存 | 本地 Linux 单进程 Uvicorn 处理两个并发 MCP 请求，每请求 2 个 8 MiB 文件，中文及 Emoji。新起进程三轮的最高 VmHWM 从 264.9 MiB 降到 203.5 MiB。另用同一进程连续五轮共 160 MiB，峰值 225.0 MiB。请求均完成，核对了入库字节数。 |
 
-本地回归共 121 项（原 106 项，新增 15 项，见 `tests/test_patch_v033.py`），全部通过。另用审查阶段保留的 9 个原始复现用例复测，无失败。两组有重叠。内存测量不含 Docker 配额和整机开销，无法据此承诺 1 GiB 整机运行能力。发布前检查 GitHub Actions 的容器构建、离线自检和备份。真实 VPS、真实计费、GitHub 发布与账户恢复留待单独部署验收。
+本地回归共 121 项（原 106 项，新增 15 项，见 `tests/test_runtime.py`），全部通过。另用审查阶段保留的 9 个原始复现用例复测，无失败。两组有重叠。内存测量不含 Docker 配额和整机开销，无法据此承诺 1 GiB 整机运行能力。发布前检查 GitHub Actions 的容器构建、离线自检和备份。真实 VPS、真实计费、GitHub 发布与账户恢复留待单独部署验收。
 
 ## v0.3.4 验收记录
 
@@ -124,9 +124,9 @@ git diff --check
 
 | 范围 | 本地验证 |
 | --- | --- |
-| OAuth 注册 | `tests/test_oauth_v034.py` 验证分块、无长度、低报、重复长度、截断和超限时的读取次数，以及恰好 16 KiB 的中文注册和同一客户端再次授权。原有集成测试覆盖刷新、撤销与 MCP 握手。独立 Uvicorn 进程接收分块注册时，16,384 字节返回 201，16,385 字节返回 413。 |
-| 失败任务的成果 | `tests/test_worker_v034.py` 使用离线 CLI 生成 33 项变更和一份报告。重新打开回传目录并通过 Hub 接收后，任务失败，未调用 GitHub，报告可按原字节读回。另测 32 项合法变更、非法路径、符号链接、超限文件、存储故障和收集超时。 |
-| SQLite 锁等待 | `tests/test_sqlite_v034.py` 在同一 ASGI 事件循环中检查 Worker 领取和心跳、登录、注册、MCP 提交。写锁释放前健康检查完成，两名 Worker 只领到一个租约，重复回传仅确认一次交付。 |
+| OAuth 注册 | `tests/test_auth.py` 验证分块、无长度、低报、重复长度、截断和超限时的读取次数，以及恰好 16 KiB 的中文注册和同一客户端再次授权。原有集成测试覆盖刷新、撤销与 MCP 握手。独立 Uvicorn 进程接收分块注册时，16,384 字节返回 201，16,385 字节返回 413。 |
+| 失败任务的成果 | `tests/test_project_delivery.py` 使用离线 CLI 生成 33 项变更和一份报告。重新打开回传目录并通过 Hub 接收后，任务失败，未调用 GitHub，报告可按原字节读回。另测 32 项合法变更、非法路径、符号链接、超限文件、存储故障和收集超时。 |
+| SQLite 锁等待 | `tests/test_hub.py` 在同一 ASGI 事件循环中检查 Worker 领取和心跳、登录、注册、MCP 提交。写锁释放前健康检查完成，两名 Worker 只领到一个租约，重复回传仅确认一次交付。 |
 | 补丁与提交 | 用 Git 对原始基线执行 `git apply --cached`，将完整结果与 GitHub Git Data API 替身收到的路径、内容和模式比较。覆盖 CRLF 转 LF、二进制、可执行位和删除，并分别校验工作区与暂存对象的大小。另用真实 Git 归档检查未按新规则转换的旧 CRLF 文件、仅改换行、未改文件、归档展开为 CRLF 的 LF 源文件和 `export-ignore` 导致的不完整基线。 |
 
 另用独立的 Uvicorn 进程启动 Hub。测试程序持有约 750 毫秒的 SQLite 写锁，发起领取后约 40 毫秒请求健康检查。一次对照中，原版在领取开始后约 860 毫秒完成健康检查，修复版约 48 毫秒完成。回归判据是响应先于解锁，具体耗时随环境变化。
@@ -139,9 +139,30 @@ git diff --check
 以 [v0.3.4 · 6b9671bd](https://github.com/BzKuro/b2k-agent-hub/commit/6b9671bd3ec62388165f05007ddb66bc9f999dad) 为基线。依据用户批准的收窄范围：不实现 required Skill profile，不声明实际模型调用；管理字节、特定真实 ACP 会话的发现和命名碰撞/禁用分别验证。其余 P0 不豁免。
 
 - 原 134 项回归保留；旧工具快照 `tests/contract-v034-tools.json` 对比完整 SDK JSON 合约，新增唯一个管理工具。
-- `tests/test_admin_auth_v040.py`：新管理 family、scope、刷新/撤权竞态、旧 token 无提权、仅降管理保留 jobs、访问与配额。
+- `tests/test_auth.py`：新管理 family、scope、刷新/撤权竞态、旧 token 无提权、仅降管理保留 jobs、访问与配额。
 - `tests/test_managed_skills_v040.py`：固定包和完整树、permission/mtime/链接/额外字节、原子代切换、单次许可、不同 boot、丢回执后只对账、旧身份冷旋转。
 - `tests/test_management_v040.py` 与 `_wire_v040.py`：实际 SDK 合成 HTTPS OAuth/CSRF、旧 12 和新工具、真实 SQLite 与保护管理器、H/F、1/4槽 reserve、同 request id、精确审批、jobs-only 无副作用、撤权。
 - `tests/test_backup_v040.py`：冻结/密封/恢复、合法在途回执、历史密码/旧 access/refresh/code/session 失效、镜像和归档哈希、保留外部凭据核验门。测试数据和账号均合成。
 - 真实 Docker / CLI 场景与目标实际客户端验收必须分别记录。合成 SDK wire 并非目标 ChatGPT 真实授权。生产账号、实际推理与消费不属于本候选自动测试。**S12 目标客户端未验证前不允许发布/合并。** P0 未闭环不得声称通过。
 本候选本地运行 `python3 -m unittest discover -s tests -v`：**213 项全部通过、无失败或跳过**（含原134项），2026-12-30。真实目标 ChatGPT 不属于此合成 SDK 结果；候选 CI、隔离 Docker 及独立审查各自另验。
+
+
+### v0.4.0 资源、迁移和权限修订复测
+
+- 两组 Hub 专属控制空间分别分配 16 MiB 非稀疏文件和 32 个真实 inode，普通大成果、心跳、清理不得释放两组。登录与运行期间维持 SQLite WAL/SHM inode；止损、管理终态回执只可释放各自组。Worker 独立 8 MiB 与 32 inode。零空间时停止正常写入，人工冷维护核对/重新武装。
+- 真实压力夹具（Linux 支持 user+mount namespace 时；禁止在宿主真实卷执行）：在独立空 tmpfs 分别填到零可用字节、零可用 inode，拒绝四个 16 MiB 普通结果，管理撤权保持 jobs、暂停原子持久，管理回执预留仍完整。
+  ```sh
+  PYTHONPATH=. unshare -Urnm bash -c '
+    set -eu
+    for mode in inode bytes; do
+      for phase in stoploss receipt; do
+        tmp=$(mktemp -d)
+        mount -t tmpfs -o size=96m,nr_inodes=512,mode=0700 tmpfs "$tmp"
+        PYTHONPATH=. python tests/control_pressure_fixture.py "$tmp" "$mode" "$phase"
+        umount "$tmp"; rmdir "$tmp"
+      done
+    done'
+  ```
+- 旧排队任务迁移以迁移时目录事实建立 migration_baseline（不是历史提交价、更不是实际账单）；目录/模型策略改变停止启动。Hub 在同一 SQLite 写事务产生至多一次、10 秒私有启动许可；取消/暂停先提交则无许可，许可先提交后的短窗口不假装可撤回；Worker 最终 Popen 前本地再核对时效。丢失许可回执不重发。
+- 管理授权展示请求 scope、redirect URI 与实际组/期限；默认一次授予全部审核管理内容，按需可选择最小组及1/7/30天。旧连接保留 jobs。
+- 新管理写入综合 SQLite mgmt_* 持久字段与 dbstat b-tree/index 页；12 MiB 新写入高水位、16 MiB 规划预算，保留回执/止损余量及历史去重记录。不可把逻辑数据大小当磁盘占用，对账/止损仍受物理可用性与独立预留约束。

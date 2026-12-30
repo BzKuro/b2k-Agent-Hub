@@ -1,0 +1,595 @@
+"""Deployment, image packaging, backups and release regressions."""
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+import tempfile
+import unittest
+from hub.store import Store
+from hub.maintenance import gate
+import pathlib
+import shlex
+import asyncio
+import base64
+import json
+import re
+import sqlite3
+import time
+from unittest.mock import patch
+from urllib.error import HTTPError
+from starlette.testclient import TestClient
+from fixture_app import H
+from hub import VERSION
+from hub import server
+from hub.check import inspect_database
+from worker.outbox import Outbox
+from worker.runner import safe
+
+
+ROOT=Path(__file__).resolve().parents[1]
+
+
+class BackupTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.out = self.root / "backup.tar.gz"
+        self.install = self.root / "install"
+        (self.install / "scripts").mkdir(parents=True)
+        (self.install / "data/worker").mkdir(parents=True)
+        (self.install / "data/outbox").mkdir()
+        (self.install / "data/outbox/result").write_text("fixture-pending-result")
+        self.script = self.install / "scripts/backup.sh"
+        shutil.copyfile(Path(__file__).resolve().parents[1] / "scripts/backup.sh", self.script)
+        (self.install / ".env").write_text("HUB_MODE=https\n")
+        (self.install / "data/worker/session").write_text("fixture-session")
+        self.db = Store(self.install / "data/hub/hub.sqlite3")
+        self.db.submit("saved", "test")
+        job = self.db.claim("w")
+        self.result = self.db.finish(job["id"], job["lease"], "w", "succeeded", artifacts={"r": b"verified"})
+        self.db.configure(paused=True)
+        self.stub("docker", """echo "$*" >> "$CALLS"
+if [ "$2" = ps ]; then printf '%s\\n' "$ACTIVE"; fi
+if [ "$2" = run ]; then
+    while [ "$1" != hub.maintenance ]; do shift; done
+    shift
+    "$PYTHON" -m hub.maintenance "$@"
+fi
+""")
+
+    def stub(self, name, content):
+        binary = self.root / name
+        binary.write_text("#!/bin/sh\n"+content)
+        binary.chmod(0o755)
+
+    def run_backup(self, active="hub\nworker", target=None):
+        env = dict(os.environ, PATH=str(self.root)+":"+os.environ["PATH"],
+                   ACTIVE=active, CALLS=str(self.root / "calls"), PYTHON=sys.executable,
+                   PYTHONPATH=str(ROOT), HUB_DB=str(self.db.path))
+        # This class exercises the historical archive/gate format. Present
+        # the actual pre-mgmt schema to the legacy branch; new sealed backup
+        # and credential-invalidating restore are covered in test_backup_v040.
+        import sqlite3
+        with sqlite3.connect(self.db.path) as db:
+            db.execute("PRAGMA foreign_keys=OFF")
+            for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'mgmt_%'").fetchall():
+                db.execute('DROP TABLE "'+name+'"')
+        try:
+            return subprocess.run(["bash", str(self.script), str(target or self.out)], cwd=self.root,
+                                  text=True, capture_output=True, env=env, timeout=15)
+        finally:
+            self.db=Store(self.db.path)
+
+    def stops_and_starts(self):
+        return [s for s in (self.root/"calls").read_text().splitlines() if s.startswith(("compose stop ","compose start "))]
+
+    def test_restore_and_preserve_stopped_worker(self):
+        r = self.run_backup(active="hub")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(stat.S_IMODE(self.out.stat().st_mode), 0o600)
+        self.assertEqual(self.stops_and_starts(), ["compose stop hub", "compose start hub"])
+        dest = self.root / "restore"
+        dest.mkdir()
+        subprocess.run(["tar", "-xzf", self.out, "-C", dest], check=True)
+        # Inspect historical locked backup before additive migration; v0.4.0
+        # restore must be a separate recovery workflow rather than this legacy unlock.
+        import sqlite3,json
+        with sqlite3.connect(dest / "data/hub/hub.sqlite3") as legacy:
+            self.assertTrue(json.loads(legacy.execute("SELECT value FROM settings WHERE key='backup_lock'").fetchone()[0]))
+        gate(dest / "data/hub/hub.sqlite3","unlock-restored")
+        restored = Store(dest / "data/hub/hub.sqlite3")
+        self.assertEqual(restored.get(self.result["id"])["status"], "succeeded")
+        self.assertEqual(restored.artifact(self.result["artifacts"][0]["id"])["data"], b"verified")
+        self.assertTrue(restored.settings()["paused"])
+        self.assertFalse(restored.settings().get("backup_lock"))
+        self.assertFalse(self.db.settings().get("backup_lock"))
+        self.assertEqual((dest/"data/outbox/result").read_text(),"fixture-pending-result")
+        self.assertFalse(restored.settings().get("backup_lock"))
+        self.assertTrue(restored.settings()["paused"])
+        self.assertEqual((dest/".env").read_bytes(), (self.install/".env").read_bytes())
+        self.assertEqual((dest/"data/worker/session").read_text(), "fixture-session")
+        with restored.db() as db:
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+        original = self.out.read_bytes()
+        self.assertNotEqual(self.run_backup().returncode, 0)
+        self.assertEqual(self.out.read_bytes(), original)
+
+    def test_partial_archive_never_looks_complete(self):
+        self.stub("tar", 'echo partial > "$3"; exit 8\n')
+        self.assertNotEqual(self.run_backup().returncode, 0)
+        self.assertFalse(self.out.exists())
+        self.assertFalse(list(self.root.glob(".agent-hub-backup.*")))
+        self.assertEqual(self.stops_and_starts(),
+                         ["compose stop worker hub", "compose start worker hub"])
+
+    def test_no_service_started_if_both_were_offline(self):
+        self.assertEqual(self.run_backup(active="").returncode, 0)
+        self.assertEqual(self.stops_and_starts(), [])
+
+    def test_rejects_recursive_location_before_stopping_services(self):
+        self.assertNotEqual(self.run_backup(target=self.install/"data/worker/archive.tar.gz").returncode, 0)
+        self.assertFalse((self.root/"calls").exists())
+
+
+    def test_active_task_never_stops_services(self):
+        self.db.configure(paused=False)
+        self.db.submit("paid","non-sensitive mock")
+        self.db.claim("worker")
+        self.assertNotEqual(self.run_backup().returncode,0)
+        self.assertFalse(self.out.exists())
+        self.assertEqual(self.stops_and_starts(),[])
+        self.assertFalse(self.db.settings().get("backup_lock"))
+
+    def test_catalog_refresh_never_stops_services(self):
+        self.db.catalog_request()
+        self.assertIsNotNone(self.db.catalog_claim("w","",""))
+        self.assertNotEqual(self.run_backup().returncode,0)
+        self.assertEqual(self.stops_and_starts(),[])
+        self.assertFalse(self.out.exists())
+
+    def test_gate_blocks_claim_and_catalog_even_if_unpaused(self):
+        self.db.configure(paused=False)
+        self.db.submit("queued","fixture")
+        gate(self.db.path,"acquire","a"*32)
+        with self.assertRaises(ValueError):self.db.configure(paused=False)
+        self.assertIsNone(self.db.claim("racing"))
+        # v0.4.0 tightens even legacy maintenance: a backup lock must
+        # reject the new catalog write, not merely hold its claim.
+        with self.assertRaises(ValueError):self.db.catalog_request()
+        self.assertIsNone(self.db.catalog_claim("racing","",""))
+        gate(self.db.path,"release","b"*32)
+        self.assertTrue(self.db.settings()["backup_lock"])
+        gate(self.db.path,"release","a"*32)
+        self.db.catalog_request()
+        self.assertIsNotNone(self.db.catalog_claim("w","",""))
+        self.assertFalse(self.db.settings()["paused"])
+
+    def test_unpaused_state_preserved_in_backup(self):
+        self.db.configure(paused=False)
+        self.assertEqual(self.run_backup().returncode,0)
+        self.assertFalse(self.db.settings()["paused"])
+        self.assertFalse(self.db.settings().get("backup_lock"))
+
+    def test_publishing_never_stops_services(self):
+        self.db.configure(paused=False)
+        job=self.db.submit("publish","fixture")
+        self.db.claim("w")
+        with self.db.db(True) as db:
+            db.execute("UPDATE tasks SET status='publishing' WHERE id=?",(job["id"],))
+        self.assertNotEqual(self.run_backup().returncode,0)
+        self.assertEqual(self.stops_and_starts(),[])
+        self.assertFalse(self.out.exists())
+
+    def test_gate_and_claim_race_serialized(self):
+        self.db.configure(paused=False)
+        self.db.submit("queued","fixture")
+        barrier=Barrier(2)
+        def acquire():
+            barrier.wait()
+            try:
+                gate(self.db.path,"acquire","a"*32)
+                return True
+            except ValueError:
+                return False
+        def claim():
+            barrier.wait()
+            return self.db.claim("w")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            lock=pool.submit(acquire)
+            task=pool.submit(claim)
+            # Either maintenance or claim wins, never both.
+            self.assertNotEqual(lock.result(),task.result() is not None)
+
+
+class CLIPinTests(unittest.TestCase):
+    def test_verified_default_pinned(self):
+        for path, expected in {
+            "worker/Dockerfile": "ARG CODEBUDDY_VERSION=2.192.0",
+            "compose.yaml": "CODEBUDDY_VERSION:-2.192.0",
+            ".env.example": "CODEBUDDY_VERSION=2.192.0",
+            "install.sh": "CODEBUDDY_VERSION=2.192.0",
+        }.items():
+            self.assertIn(expected,(ROOT/path).read_text(),path)
+
+
+    def test_legacy_latest_migrates_and_explicit_override_is_persisted(self):
+        with tempfile.TemporaryDirectory() as d:
+            home=pathlib.Path(d)/"install"; home.mkdir(); (home/".git").mkdir()
+            for name in ("compose.yaml","hub/server.py","worker/runner.py"):
+                path=home/name; path.parent.mkdir(parents=True,exist_ok=True); path.touch()
+            (home/"hub/__init__.py").write_bytes((ROOT/"hub/__init__.py").read_bytes())
+            bindir=pathlib.Path(d)/"bin";bindir.mkdir()
+            for name in ("docker","chown"):
+                path=bindir/name
+                path.write_text("#!/bin/sh\nexit 0\n");path.chmod(0o755)
+            env=dict(os.environ,PATH=str(bindir)+":"+os.environ["PATH"],INSTALL_DIR=str(home),
+                     HUB_BASE_URL="http://127.0.0.1:18888",ENABLE_CADDY="0")
+            env.pop("CODEBUDDY_VERSION",None)
+            def run(extra=None):
+                result=subprocess.run(["bash",str(ROOT/"install.sh"),"--setup"],cwd=home,
+                    env=dict(env,**(extra or {})),capture_output=True,text=True,timeout=15)
+                self.assertEqual(result.returncode,0,result.stderr)
+                return (home/".env").read_text()
+            initial=run()
+            self.assertIn("CODEBUDDY_VERSION=2.192.0",initial)
+            self.assertEqual((home/"data/outbox").stat().st_mode & 0o777,0o700)
+            (home/".env").write_text(initial.replace("CODEBUDDY_VERSION=2.192.0","CODEBUDDY_VERSION=latest"))
+            self.assertIn("CODEBUDDY_VERSION=2.192.0",run())
+            self.assertIn("CODEBUDDY_VERSION=latest",run({"CODEBUDDY_VERSION":"latest"}))
+            self.assertIn("CODEBUDDY_VERSION=2.191.8",run({"CODEBUDDY_VERSION":"2.191.8"}))
+            self.assertIn("CODEBUDDY_VERSION=2.191.8",run())
+
+
+class ImagePermissionsTests(unittest.TestCase):
+    def test_normalize_restricted_packaged_sources(self):
+        for filename,package in (("Dockerfile","hub"),("worker/Dockerfile","worker")):
+            dockerfile=(ROOT/filename).read_text()
+            command=f"chmod -R a=rX,u+w /app/{package}"
+            self.assertIn(command,dockerfile)
+            self.assertIn("RUN python" if package=="hub" else "RUN python3",dockerfile)
+            with tempfile.TemporaryDirectory() as d:
+                # Git clone under umask 077: root-only traversal and readability.
+                root=pathlib.Path(d)/package
+                root.mkdir(mode=0o700)
+                py=root/"__init__.py"
+                py.write_text("")
+                py.chmod(0o600)
+                subprocess.run(shlex.split(command.replace(f"/app/{package}",str(root))),check=True)
+                self.assertEqual(stat.S_IMODE(root.stat().st_mode),0o755)
+                self.assertEqual(stat.S_IMODE(py.stat().st_mode),0o644)
+                # Runtime users can traverse/read, but cannot modify root-owned code.
+                self.assertEqual(root.stat().st_mode & 0o055,0o055)
+                self.assertEqual(py.stat().st_mode & 0o044,0o044)
+                self.assertEqual(py.stat().st_mode & 0o022,0)
+
+
+class SetupModeTests(unittest.TestCase):
+    def test_ip_dashboard_no_public_mcp(self):
+        script=r"""
+import re
+from starlette.testclient import TestClient
+from hub.server import app,store
+from hub import VERSION
+lost=store.submit("old","offline")
+store.claim("offline")
+with store.db(True) as db:db.execute("UPDATE tasks SET lease_until=1")
+with TestClient(app,base_url="http://203.0.113.10:8765") as c:
+    assert store.get(lost["id"])["status"]=="interrupted"
+    assert c.get('/healthz').json()['mode']=='setup'
+    for path in ('/mcp','/mcp/','/register','/authorize','/token','/revoke','/oauth/approve','/.well-known/oauth-protected-resource/mcp','/.well-known/oauth-authorization-server','/projects'):
+        assert c.get(path,follow_redirects=False).status_code==404,path
+        assert c.post(path,follow_redirects=False).status_code==404,path
+    assert c.post('/worker/claim',json={'worker':'w'}).status_code==401
+    assert c.get('/',follow_redirects=False).status_code==303
+    r=c.post('/login',data={'password':'a'*24},follow_redirects=False)
+    assert r.status_code==303,r.text
+    assert 'secure' not in r.headers['set-cookie'].lower()
+    page=c.get('/').text
+    assert '临时 HTTP 测试模式' in page
+    assert 'value="project"' not in page and 'href="/projects"' not in page
+    token=re.search(r'name="csrf" value="([^"]+)"',page)[1]
+    assert c.post('/action',data={'csrf':token,'do':'project'}).status_code==400
+    assert c.post('/action',data={'csrf':token,'do':'submit','title':'x','instruction':'x','mode':'project'}).status_code==400
+    resp=c.post('/action',data={'csrf':token,'do':'submit','title':'test','instruction':'OK','mode':'text'},follow_redirects=False)
+    assert resp.status_code==303,resp.text
+    headers={'Authorization':'Bearer '+'b'*40}
+    task=c.post('/worker/claim',headers=headers,json={'worker':'w','worker_version':VERSION}).json()['task']
+    assert task['title']=='test'
+    done=c.post('/worker/finish',headers=headers,json={'worker':'w','id':task['id'],'lease':task['lease'],'status':'succeeded','summary':'OK'})
+    assert done.status_code==200,done.text
+    assert 'OK' in c.get(resp.headers['location']).text
+    assert 'bash install.sh --upgrade' in c.get('/connect').text
+    assert c.get('/',headers={'Host':'wrong.example'}).status_code==400
+"""
+        with tempfile.TemporaryDirectory() as d:
+            env=dict(os.environ,HUB_MODE="setup",HUB_BASE_URL="http://203.0.113.10:8765",ADMIN_PASSWORD="a"*24,WORKER_TOKEN="b"*40,HUB_DB=d+"/hub.sqlite3")
+            r=subprocess.run([sys.executable,"-c",script],cwd=ROOT,env=env,capture_output=True,text=True,timeout=25)
+            self.assertEqual(r.returncode,0,r.stderr+r.stdout)
+    def test_install_and_upgrade_with_stub_docker(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=pathlib.Path(d);home=root/"install";home.mkdir();(home/".git").mkdir()
+            for path in ("compose.yaml","hub/server.py","worker/runner.py"):
+                p=home/path;p.parent.mkdir(parents=True,exist_ok=True);p.touch()
+            (home/"hub/__init__.py").write_bytes((ROOT/"hub/__init__.py").read_bytes())
+            binary=root/"bin";binary.mkdir()
+            for name in ("docker","chown"):
+                p=binary/name;p.write_text("#!/bin/sh\nexit 0\n");p.chmod(0o755)
+            (binary/"docker").write_text("""#!/bin/sh
+echo "$*" >> docker.log
+if [ "$4" = worker ]; then echo local-worker; fi
+if [ "$4" = hub ]; then exit "${CHECK_EXIT:-0}"; fi
+""")
+            env=dict(os.environ,PATH=str(binary)+":"+os.environ["PATH"],INSTALL_DIR=str(home),HUB_BASE_URL="http://203.0.113.10:18888",ENABLE_CADDY="0")
+            env.pop("CODEBUDDY_VERSION",None)
+            def invoke(flag,url):
+                return subprocess.run(["bash",str(ROOT/"install.sh"),flag],cwd=home,env=dict(env,HUB_BASE_URL=url),capture_output=True,text=True,timeout=15)
+            def values():return dict(x.split("=",1) for x in (home/".env").read_text().splitlines() if "=" in x)
+            r=invoke("--setup","http://127.0.0.1:18888")
+            self.assertEqual(r.returncode,0,r.stderr)
+            self.assertEqual(values()["HUB_BIND"],"127.0.0.1")
+            from hub import VERSION
+            self.assertIn("hub.check "+VERSION+" 2.192.0 local-worker",(home/"docker.log").read_text())
+            self.assertIn(values()["ADMIN_PASSWORD"],r.stdout)
+            failure=subprocess.run(["bash",str(ROOT/"install.sh")],cwd=home,
+                                   env=dict(env,HUB_BASE_URL="",CHECK_EXIT="1"),capture_output=True,text=True,timeout=15)
+            self.assertNotEqual(failure.returncode,0)
+            self.assertNotIn(values()["ADMIN_PASSWORD"],failure.stdout+failure.stderr)
+            (home/".env").write_text((home/".env").read_text().replace("HUB_BIND=127.0.0.1","HUB_BIND=0.0.0.0"))
+            r=subprocess.run(["bash",str(ROOT/"install.sh")],cwd=home,env=dict(env,HUB_BASE_URL=""),capture_output=True,text=True,timeout=15)
+            self.assertEqual(r.returncode,0,r.stderr)
+            self.assertEqual(values()["HUB_BIND"],"127.0.0.1")
+            r=invoke("--setup","http://203.0.113.10:18888")
+            self.assertEqual(r.returncode,0,r.stderr+r.stdout)
+            old=values();self.assertEqual(old["HUB_BIND"],"0.0.0.0");self.assertEqual(old["HUB_PORT"],"18888");self.assertEqual(old["HUB_MODE"],"setup")
+            (home/"data/worker/session").write_text("login")
+            (home/"data/hub/db").write_text("tasks")
+            r=invoke("--https","https://hub.example.com")
+            self.assertEqual(r.returncode,0,r.stderr+r.stdout)
+            new=values()
+            self.assertEqual(new["HUB_BIND"],"127.0.0.1");self.assertEqual(new["HUB_MODE"],"https");self.assertEqual(new["HUB_PORT"],"18888")
+            self.assertEqual(new["WORKER_TOKEN"],old["WORKER_TOKEN"])
+            self.assertNotEqual(new["ADMIN_PASSWORD"],old["ADMIN_PASSWORD"])
+            self.assertEqual((home/"data/worker/session").read_text(),"login")
+            self.assertEqual((home/"data/hub/db").read_text(),"tasks")
+            self.assertNotEqual(invoke("--setup","http://203.0.113.10:18888").returncode,0)
+
+
+class ReleaseTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name)
+        self.s = Store(self.path / "hub.db")
+        self.box = Outbox(self.path / "outbox")
+
+    def test_worker_runs_with_only_the_packaged_files(self):
+        app = self.path / "app"
+        for line in (ROOT / "worker/Dockerfile").read_text().splitlines():
+            if not line.startswith("COPY "):
+                continue
+            *sources, target = shlex.split(line)[1:]
+            dest = app / target
+            dest.mkdir(parents=True, exist_ok=True)
+            for name in sources:
+                src = ROOT / name
+                if src.is_dir():
+                    shutil.copytree(src, dest, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
+                else:
+                    shutil.copy(src, dest / src.name)
+        self.assertIn("RUN python3 -m worker.selftest", (ROOT / "worker/Dockerfile").read_text())
+        result = subprocess.run([sys.executable, "-S", "-m", "worker.selftest"], cwd=app,
+                                env=dict(os.environ, PYTHONPATH="", PYTHONNOUSERSITE="1"),
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(VERSION + " offline task OK", result.stdout)
+
+    def test_cli_arguments_for_backup_and_restore(self):
+        for name in ("scripts/backup.sh", "docs/operations.md"):
+            lines = [line for line in (ROOT / name).read_text().splitlines() if "docker compose run " in line]
+            self.assertTrue(lines)
+            for line in lines:
+                self.assertNotIn("--no-build", line)
+                self.assertIn("--rm --no-deps --pull never --entrypoint python hub -m ", line)
+                if "hub.control_space" in line:
+                    self.assertIn("hub.control_space /data/hub.sqlite3 --rearm-offline --confirm-reviewed",line)
+                else:
+                    self.assertIn("hub.maintenance",line)
+
+    def test_readme_local_document_links_exist(self):
+        for name in ("README.md","docs/operations.md","docs/usage.md","docs/history.md"):
+            source=ROOT / name
+            for target in re.findall(r"\]\(([^)]+)\)",source.read_text()):
+                if "://" in target or target.startswith("#"):
+                    continue
+                with self.subTest(source=name,target=target):
+                    self.assertTrue((source.parent / target.split("#",1)[0]).is_file())
+
+    def test_check_requires_current_worker_release_and_cli(self):
+        self.s.observe_worker("other-0", "2.192.0", "ready", VERSION)
+        def inspect(version="2.192.0"):
+            return inspect_database(self.s.path, "local-0", version, timeout=0)
+        with self.assertRaisesRegex(RuntimeError, "未上报"):
+            inspect()
+        self.s.observe_worker("local-0", "2.192.0", "ready", "0.3.0")
+        with self.assertRaisesRegex(RuntimeError, "版本不一致"):
+            inspect()
+        self.s.observe_worker("local-0", "unavailable", "ready", VERSION)
+        with self.assertRaisesRegex(RuntimeError, "未报告"):
+            inspect()
+        self.s.observe_worker("local-0", "v2.192.0 (CodeBuddy)", "ready", VERSION)
+        self.assertEqual(inspect(), ("2.192.0", False))
+        with self.assertRaisesRegex(RuntimeError, "配置"):
+            inspect("2.192.1")
+        gate(self.s.path, "acquire", "a" * 32)
+        self.assertEqual(inspect("latest"), ("2.192.0", True))
+        with patch("hub.check.time.time", return_value=int(time.time()) + 130):
+            with self.assertRaisesRegex(RuntimeError, "未上报"):
+                inspect()
+
+    def test_check_refuses_uninitialized_db(self):
+        path = self.path / "missing.db"
+        with self.assertRaises(sqlite3.Error):
+            inspect_database(path, "worker-0", "latest", timeout=0)
+        self.assertFalse(path.exists())
+        with self.s.db(True) as db:
+            db.execute("DROP TABLE result_receipts")
+        with self.assertRaises(sqlite3.Error):
+            inspect_database(self.s.path, "worker-0", "latest", timeout=0)
+
+    def test_expired_catalog_unblocks_backup_even_if_worker_is_offline(self):
+        self.s.catalog_request()
+        job = self.s.catalog_claim("old", "", "")
+        with patch("hub.maintenance.time.time", return_value=job["expires"] + 1):
+            gate(self.s.path, "acquire", "d" * 32)
+        self.assertEqual(self.s.catalog_status()["refresh"]["status"], "failed")
+        self.assertTrue(self.s.status()["maintenance"])
+        with self.assertRaisesRegex(ValueError, "Stale"):
+            self.s.catalog_finish("old", job["id"], job["lease"], [{"id": "m"}], "")
+
+    def test_reaper_expires_catalog_only_after_deadline(self):
+        self.s.submit("waiting", "test")
+        self.s.catalog_request()
+        job = self.s.catalog_claim("old", "", "")
+        with patch("hub.store.now", return_value=job["expires"]):
+            self.s.reap()
+            self.assertIsNone(self.s.claim("another"))
+        with patch("hub.store.now", return_value=job["expires"] + 1):
+            self.s.reap()
+            self.assertEqual(self.s.catalog_status()["refresh"]["status"], "failed")
+            self.assertIsNotNone(self.s.claim("another"))
+
+    def make_job(self, **fields):
+        self.s.submit("one", "offline")
+        self.s.submit("two", "offline")
+        job = self.s.claim("w")
+        payload = {key:job[key] for key in ("id", "lease", "worker")}
+        path = self.box.save(dict(payload, status="succeeded", **fields))
+        return job, path
+
+    def api(self):
+        self.enterContext(patch.object(server, "store", self.s))
+        client = TestClient(server.app, base_url="http://localhost:8080")
+        self.addCleanup(client.close)
+        def request(action, body):
+            r = client.post("/worker/" + action, headers={**H, "Content-Type":"application/json"},
+                            content=json.dumps(body).encode())
+            if r.status_code != 200:
+                raise HTTPError(action, r.status_code, "private data", {}, None)
+            return r.json()
+        return request
+
+    def test_unencodable_filename_rejected_before_persistence(self):
+        with self.assertRaises(UnicodeEncodeError):
+            safe(os.fsdecode(b"bad-\xff.txt"))
+
+    def test_permanent_refusal_retains_original_and_next_job_can_run(self):
+        # Existing 0.3.0 record which the Hub will never accept.
+        job, path = self.make_job(artifacts={os.fsdecode(b"bad-\xff.txt"):"eA=="})
+        original = path.read_bytes()
+        api = self.api()
+        self.assertTrue(self.box.reconcile(api))
+        self.assertEqual(path.with_suffix(".unresolved").read_bytes(), original)
+        self.assertIn("HTTP 400", self.box.info())
+        self.assertNotIn("private data", self.box.info())
+        self.assertIn("待核对 1", self.box.info())
+        self.assertIn(f"{len(original):,} B", self.box.info())
+        self.assertTrue(self.box.reconcile(lambda *_: self.fail("retried quarantined file")))
+        with patch("hub.store.now", return_value=int(time.time()) + 100):
+            self.s.reap()
+            self.assertEqual(self.s.get(job["id"])["status"], "interrupted")
+            self.assertEqual(self.s.claim("w")["title"], "two")
+
+    def test_transient_finish_errors_stop_renewing_after_restart(self):
+        job, path = self.make_job()
+        original = path.read_bytes()
+        api = self.api()
+        calls = []
+        def transient(action, body):
+            calls.append(action)
+            if action == "finish":
+                raise HTTPError(action, 503, "private data", {}, None)
+            return api(action, body)
+        with self.assertRaises(HTTPError):
+            self.box.reconcile(transient)
+        self.assertEqual(original, path.read_bytes())
+        self.assertIn("HTTP 503", self.box.info())
+        self.assertNotIn("private data", self.box.info())
+        os.utime(path, (time.time()-70,)*2)
+        reopened = Outbox(self.box.root)
+        for _ in range(2):
+            with self.assertRaises(HTTPError):
+                reopened.reconcile(transient)
+        self.assertEqual(calls.count("heartbeat"), 1)
+        self.assertIn("最近重试", reopened.info())
+        with patch("hub.store.now", return_value=int(time.time()) + 100):
+            self.s.reap()
+            self.assertTrue(reopened.reconcile(transient))
+            self.assertEqual(self.s.get(job["id"])["status"], "interrupted")
+            self.assertEqual(self.s.claim("other")["title"], "two")
+        self.assertEqual(path.with_suffix(".unresolved").read_bytes(), original)
+
+    def test_isolate_bad_json_without_stopping_valid_delivery(self):
+        job, path = self.make_job()
+        corrupt = path.with_name("0" * 32 + ".pending")
+        corrupt.write_bytes(b'{"id":')
+        self.assertTrue(self.box.reconcile(self.api()))
+        self.assertEqual(corrupt.with_suffix(".unresolved").read_bytes(), b'{"id":')
+        self.assertEqual(self.s.get(job["id"])["status"], "succeeded")
+
+    def test_bad_receipt_and_oversize_upload_are_isolated_only_on_permanent_refusal(self):
+        for index, (action, code) in enumerate((("receipt", 400), ("finish", 413), ("finish", 422))):
+            with self.subTest(action=action, code=code):
+                path = self.box.save(dict(id=str(index)*32, lease="L", worker="W", status="failed"))
+                def refused(endpoint, payload):
+                    if endpoint == action:
+                        raise HTTPError(endpoint, code, "private error", {}, None)
+                    return {"state":"pending"}
+                self.assertTrue(self.box.reconcile(refused))
+                self.assertTrue(path.with_suffix(".unresolved").exists())
+                self.assertNotIn("private error", self.box.info())
+
+    def test_conflict_during_finish_rechecks_receipt(self):
+        job, path = self.make_job()
+        api = self.api()
+        def race(action, body):
+            result = api(action, body)
+            if action == "finish":
+                raise HTTPError(action, 409, "conflict", {}, None)
+            return result
+        with self.assertRaises(HTTPError):
+            self.box.reconcile(race)
+        self.assertTrue(path.exists())
+        self.assertTrue(self.box.reconcile(api))
+        self.assertFalse(path.exists())
+        self.assertEqual(self.s.get(job["id"])["status"], "succeeded")
+
+    def test_claim_chunking_and_http_integrity(self):
+        data = bytes(range(256)) * 4096
+        self.s.submit("项目 🧰", "中文", files={"数据.bin":data})
+        # The shared FastMCP lifespan is exercised once by the OAuth suite.
+        # This private HTTP route only needs the ASGI request, not a second lifespan.
+        self.enterContext(patch.object(server, "store", self.s))
+        client = TestClient(server.app, base_url="http://localhost:8080")
+        self.addCleanup(client.close)
+        response = client.post("/worker/claim", headers=H, json={"worker":"test","worker_version":VERSION})
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn("content-length", response.headers)
+        obj = response.json()["task"]
+        self.assertEqual(obj["title"], "项目 🧰")
+        self.assertEqual(base64.b64decode(obj["files"][0]["base64"]), data)
+        obj["project"] = {"archive":base64.b64encode(data).decode(), "rules":"中文 🧰"}
+        async def chunks():
+            return [part async for part in server.claim_json(obj)]
+        parts = asyncio.run(chunks())
+        self.assertGreater(len(parts), 20)
+        self.assertLessEqual(max(map(len, parts)), 128 * 1024)
+        self.assertEqual(json.loads(b"".join(parts)), {"task":obj})
+
+
+if __name__ == "__main__":
+    unittest.main()

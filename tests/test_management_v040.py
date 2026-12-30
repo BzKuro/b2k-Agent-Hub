@@ -74,7 +74,16 @@ class ManagementTests(unittest.TestCase):
         same=self.m.call(self.token,"skills.install",p,"install-1",0)
         self.assertEqual(same["operation_id"],r["operation_id"])
         with self.assertRaises(ValueError):self.m.call(self.token,"skills.install",{**p,"expected_generation":"f"*64},"install-1",self.rev())
-        q=self.m.call(self.token,"skills.verify",{}, "verify-1",self.rev());self.step()
+        q=self.m.call(self.token,"skills.verify",{}, "verify-1",self.rev())
+        api=self.c.api
+        def verify_api(action,body):
+            reply=api(action,body)
+            if action=="admin/finish":
+                with self.s.db() as c:
+                    self.assertEqual(admission(c)["worker_quiescent"],"{}")
+                    self.assertEqual(c.execute("SELECT quiescent FROM mgmt_worker WHERE id=1").fetchone()[0],0)
+            return reply
+        self.c.api=verify_api;self.step();self.c.api=api
         result=self.status(q["operation_id"])["result"]
         self.assertEqual(result["invocation_evidence"],"not_tested")
         self.assertTrue(all(x["invocation_observed"]=="unknown" for x in result["skills"]))
@@ -214,7 +223,9 @@ class ManagementTests(unittest.TestCase):
         from unittest.mock import patch
         ctl=self.s.control
         self.assertTrue(ctl.valid())
-        self.assertGreaterEqual(ctl.reserve.stat().st_blocks*512,32*1024*1024)
+        self.assertGreaterEqual(ctl.reserve.stat().st_blocks*512,16*1024*1024)
+        self.assertGreaterEqual(ctl.receipt_reserve.stat().st_blocks*512,16*1024*1024)
+        self.assertEqual(ctl.status()["reserved_inodes"],64)
         with patch.object(ctl,"available",return_value=(1024,16)):
             with self.assertRaises(ValueError):self.s.submit("no_space","synthetic")
             self.s.configure(paused=True)
@@ -225,6 +236,161 @@ class ManagementTests(unittest.TestCase):
         self.assertFalse(restarted.control.valid())
         with self.assertRaises(ValueError):restarted.submit("still_stopped","synthetic")
 
+    def test_low_space_four_large_results_cannot_consume_control_reserve(self):
+        from unittest.mock import patch
+        from hub.control_space import DeferredDelivery
+        self.s.configure(concurrency=4)
+        jobs=[self.s.submit("fixture","synthetic") for _ in range(4)]
+        tasks=[self.s.claim("fixture-"+str(i)) for i in range(4)]
+        self.assertTrue(all(tasks))
+        ctl=self.s.control
+        large={"a.bin":b"a"*(8*1024*1024),"b.bin":b"b"*(8*1024*1024)}
+        with patch.object(ctl,"available",return_value=(1024,0)):
+            for i,t in enumerate(tasks):
+                with self.assertRaises(DeferredDelivery):
+                    self.s.finish(t["id"],t["lease"],"fixture-"+str(i),"succeeded",artifacts=large)
+            self.assertTrue(ctl.valid())
+            self.s.configure(paused=True)
+            self.m.owner_enable(self.owner,self.csrf,False,owner_nonce(self.csrf,"enable:0"))
+        self.assertTrue(self.s.settings()["paused"])
+        self.assertFalse(ctl.group_valid("stoploss"))
+        self.assertTrue(ctl.group_valid("admin_reconcile"))
+        with self.s.db() as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM files WHERE kind='output'").fetchone()[0],0)
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM tasks WHERE status='running'").fetchone()[0],4)
+            self.assertEqual(meta(c)["enabled"],0)
+            from hub.admin_auth import resolve_actor
+            self.assertEqual(resolve_actor(c,self.token)["kind"],"jobs")
+    def test_ordinary_and_admin_reserve_separate_receipt_commit(self):
+        from unittest.mock import patch
+        from hub.control_space import DeferredDelivery
+        r,_=self.install()
+        # Keep H/F normal, force pressure only at exact management receipt.
+        real=self.c.api
+        ctl=self.s.control
+        def api(action,b):
+            if action=="admin/finish":
+                with patch.object(ctl,"available",return_value=(1024,0)):
+                    ans=real(action,b)
+                    self.assertTrue(ctl.group_valid("stoploss"))
+                    with self.s.db() as c:
+                        self.assertEqual(admission(c)["worker_quiescent"],"{}")
+                        self.assertEqual(c.execute("SELECT quiescent FROM mgmt_worker WHERE id=1").fetchone()[0],0)
+                    return ans
+            return real(action,b)
+        self.c.api=api
+        self.step()
+        self.assertEqual(self.status(r["operation_id"])["state"],"succeeded")
+        self.assertFalse(ctl.group_valid("admin_reconcile"))
+        self.assertTrue(ctl.group_valid("stoploss"))
+        with patch.object(ctl,"available",return_value=(1024,0)):self.s.configure(paused=True)
+        self.assertTrue(self.s.settings()["paused"])
+    def test_legacy_catalog_refresh_owner_even_management_disabled(self):
+        self.m.owner_enable(self.owner,self.csrf,False,owner_nonce(self.csrf,"enable:0"))
+        self.s.configure(paused=True)
+        before=self.rev()
+        with self.assertRaises(ValueError):self.m.owner_catalog_refresh("bad",self.csrf)
+        self.m.owner_catalog_refresh(self.owner,self.csrf)
+        self.assertGreater(self.rev(),before)
+        j=self.s.catalog_claim("fixture","","")
+        self.assertIsNotNone(j)
+        self.assertIsNone(self.s.claim("fixture"))
+        self.s.catalog_finish("fixture",j["id"],j["lease"],[{"id":"fixture-flash","credits":"x0.00"}],"")
+        self.assertEqual(self.s.catalog_status()["models"][0]["id"],"fixture-flash")
+    def test_old_health_evidence_cannot_clear_new_fence(self):
+        from hub.management import health_stop
+        self.step()
+        with self.s.db() as c:old=admission(c)["epoch"]
+        with self.s.db(True) as c:health_stop(c,"fixture")
+        with self.assertRaisesRegex(ValueError,"Health recovery"):
+            self.m.owner_catalog_refresh(self.owner,self.csrf)
+        # Attempt to reuse a previously observed epoch, even same second.
+        self.m.worker_observe({**self.c.identity(),"protocol":1,"release":__import__("hub").VERSION,"cli_version":P.CLI_PIN,"image_id":IMAGE_W,
+            "epoch":old,"quiescent":True,"ordinary_outbox_empty":True,"management_unresolved":False,"inventory":self.manager.snapshot()})
+        prop=self.m.owner_request(self.owner,self.csrf,"queue.clear_health",{},"old-proof")
+        pre=self.m.owner_preview(self.owner,prop["proposal_id"])
+        with self.assertRaises(ValueError):self.m.owner_approve(self.owner,self.csrf,prop["proposal_id"],pre["expires"],pre["effect_digest"],pre["signature"])
+        self.step()
+        pre=self.m.owner_preview(self.owner,prop["proposal_id"])
+        result=self.m.owner_approve(self.owner,self.csrf,prop["proposal_id"],pre["expires"],pre["effect_digest"],pre["signature"])
+        self.assertEqual(result["state"],"succeeded")
+    def test_migrated_queued_price_baseline_and_single_launch_permit(self):
+        self.s.catalog_request();j=self.s.catalog_claim("fixture","","")
+        self.s.catalog_finish("fixture",j["id"],j["lease"],[{"id":"fixture-flash","credits":"x0.00"}],"")
+        self.s.configure(model="fixture-flash",enabled_models=["fixture-flash"],model_policy=True)
+        job=self.s.submit("old","synthetic")
+        with self.s.db(True) as c:c.execute("DELETE FROM task_policy_snapshots WHERE task_id=?",(job["id"],))
+        self.s=Store(self.s.path)
+        with self.s.db() as c:self.assertEqual(c.execute("SELECT source FROM task_policy_snapshots WHERE task_id=?",(job["id"],)).fetchone()[0],"migration_baseline")
+        task=self.s.claim("fixture")
+        first=self.s.authorize_launch(task["id"],task["lease"],"fixture")
+        self.assertTrue(first["allowed"]);self.assertRegex(first["permit_id"],P.ID)
+        self.assertFalse(self.s.authorize_launch(task["id"],task["lease"],"fixture")["allowed"])
+        self.s.configure(paused=True)
+        self.assertFalse(self.s.authorize_launch(task["id"],task["lease"],"fixture")["allowed"])
+        self.s.finish(task["id"],task["lease"],"fixture","failed",error="synthetic")
+        self.s.configure(paused=False)
+        t=self.s.claim("fixture")
+        new=self.s.submit("new","synthetic");t=self.s.claim("fixture")
+        self.s.configure(paused=True)
+        self.assertFalse(self.s.authorize_launch(t["id"],t["lease"],"fixture")["allowed"])
+        with self.s.db() as c:self.assertEqual(c.execute("SELECT COUNT(*) FROM task_launch_permits").fetchone()[0],1)
+    def test_concurrent_launch_authorizations_single_winner_and_expiry_no_popen(self):
+        from unittest.mock import patch
+        job=self.s.submit("fixture","synthetic");task=self.s.claim("fixture")
+        b=Barrier(4)
+        def launch():
+            b.wait();return self.s.authorize_launch(job["id"],task["lease"],"fixture")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            outcomes=list(pool.map(lambda _:launch(),range(4)))
+        self.assertEqual(sum(bool(x["allowed"]) for x in outcomes),1)
+        from worker import runner
+        class Stub:
+            def command(self,task,prompt):return [sys.executable,"-c","pass"]
+        @contextlib.contextmanager
+        def late_guard():
+            # Model CLI must not launch if local guard delayed the Popen
+            # until after the durable short permission window.
+            clock.side_effect=None;clock.return_value=1000
+            yield ""
+        with tempfile.TemporaryDirectory() as d,patch.object(runner,"ROOT",pathlib.Path(d)),patch.object(runner.time,"monotonic",return_value=1) as clock,patch.object(runner.subprocess,"Popen") as proc:
+            result=runner.run_task({"mode":"text","instruction":"fixture","timeout":5},lambda:False,Stub(),
+                launch_guard=late_guard,authorize_launch=lambda:{"allowed":True,"permit_id":"a"*32,"expires_at":int(time.time())+3})
+            proc.assert_not_called();self.assertIn("expired",result["error"])
+    def test_unresolved_receipt_retries_do_not_grow_audit_or_release_reserve(self):
+        r,_=self.install()
+        self.c.loop_once()
+        self.m.worker_observe({**self.c.identity(),"protocol":1,"release":__import__("hub").VERSION,"cli_version":P.CLI_PIN,"image_id":IMAGE_W,
+            "epoch":self.c.epoch,"quiescent":True,"ordinary_outbox_empty":True,"management_unresolved":False,"inventory":self.manager.snapshot()})
+        claim=self.m.worker_claim({**self.c.identity(),"epoch":self.c.epoch})["operation"]
+        body=self.c.body(claim)
+        intent=self.manager.prepare(claim["operation"],claim["payload"],claim["op_id"],claim["fingerprint"])
+        permit=self.m.worker_begin({**body,"before":intent["before"],"after":intent["after"]})["permit"]
+        # A synthetic uncertain report, no actual effect. Preserve first
+        # unknown evidence and don't append audit records on retries.
+        receipt={k:permit[k] for k in ("op_id","permit_id","fingerprint","instance_id","boot_id","before","after")}
+        receipt.update(outcome="needs_recovery",journal_commitment="a"*64,result={"code":"synthetic_unknown"},observed=None,applied=False)
+        self.assertEqual(self.m.worker_finish({**body,"receipt":receipt})["state"],"needs_recovery")
+        with self.s.db() as c:before=c.execute("SELECT COUNT(*) FROM mgmt_audit").fetchone()[0]
+        from unittest.mock import patch
+        with patch.object(self.s.control,"available",return_value=(1024,0)):
+            for commitment in ("a","b","c"):
+                self.assertEqual(self.m.worker_finish({**body,"receipt":{**receipt,"journal_commitment":commitment*64}})["state"],"needs_recovery")
+        with self.s.db() as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM mgmt_audit").fetchone()[0],before)
+            self.assertEqual(json.loads(c.execute("SELECT result FROM mgmt_ops WHERE op_id=?",(claim["op_id"],)).fetchone()[0])["commitment"],"a"*64)
+        self.assertTrue(self.s.control.valid())
+    def test_management_page_and_logical_budget(self):
+        from hub.management import management_usage,ensure_management_budget
+        from unittest.mock import patch
+        with self.s.db() as c:
+            usage=management_usage(c)
+            self.assertGreater(usage["page_bytes"],0)
+            self.assertGreater(usage["logical_bytes"],0)
+        with patch("hub.management.management_usage",return_value={"logical_bytes":16*1024*1024,"page_bytes":0}):
+            with self.assertRaises(ValueError):self.m.call(self.token,"settings.update",{"timeout":100},"no-budget",self.rev())
+            self.assertTrue(self.m.call(self.token,"queue.pause",{},"control-budget")["result"])
+            self.assertTrue(self.s.settings()["paused"])
     def test_disabled_management_token_jobs_survive_and_no_auto_regrant(self):
         self.m.owner_enable(self.owner,self.csrf,False,owner_nonce(self.csrf,"enable:0"))
         with self.assertRaises(ValueError):self.m.call(self.token,"status",{})

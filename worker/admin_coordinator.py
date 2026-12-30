@@ -165,19 +165,22 @@ class Coordinator:
     def loop_once(self):
         snapshot=self.manager.snapshot();claims=self.delivery.items()
         unresolved=bool(snapshot.get("unresolved_count") or claims)
-        local_quiet=self.gate.quiet() and uid_quiet() and not self.halt_reason()
+        # The sterile ACP probe has a distinct UID; a detached leftover
+        # must remain a protective drain, not overlap an ordinary CLI.
+        probe_quiet=uid_quiet(65534)
+        local_quiet=self.gate.quiet() and uid_quiet() and probe_quiet and not self.halt_reason()
         reply=self.api("admin/observe",{**self.identity(),"protocol":P.PROTOCOL,"release":VERSION,
             "cli_version":self.cli_version,"image_id":self.image_id,"epoch":self.epoch,
             "quiescent":local_quiet,"ordinary_outbox_empty":self.outbox_empty(),
             "management_unresolved":unresolved,"inventory":snapshot})
         next_epoch=P.pattern(reply["epoch"],P.ID,"gate epoch")
         self.compatible=reply.get("compatible") is True
-        self.gate.set(reply.get("drain") is True or unresolved or bool(self.halt_reason()))
+        self.gate.set(reply.get("drain") is True or unresolved or not probe_quiet or bool(self.halt_reason()))
         if next_epoch!=self.epoch:
             self.epoch=next_epoch
             return
         if not self.gate.quiet():return
-        if not uid_quiet() or self.halt_reason():return
+        if not uid_quiet() or not uid_quiet(65534) or self.halt_reason():return
         # No ordinary slot holds reserve or HTTP here. Reconcile existing
         # normal outbox outside the local gate lock; never run a normal model.
         if not self.outbox_empty():

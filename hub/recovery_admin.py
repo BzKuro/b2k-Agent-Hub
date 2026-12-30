@@ -25,6 +25,9 @@ TOKEN = re.compile(r'[0-9a-f]{32}')
 VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+')
 IMAGE = re.compile(r'sha256:[0-9a-f]{64}')
 MAX_MANIFEST = 32 * 1024 * 1024
+RECOVERY_PROOF = '.recovery-managed-proof.json'
+RECOVERY_BINDING_KEY = 'restore_recovery_proof'
+_NO_EXPECTED = object()
 
 
 def _sha(f):
@@ -207,7 +210,108 @@ def _cold_managed(root, legacy=False):
     return validate_cold_snapshot(managed.resolve())
 
 
-def sealed_state(root, *, legacy=False):
+def _managed_binding(conn, root, legacy=False, expected=_NO_EXPECTED):
+    """Cold Hub and Worker evidence must refer to the same history.
+
+    A valid archive of each half is not sufficient if they came from different
+    cutoffs. Only confirmed terminal receipts and their exact local journal
+    commitments may cross this boundary. No credentials or result text is read
+    from the Worker. Historical identities are retained as lineage.
+    """
+    proof=_cold_managed(root,legacy=legacy)
+    if expected is not _NO_EXPECTED and proof!=expected:
+        raise ValueError('Recovered cold Worker volume differs from verified recovery proof')
+    if legacy:return proof
+    return _bind_managed_db(conn,proof,expected)
+
+
+def _bind_managed_db(conn,proof,expected=_NO_EXPECTED):
+    from .admin_protocol import WORKER_OPS, HUB_OPS, TERMINAL, canonical
+    conn.row_factory=sqlite3.Row
+    w=conn.execute("SELECT instance_id,inventory FROM mgmt_worker WHERE id=1").fetchone()
+    operations=conn.execute("SELECT * FROM mgmt_ops").fetchall()
+    if any(r['operation'] not in WORKER_OPS and r['operation'] not in HUB_OPS and r['operation']!='owner.config' for r in operations):
+        raise ValueError('Unknown management operation in cold database')
+    tracked={r['op_id']:r for r in operations if r['operation'] in WORKER_OPS}
+    receipts={r['op_id']:r for r in conn.execute("SELECT * FROM mgmt_receipts")}
+    if proof is None:
+        # Absence is allowed only for provably never-initialized management.
+        history=conn.execute("SELECT 1 FROM mgmt_audit WHERE effect IN ('management.enable','management.disable','worker.new_boot') LIMIT 1").fetchone()
+        if (w or tracked or receipts or history or conn.execute("SELECT 1 FROM mgmt_worker_boots LIMIT 1").fetchone()
+                or conn.execute("SELECT enabled FROM mgmt_meta WHERE id=1").fetchone()[0]):
+            raise ValueError('Initialized management state has no verified cold Worker volume')
+        return None
+    if not w:
+        # A historical restore deliberately clears registration. The newly
+        # rotated volume can be matched to its private recovery proof until
+        # the first new Worker registration; ordinary sealed DBs cannot use
+        # this exception.
+        if expected is _NO_EXPECTED:raise ValueError('Cold Worker instance has no Hub registration')
+    else:
+        if proof.get('instance_id')!=w['instance_id']:
+            raise ValueError('Cold Worker instance does not match Hub registration')
+        inv=json.loads(w['inventory'])
+        if _active_anchor(proof)!=_active_anchor({**inv,'instance_id':w['instance_id']}):
+            raise ValueError('Cold Worker inventory or terminal journal does not match Hub registration')
+    lineage=[proof['instance_id'],*proof['previous_instances']]
+    local={row['op_id']:row for row in proof['journal']}
+    if (len(local)!=len(proof['journal']) or len(local)!=proof['journal_count'] or
+            proof['journal_digest']!=hashlib.sha256(canonical(proof['journal'])).hexdigest()):
+        raise ValueError('Invalid cold Worker terminal journal summary')
+
+    # Every Hub-confirmed receipt needs the exact corresponding terminal
+    # Worker evidence (including the immutable op identity and old boot).
+    for op_id,rr in receipts.items():
+        op=tracked.get(op_id);record=local.get(op_id)
+        if not op or not record or record['instance_id'] not in lineage:
+            raise ValueError('Hub-confirmed receipt has no matching cold Worker journal')
+        if (rr['permit_id']!=record['permit_id'] or rr['fingerprint']!=record['fingerprint'] or
+                rr['commitment']!=record['journal_commitment'] or rr['receipt_digest']!=record['receipt_digest'] or
+                rr['outcome']!=record['outcome'] or op['state']!=rr['outcome'] or
+                op['actor_key']!=rr['actor_key'] or op['request_id']!=rr['request_id']):
+            raise ValueError('Hub-confirmed receipt differs from cold Worker journal')
+
+    # Reverse binding prevents a valid but foreign or newer local journal
+    # from being silently archived alongside an older legitimate Hub DB.
+    for op_id,record in local.items():
+        op=tracked.get(op_id)
+        if (not op or op['state'] not in TERMINAL or record['instance_id'] not in lineage or
+                any(op[key]!=record[key] for key in ('instance_id','boot_id','fingerprint','operation'))):
+            raise ValueError('Cold Worker journal does not match terminal Hub operation')
+        for key,field in (('before_ref','before'),('after_ref','after')):
+            if ((op['permit_id'] or record['permit_id']) and not op[key] or
+                    op[key] and json.loads(op[key])!=record[field]):
+                raise ValueError('Cold Worker journal reference differs from Hub operation')
+        if record['permit_id']:
+            if (op_id not in receipts or op['permit_id']!=record['permit_id'] or
+                    op['restore_epoch']!=record['restore_epoch']):
+                raise ValueError('Cold Worker permit has no confirmed matching Hub receipt')
+        else:
+            # Local prepare was not followed by a persisted permit. Hub may
+            # have emitted a permit whose reply was lost, but only its exact
+            # verified no-effect commitment permits that special closure.
+            result=json.loads(op['result'])
+            if (op_id in receipts or record['outcome']!='failed_no_effect' or record['applied'] or
+                    op['state'] not in ('failed_no_effect','expired_unapplied','cancelled_unapplied')):
+                raise ValueError('Invalid no-permit terminal journal')
+            marker=result.get('journal_commitment')
+            if marker and marker!=record['journal_commitment']:
+                raise ValueError('Hub no-effect commitment differs from cold journal')
+            if op['permit_id'] and (op['state']!='failed_no_effect' or not marker or result.get('code')!='worker_proved_no_permit_applied'):
+                raise ValueError('Hub permit without exact durable no-effect evidence')
+
+    # Claimed but never executed work can be terminal without a Worker
+    # journal. A confirmed/applied or permitted effect cannot.
+    for op_id,op in tracked.items():
+        result=json.loads(op['result'])
+        if op['state'] in ('committed_confirmed','rolled_back_confirmed') and op_id not in receipts:
+            raise ValueError('Confirmed Worker operation lacks Hub receipt')
+        if (op['permit_id'] or result.get('journal_commitment')) and op_id not in local:
+            raise ValueError('Hub terminal operation lacks required cold journal')
+    return proof
+
+
+def _sealed_snapshot(root, *, legacy=False):
     root=Path(root)
     path=_require_source(root)
     _empty_outbox(root)
@@ -215,6 +319,8 @@ def sealed_state(root, *, legacy=False):
         raise ValueError('Unexpected backup admission schema')
     con=_connect(path, True)
     try:
+        # Consistent DB view while verifying the physically stopped Worker.
+        con.execute('BEGIN')
         _assert_drained(con,legacy=legacy)
         if legacy:
             row=con.execute("SELECT value FROM settings WHERE key='backup_lock'").fetchone()
@@ -223,9 +329,13 @@ def sealed_state(root, *, legacy=False):
             mode,epoch=con.execute("SELECT mode,epoch FROM mgmt_admission WHERE id=1").fetchone()
             if mode!='sealed':raise ValueError('Database is not sealed')
         if not TOKEN.fullmatch(epoch):raise ValueError('Missing durable freeze epoch')
-        _cold_managed(root,legacy=legacy)
-        return epoch
+        proof=_managed_binding(con,root,legacy=legacy)
+        return epoch,proof
     finally:con.close()
+
+
+def sealed_state(root, *, legacy=False):
+    return _sealed_snapshot(root,legacy=legacy)[0]
 
 
 def prepare_legacy(root, token):
@@ -262,9 +372,21 @@ def prepare_upgrade(root, path, images=None):
     payload=verify_source(root,path)
     if images is not None and payload.get('images')!=images:
         raise ValueError('Actual stopped service image identities differ from final snapshot')
-    if payload['legacy']:
-        return payload  # legacy backup_lock carries forward at schema init
     path=Path(root)/'data/hub/hub.sqlite3'
+    if payload['legacy']:
+        # Write a reviewed legacy in-place binding to the existing settings
+        # table, while physically stopped. This is not historical restore;
+        # legitimate old jobs OAuth remains intact, even if an earlier old
+        # version restore had left a consumed historical proof file.
+        before=path.stat();con=_connect(path)
+        try:
+            with con:
+                con.execute('BEGIN IMMEDIATE');_assert_drained(con,legacy=True)
+                row=con.execute("SELECT value FROM settings WHERE key='backup_lock'").fetchone()
+                if not row or json.loads(row[0])!=payload['epoch']:raise ValueError('Legacy sealed epoch changed')
+                _save_binding(con,{'kind':'inplace_legacy','epoch':payload['epoch'],'restore_epoch':''})
+        finally:con.close();_preserve_db_ownership(path,before)
+        return payload
     before=path.stat()
     con=_connect(path)
     try:
@@ -273,13 +395,143 @@ def prepare_upgrade(root, path, images=None):
             _assert_drained(con)
             row=con.execute("SELECT mode,epoch FROM mgmt_admission WHERE id=1").fetchone()
             if row!=('sealed',payload['epoch']):raise ValueError('Sealed epoch changed')
-            con.execute("UPDATE mgmt_admission SET mode='recovery',epoch=?,worker_quiescent='{}' WHERE id=1",(secrets.token_hex(16),))
+            con.row_factory=sqlite3.Row
+            from .admin_auth import downgrade_management
+            # In-place upgrade keeps legitimate jobs authority. Management
+            # and all unexchanged management consent are permanently revoked,
+            # even if the candidate resolves to the same image IDs.
+            downgrade_management(con)
+            next_epoch=secrets.token_hex(16)
+            con.execute("UPDATE mgmt_admission SET mode='recovery',epoch=?,worker_quiescent='{}' WHERE id=1",(next_epoch,))
             con.execute("UPDATE mgmt_meta SET enabled=0,revision=revision+1 WHERE id=1")
+            restore_epoch=con.execute('SELECT restore_epoch FROM mgmt_meta WHERE id=1').fetchone()[0]
+            _save_binding(con,{'kind':'inplace','epoch':next_epoch,'restore_epoch':restore_epoch,'inventory':_active_anchor(payload.get('managed'))})
             from .management import audit
             audit(con,"local","maintenance.migrate",payload['epoch'],"recovery")
     finally:
         con.close();_preserve_db_ownership(path,before)
     return payload
+
+
+def _active_anchor(proof):
+    if proof is None:return None
+    from .admin_protocol import snapshot_ref, PACKAGE_DIGESTS, MAX_RECEIPTS, canonical
+    ref=snapshot_ref({k:proof[k] for k in ('generation','digest')})
+    identity=proof.get('instance_id');skills=proof.get('skills')
+    if not TOKEN.fullmatch(identity or '') or not isinstance(skills,list) or len(skills)!=len(PACKAGE_DIGESTS):
+        raise ValueError('Invalid sealed Worker active anchor')
+    result=[]
+    for row in skills:
+        if (not isinstance(row,dict) or set(row)!={'skill_id','package_digest','installed','enabled'} or
+                row['skill_id'] not in PACKAGE_DIGESTS or row['package_digest']!=PACKAGE_DIGESTS[row['skill_id']] or
+                type(row['installed']) is not bool or type(row['enabled']) is not bool or row['enabled'] and not row['installed']):
+            raise ValueError('Invalid sealed Worker Skill anchor')
+        result.append(row)
+    if {row['skill_id'] for row in result}!=set(PACKAGE_DIGESTS):raise ValueError('Invalid sealed Worker Skill inventory')
+    count=proof.get('journal_count');digest=proof.get('journal_digest')
+    if (type(count) is not int or not 0<=count<=MAX_RECEIPTS or not isinstance(digest,str) or
+            not re.fullmatch(r'[0-9a-f]{64}',digest) or count==0 and digest!=hashlib.sha256(canonical([])).hexdigest()):
+        raise ValueError('Invalid sealed Worker terminal journal anchor')
+    return {**ref,'instance_id':identity,'skills':sorted(result,key=lambda row:row['skill_id']),
+            'journal_count':count,'journal_digest':digest}
+
+
+def _save_binding(conn,binding):
+    conn.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                 (RECOVERY_BINDING_KEY,json.dumps(binding,sort_keys=True)))
+
+
+def _load_binding(conn):
+    row=conn.execute("SELECT value FROM settings WHERE key=?",(RECOVERY_BINDING_KEY,)).fetchone()
+    if not row:return None
+    value=json.loads(row[0])
+    if not isinstance(value,dict):raise ValueError('Invalid durable recovery binding')
+    if value.get('kind')=='historical':
+        if (set(value)!={'kind','sha256','epoch','restore_epoch','legacy'} or type(value['legacy']) is not bool or
+                not re.fullmatch(r'[0-9a-f]{64}',value.get('sha256','')) or not TOKEN.fullmatch(value.get('epoch','')) or
+                (value['restore_epoch']!='' if value['legacy'] else not TOKEN.fullmatch(value.get('restore_epoch','')))):
+            raise ValueError('Invalid durable historical recovery binding')
+    elif value.get('kind') in ('inplace','inplace_legacy'):
+        keys={'kind','epoch','restore_epoch'}|({'inventory'} if value['kind']=='inplace' else set())
+        if (set(value)!=keys or not TOKEN.fullmatch(value.get('epoch','')) or
+                (value['restore_epoch']!='' if value['kind']=='inplace_legacy' else not TOKEN.fullmatch(value.get('restore_epoch','')))):
+            raise ValueError('Invalid durable in-place recovery binding')
+        if value['kind']=='inplace' and value['inventory']!=_active_anchor(value['inventory']):
+            raise ValueError('Invalid durable in-place Worker inventory binding')
+    else:raise ValueError('Unknown durable recovery binding')
+    return value
+
+
+def _recovery_epoch(conn,legacy):
+    if legacy:
+        lock=conn.execute("SELECT value FROM settings WHERE key='backup_lock'").fetchone()
+        epoch=json.loads(lock[0]) if lock else ''
+        if not TOKEN.fullmatch(epoch):raise ValueError('Legacy restore has no gate')
+        return epoch,''
+    row=conn.execute("SELECT mode,epoch FROM mgmt_admission WHERE id=1").fetchone()
+    meta=conn.execute("SELECT restore_epoch FROM mgmt_meta WHERE id=1").fetchone()
+    if (not row or row[0]!='recovery' or not TOKEN.fullmatch(row[1]) or not meta or not TOKEN.fullmatch(meta[0])):
+        raise ValueError('Restored database lacks recovery gate')
+    return row[1],meta[0]
+
+
+def _write_recovery_proof(root,legacy,old_proof):
+    path=Path(root)/'data/hub/hub.sqlite3';new=_cold_managed(root,legacy=legacy)
+    if old_proof is None:
+        if new is not None:raise ValueError('Restore created unexpected managed state')
+    else:
+        if (new is None or new['instance_id'] in [old_proof['instance_id'],*old_proof['previous_instances']] or
+                new['previous_instances']!=[*old_proof['previous_instances'],old_proof['instance_id']] or
+                {k:v for k,v in new.items() if k not in ('instance_id','previous_instances')}!=
+                {k:v for k,v in old_proof.items() if k not in ('instance_id','previous_instances')}):
+            raise ValueError('Restored Worker identity rotation changed historical evidence')
+    c=_connect(path,True)
+    try:
+        c.execute('BEGIN')
+        epoch,restore_epoch=_recovery_epoch(c,legacy)
+        _managed_binding(c,root,legacy,expected=new)
+    finally:c.close()
+    payload={'format':1,'legacy':legacy,'epoch':epoch,'restore_epoch':restore_epoch,'managed':new}
+    raw=json.dumps(payload,ensure_ascii=True,sort_keys=True,separators=(',',':')).encode()
+    if len(raw)>MAX_MANIFEST:raise ValueError('Recovery proof exceeds bound')
+    target=path.parent/RECOVERY_PROOF;dbstat=path.stat()
+    fd,tmp=tempfile.mkstemp(prefix='.recovery-proof-',dir=path.parent)
+    try:
+        with os.fdopen(fd,'wb') as f:f.write(raw);f.flush();os.fsync(f.fileno())
+        os.chmod(tmp,0o600)
+        if (dbstat.st_uid,dbstat.st_gid)!=(os.geteuid(),os.getegid()):os.chown(tmp,dbstat.st_uid,dbstat.st_gid)
+        with open(tmp,'rb') as f:os.fsync(f.fileno())
+        os.replace(tmp,target);_sync_dir(path.parent)
+    finally:Path(tmp).unlink(missing_ok=True)
+    # The database row anchors the file through installer and actual owner
+    # release. Publication is still inside the unpublished restore staging;
+    # either half of a failed update can never be treated as deployed data.
+    conn=_connect(path)
+    try:
+        with conn:
+            conn.execute('BEGIN IMMEDIATE')
+            if _recovery_epoch(conn,legacy)!=(epoch,restore_epoch):raise ValueError('Recovery epoch changed while binding')
+            _save_binding(conn,{'kind':'historical','sha256':hashlib.sha256(raw).hexdigest(),
+                'epoch':epoch,'restore_epoch':restore_epoch,'legacy':legacy})
+    finally:
+        conn.close();_preserve_db_ownership(path,dbstat)
+
+
+def _read_recovery_proof(path,legacy,expected_hash=None):
+    fd=os.open(path.parent/RECOVERY_PROOF,os.O_RDONLY|os.O_NOFOLLOW)
+    with os.fdopen(fd,'rb') as f:
+        st=os.fstat(f.fileno())
+        if (not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or st.st_uid!=path.stat().st_uid or
+                stat.S_IMODE(st.st_mode)!=0o600 or not 0<st.st_size<=MAX_MANIFEST):
+            raise ValueError('Unsafe or missing private recovery proof')
+        raw=f.read(MAX_MANIFEST+1)
+        if len(raw)!=st.st_size or (expected_hash is not None and hashlib.sha256(raw).hexdigest()!=expected_hash):
+            raise ValueError('Private recovery proof digest differs from durable binding')
+        result=json.loads(raw)
+    if (not isinstance(result,dict) or set(result)!={'format','legacy','epoch','restore_epoch','managed'} or
+            result['format']!=1 or result['legacy'] is not legacy):
+        raise ValueError('Invalid private recovery proof')
+    return result
 
 
 def check_recovery(root):
@@ -292,14 +544,71 @@ def check_recovery(root):
     con=_connect(path,True)
     try:
         _assert_drained(con,legacy=legacy)
-        if legacy:
-            lock=con.execute("SELECT value FROM settings WHERE key='backup_lock'").fetchone()
-            if not lock or not TOKEN.fullmatch(json.loads(lock[0])):raise ValueError('Legacy restore has no gate')
-        elif con.execute("SELECT mode FROM mgmt_admission WHERE id=1").fetchone()!=('recovery',):
-            raise ValueError('Restored database lacks recovery gate')
+        epoch,restore_epoch=_recovery_epoch(con,legacy)
+        binding=_load_binding(con)
+        if not binding or binding['kind']!='historical' or binding['legacy'] is not legacy:
+            raise ValueError('Missing durable historical recovery proof binding')
+        proof=_read_recovery_proof(path,legacy,binding['sha256'])
+        if (proof['epoch'],proof['restore_epoch'])!=(epoch,restore_epoch) or (binding['epoch'],binding['restore_epoch'])!=(epoch,restore_epoch):
+            raise ValueError('Private recovery proof belongs to a different epoch')
+        _managed_binding(con,root,legacy,expected=proof['managed'])
         if con.execute("SELECT 1 FROM auth WHERE kind!='client' LIMIT 1").fetchone():
             raise ValueError('Restored credentials not invalidated')
     finally:con.close()
+
+
+def verify_recovery_release(conn,path,epoch):
+    """Compare the actual new Worker announcement with the anchored proof.
+
+    Invoked only within the local maintenance transaction. Hub does not mount
+    Worker data; the verified cold proof was staged before services started.
+    """
+    path=Path(path);binding=_load_binding(conn)
+    meta=conn.execute('SELECT restore_epoch FROM mgmt_meta WHERE id=1').fetchone()[0]
+    if not binding:
+        raise ValueError('Recovery has no durable reviewed binding')
+    if binding['kind']=='inplace':
+        if (binding['epoch'],binding['restore_epoch'])!=(epoch,meta):
+            raise ValueError('In-place recovery binding epoch changed')
+        anchor=binding['inventory']
+        if anchor is not None:
+            w=conn.execute('SELECT instance_id,inventory FROM mgmt_worker WHERE id=1').fetchone()
+            if not w or _active_anchor({**json.loads(w['inventory']),'instance_id':w['instance_id']})!=anchor:
+                raise ValueError('New Worker inventory differs from the sealed in-place generation')
+            return
+        managed=None
+    elif binding['kind']=='inplace_legacy':
+        lock=conn.execute("SELECT value FROM settings WHERE key='backup_lock'").fetchone()
+        if not lock or json.loads(lock[0])!=binding['epoch']:
+            raise ValueError('Legacy in-place recovery binding gate changed')
+        managed=None
+    else:
+        proof=_read_recovery_proof(path,binding['legacy'],binding['sha256'])
+        if (proof['epoch'],proof['restore_epoch'])!=(binding['epoch'],binding['restore_epoch']):
+            raise ValueError('Recovery proof does not match durable epoch')
+        if binding['legacy']:
+            lock=conn.execute("SELECT value FROM settings WHERE key='backup_lock'").fetchone()
+            if not lock or json.loads(lock[0])!=binding['epoch']:
+                raise ValueError('Legacy recovery binding gate changed')
+        elif (binding['epoch'],binding['restore_epoch'])!=(epoch,meta):
+            raise ValueError('Historical recovery binding epoch changed')
+        managed=proof['managed']
+    if managed is not None:
+        _bind_managed_db(conn,managed)
+        return
+    # A never-initialized old snapshot may bootstrap an empty managed volume,
+    # not an unrelated installed generation. No historic Worker effect exists.
+    from .admin_protocol import WORKER_OPS,PACKAGE_DIGESTS,canonical
+    if any(r[0] in WORKER_OPS for r in conn.execute('SELECT operation FROM mgmt_ops')) or conn.execute('SELECT 1 FROM mgmt_receipts LIMIT 1').fetchone():
+        raise ValueError('Unexpected Worker history in previously uninitialized restore')
+    w=conn.execute('SELECT inventory FROM mgmt_worker WHERE id=1').fetchone()
+    if not w:raise ValueError('New empty Worker registration missing')
+    inventory=json.loads(w[0]);skills=inventory.get('skills',[])
+    if (len(skills)!=len(PACKAGE_DIGESTS) or {item['skill_id'] for item in skills}!=set(PACKAGE_DIGESTS) or
+            any(item['installed'] is not False or item['enabled'] is not False or item['package_digest']!=PACKAGE_DIGESTS[item['skill_id']] for item in skills) or
+            type(inventory.get('journal_count')) is not int or inventory['journal_count']!=0 or
+            inventory.get('journal_digest')!=hashlib.sha256(canonical([])).hexdigest()):
+        raise ValueError('Previously uninitialized restore has unexpected managed Skills or journals')
 
 
 def _tarinfo(e):
@@ -366,10 +675,10 @@ def archive(root, target, version, legacy=False, images=None):
     if not target.is_absolute() or not VERSION.fullmatch(version):raise ValueError('Invalid cold snapshot target/version')
     if target.exists() or target.is_symlink():raise ValueError('Backup target exists')
     if target.parent.resolve().is_relative_to(root/'data'):raise ValueError('Snapshot must be outside data')
-    epoch=sealed_state(root,legacy=legacy)
+    epoch,managed=_sealed_snapshot(root,legacy=legacy)
     _check_database(root/'data/hub/hub.sqlite3')
     entries=inventory(root)
-    payload=dict(format=1,version=version,epoch=epoch,legacy=legacy,created=int(time.time()),entries=entries,managed=_cold_managed(root,legacy=legacy))
+    payload=dict(format=1,version=version,epoch=epoch,legacy=legacy,created=int(time.time()),entries=entries,managed=managed)
     if images is not None:payload['images']=images
     raw=json.dumps(payload,ensure_ascii=True,sort_keys=True,separators=(',',':')).encode()
     if len(raw)>MAX_MANIFEST:raise ValueError('Snapshot inventory exceeds supported bound')
@@ -385,7 +694,7 @@ def archive(root, target, version, legacy=False, images=None):
                 info=tarfile.TarInfo(MANIFEST);info.mode=0o600;info.size=len(raw);t.addfile(info,io.BytesIO(raw))
             stream.flush();os.fsync(stream.fileno())
         verify(tmp)
-        if not _same_inventory(inventory(root),entries) or sealed_state(root,legacy=legacy)!=epoch:
+        if not _same_inventory(inventory(root),entries) or _sealed_snapshot(root,legacy=legacy)!=(epoch,managed):
             raise ValueError('Source changed while sealed')
         # No-clobber publication, on the same filesystem as target.
         os.link(tmp,target,follow_symlinks=False);_sync_dir(target.parent)
@@ -396,8 +705,7 @@ def archive(root, target, version, legacy=False, images=None):
 
 def verify_source(root,path):
     payload=verify(path)
-    if (sealed_state(root,legacy=payload['legacy'])!=payload['epoch'] or
-        _cold_managed(root,legacy=payload['legacy'])!=payload.get('managed') or
+    if (_sealed_snapshot(root,legacy=payload['legacy'])!=(payload['epoch'],payload.get('managed')) or
         not _same_inventory(inventory(root),payload['entries'])):
         raise ValueError('Current source is not the exact sealed snapshot')
     return payload
@@ -444,6 +752,7 @@ def _replace_config(root):
         with os.fdopen(fd,'w') as f:f.write('\n'.join(lines)+'\n');f.flush();os.fsync(f.fileno())
         os.chmod(tmp,0o600)
         if (uid,gid)!=(os.geteuid(),os.getegid()):os.chown(tmp,uid,gid)
+        with open(tmp,'rb') as f:os.fsync(f.fileno())
         os.replace(tmp,p);_sync_dir(root)
     finally:Path(tmp).unlink(missing_ok=True)
 
@@ -484,8 +793,7 @@ def restore(path,target,*,offline=False):
     try:
         with tarfile.open(path,'r:gz') as tar:
             payload=_load_manifest(tar);_extract(tar,payload,staging)
-        if (sealed_state(staging,legacy=payload['legacy'])!=payload['epoch'] or
-            _cold_managed(staging,legacy=payload['legacy'])!=payload.get('managed')):
+        if _sealed_snapshot(staging,legacy=payload['legacy'])!=(payload['epoch'],payload.get('managed')):
             raise ValueError('Historical snapshot was not sealed or managed state differs')
         _check_database(staging/'data/hub/hub.sqlite3')
         _replace_config(staging)
@@ -494,6 +802,7 @@ def restore(path,target,*,offline=False):
             from worker.admin_store import rotate_restored_identity
             rotate_restored_identity(managed)
         _invalidate(staging,payload['legacy'])
+        _write_recovery_proof(staging,payload['legacy'],payload.get('managed'))
         # No service started. A restored old schema keeps its legacy lock; a
         # modern schema has a fresh recovery epoch and disabled management.
         _sync_dir(staging)
@@ -507,7 +816,13 @@ def restore(path,target,*,offline=False):
             err=ctypes.get_errno();raise OSError(err,os.strerror(err))
         _sync_dir(target.parent)
     finally:
-        if staging.exists():shutil.rmtree(staging)
+        if staging.exists():
+            # Only the private disposable extraction, never the original
+            # archive/source. Protected generation directories are read-only.
+            for directory,dirs,_ in os.walk(staging,followlinks=False):
+                os.chmod(directory,0o700)
+                dirs[:]=[d for d in dirs if not (Path(directory)/d).is_symlink()]
+            shutil.rmtree(staging)
     return payload
 
 

@@ -177,7 +177,15 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False,management=None):
                         len(parts)==3 and parts[0].isdecimal() and now()<=int(parts[0])<=now()+180 and
                         AP.ID.fullmatch(parts[1]) and hmac.compare_digest(parts[2],oauth_nonce(request_id,details,int(parts[0]),parts[1])))
                     if not ok:return render("拒绝","<section>管理授权已过期或来源不符，请重新打开授权页。</section>",False,403)
-                    groups=list(AP.GROUPS);ttl=30*86400
+                    try:
+                        days=int(f.get("manage_days","30"))
+                        if days not in (1,7,30):raise ValueError()
+                        mode=f.get("manage_mode","all")
+                        groups=list(AP.GROUPS) if mode=="all" else f.getlist("manage_group") if mode=="custom" else []
+                        if not groups or len(set(groups))!=len(groups) or not set(groups)<=set(AP.GROUPS):raise ValueError()
+                        ttl=days*86400
+                    except (TypeError,ValueError):
+                        return render("拒绝","<section>请选择有效的权限组和期限。</section>",False,400)
                 redirect=await oauth.approve(request_id,f.get("password"),groups,ttl)
                 if redirect:return approval_complete(redirect)
                 message="管理员密码不正确或授权请求失效。";httpcode=401
@@ -190,10 +198,14 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False,management=None):
         extra="";nonce=None
         if details:
             extra='<p>客户端：'+e(details["client_name"] or "MCP client")+'<br><small>'+e(details["client_id"])+'</small></p>'
+            extra+='<p>请求权限：'+e(" · ".join(details["scopes"]))+'<br><small>回跳地址：'+e(details["redirect_uri"])+'</small></p>'
             if https_management and details["manage_allowed"]:
                 expires=now()+180;random=secrets.token_hex(16)
                 nonce=str(expires)+"."+random+"."+oauth_nonce(request_id,details,expires,random)
-                extra+=input_hidden("manage_nonce",nonce)+'<label><input type="checkbox" name="manage_all" value="yes"> 同时授予 WorkBuddy 管理权限（30 天）</label><p class="muted">只管理审核 Skill、模型、执行设置、队列、存储及审计，不可执行任意 Shell、操作宿主机或读登录凭据。高风险操作仍需确认；可在管理面板撤销。</p>'
+                extra+=input_hidden("manage_nonce",nonce)+'<label><input type="checkbox" name="manage_all" value="yes"> 同时授予 WorkBuddy 管理权限（默认全部，30 天）</label><p class="muted">只管理审核 Skill、模型、执行设置、队列、存储及审计，不可执行任意 Shell、操作宿主机或读登录凭据。高风险操作仍需确认；可在管理面板撤销。</p>'
+                extra+='<details><summary>高级：按组授权及期限</summary>'+select("manage_mode","管理权限",[("all","全部管理权限"),("custom","仅勾选的权限组")],"all")+select("manage_days","有效期",[("1","1 天"),("7","7 天"),("30","30 天")],"30")
+                labels={"admin.read":"状态与操作记录","skills.read":"Skill 清单与核验","skills.write":"审核 Skill 管理","models.write":"模型目录与策略","config.read":"读取设置","config.write":"修改设置","queue.write":"队列管理","maintenance.read":"存储状态","maintenance.write":"清理缓存"}
+                extra+=''.join('<label><input type="checkbox" name="manage_group" value="'+e(g)+'"> '+e(labels[g])+'</label>' for g in AP.GROUPS)+'</details>'
         response=render("授权",'<div class="login"><section><h1>授权 MCP 客户端</h1>'+notice+'<p>授权后，该客户端可提交任务、读取成果及操作已登记的项目。不会获得宿主机权限。</p><form method="post" action="/oauth/approve"><input type="hidden" name="request" value="'+e(request_id)+'">'+extra+field("password","管理员密码",kind="password",required=True)+'<button>确认授权</button></form></section></div>',False,httpcode)
         if nonce:response.set_cookie("b2k_manage_nonce",nonce,max_age=180,httponly=True,secure=True,samesite="strict",path="/oauth/approve")
         return response
@@ -335,8 +347,8 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False,management=None):
         for g in v["grants"]:
             revoke_nonce=owner_nonce(a["csrf"],"revoke:"+g["family_id"])
             revoke=form(a["csrf"],"/manage/action",input_hidden("do","revoke")+input_hidden("family_id",g["family_id"])+input_hidden("nonce",revoke_nonce)+field("password","管理员密码",kind="password",required=True),"撤销管理权限（保留任务）")
-            grants.append('<tr><td>'+e(g["client_id"])+'</td><td>'+dt(g["expires"])+'</td><td>'+revoke+'</td></tr>')
-        body+='<section><h2>管理授权</h2><table><thead><tr><th>客户端 ID</th><th>到期时间</th><th>操作</th></tr></thead><tbody>'+("".join(grants) or '<tr><td colspan="3">暂无管理授权</td></tr>')+'</tbody></table></section>'
+            grants.append('<tr><td>'+e(g["client_id"])+'</td><td>'+e(" · ".join(json.loads(g["groups"])))+'</td><td>'+dt(g["expires"])+'</td><td>'+revoke+'</td></tr>')
+        body+='<section><h2>管理授权</h2><table><thead><tr><th>客户端 ID</th><th>已授予权限</th><th>到期时间</th><th>操作</th></tr></thead><tbody>'+("".join(grants) or '<tr><td colspan="4">暂无管理授权</td></tr>')+'</tbody></table></section>'
         inv=v["inventory"].get("inventory") or {};g=inv.get("generation","");skillrows=[]
         for item in inv.get("skills",[]):
             name=item["skill_id"];pkg=AP.PACKAGE_DIGESTS[name]
@@ -432,10 +444,9 @@ def install_web(mcp,s,p,oauth,base,dev,setup=False,management=None):
                 t=s.submit(f["title"],f["instruction"],f["mode"],"web",project_id=f.get("project_id") or None,execution=read_exec(f),request_id=f.get("request_id") or None)
                 return RedirectResponse("/task/"+t["id"],303)
             if op=="catalog":
-                if https_management:
-                    result=management.owner_request(owner_key(req),f["csrf"],"models.refresh",{},f.get("request_id") or secrets.token_hex(16))
-                    return mg_redirect(result)
-                s.catalog_request();return RedirectResponse("/executors",303)
+                if https_management:management.owner_catalog_refresh(owner_key(req),f["csrf"])
+                else:s.catalog_request()
+                return RedirectResponse("/executors",303)
             if op=="models":
                 capabilities={k:f[k] for k in ("context_window","effort") if k in f}
                 values=dict(enabled_models=f.getlist("enabled_models"),model=f.get("model",""),model_policy="model_policy" in f,**capabilities)

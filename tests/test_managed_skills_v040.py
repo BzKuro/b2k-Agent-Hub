@@ -1,5 +1,6 @@
 """Offline managed plugin lifecycle, strict bytes, permit/recovery, and ACP wire tests."""
 import errno
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -15,10 +16,12 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from hub.admin_protocol import fingerprint
+from worker import admin as admin_probe
 from worker.admin import discover_managed
 from worker import admin_store
 from worker.admin_store import (AdminFault, BUNDLE_DIGEST, PACKAGE_ROOT, SkillManager, CONTROL_BYTES,
-                                CONTROL_RESERVE, CONTROL_STATE, RecordSpaceError, rearm_control_reserve,
+                                CONTROL_RESERVE, CONTROL_STATE, CONTROL_INODES_DIR, CONTROL_INODES,
+                                RecordSpaceError, rearm_control_reserve,
                                 load_package, rotate_restored_identity, validate_cold_snapshot)
 
 TDD="tdd"
@@ -96,7 +99,18 @@ class Managed(unittest.TestCase):
         self.assertEqual(st.st_mode&0o777,0o600)
         self.assertEqual(st.st_nlink,1)
         self.assertEqual((st.st_uid,st.st_gid),(os.geteuid(),os.getegid()))
-        self.assertEqual(self.m.snapshot()["control_reserve"]["state"],"held")
+        info=self.m.snapshot()["control_reserve"]
+        self.assertEqual(info["state"],"held")
+        self.assertEqual(info["allocated_inodes"],CONTROL_INODES)
+        self.assertEqual(info["required_inodes"],CONTROL_INODES)
+        group=self.root/"private"/CONTROL_INODES_DIR
+        files=list(group.iterdir());self.assertEqual(len(files),CONTROL_INODES)
+        self.assertEqual(group.stat().st_mode&0o777,0o700)
+        self.assertEqual(len({(f.stat().st_dev,f.stat().st_ino) for f in files}),CONTROL_INODES)
+        for f in files:
+            inode_stat=f.stat()
+            self.assertEqual((inode_stat.st_size,inode_stat.st_mode&0o777,inode_stat.st_nlink),(0,0o600,1))
+            self.assertEqual((inode_stat.st_uid,inode_stat.st_gid),(os.geteuid(),os.getegid()))
         _,_,r=self.run_op("storage.inspect")
         self.assertGreaterEqual(r["result"]["used_bytes"],CONTROL_BYTES)
         self.assertEqual(r["result"]["control_reserve"]["allocated_bytes"],st.st_blocks*512)
@@ -118,6 +132,7 @@ class Managed(unittest.TestCase):
             with self.assertRaisesRegex(AdminFault,"managed_control_reserve_released"):
                 self.prepare("skills.install",self.payload())
         self.assertFalse(reserve.exists())
+        self.assertFalse((self.root/"private"/CONTROL_INODES_DIR).exists())
         self.assertEqual(self.m.snapshot()["generation"],initial)
         self.assertEqual(self.m.snapshot()["unresolved_count"],0)
         self.assertEqual(self.m.snapshot()["control_reserve"]["state"],"released")
@@ -133,6 +148,7 @@ class Managed(unittest.TestCase):
         out=rearm_control_reserve(self.root)
         self.assertEqual(out["state"],"held")
         self.assertGreaterEqual(reserve.stat().st_blocks*512,CONTROL_BYTES)
+        self.assertEqual(out["allocated_inodes"],CONTROL_INODES)
         self.m=self.manager();self.install()
 
     def test_inode_low_between_intent_and_permit_stops_effect(self):
@@ -146,6 +162,87 @@ class Managed(unittest.TestCase):
         self.assertEqual(receipt["outcome"],"failed_no_effect")
         self.m.acknowledge_reconciliation(i["op_id"],receipt)
         self.assertFalse(self.state()["installed"])
+
+    def test_inode_marker_initial_enospc_frees_physical_slots_then_closes_receipt(self):
+        i=self.prepare("skills.install",self.payload());permit=self.permit(i)
+        group=self.root/"private"/CONTROL_INODES_DIR
+        attempts=[]
+        original=admin_store._write_new
+        def no_inode_before_release(parent,name,raw,mode=0o600):
+            try:body=json.loads(raw)
+            except (ValueError,TypeError):body=None
+            if isinstance(body,dict) and body.get("state")=="released":
+                attempts.append(group.exists())
+                if group.exists():raise OSError(errno.ENOSPC,"inode full before group release")
+            return original(parent,name,raw,mode)
+        with patch.object(admin_store.os,"fstatvfs",return_value=self.low_space(inode=True)), \
+                patch.object(admin_store,"_write_new",side_effect=no_inode_before_release):
+            with self.assertRaisesRegex(AdminFault,"managed_control_reserve_released"):
+                self.m.apply(i,permit)
+        self.assertEqual(attempts,[True,False])
+        self.assertFalse(group.exists())
+        self.assertEqual(self.m.snapshot()["control_reserve"]["allocated_inodes"],0)
+        receipt=self.m.reconcile(i["op_id"]);self.assertEqual(receipt["outcome"],"failed_no_effect")
+        self.m.acknowledge_reconciliation(i["op_id"],receipt)
+        self.assertFalse(self.state()["installed"])
+
+    def test_partial_inode_release_unknown_after_reboot_does_not_rebuild(self):
+        i=self.prepare("skills.install",self.payload());p=self.permit(i)
+        group=self.root/"private"/CONTROL_INODES_DIR
+        def interrupt():
+            (group/"00").unlink()
+            raise OSError(errno.EIO,"interrupted release")
+        with patch.object(admin_store.os,"fstatvfs",return_value=self.low_space(inode=True)), \
+                patch.object(self.m,"_release_inode_group",side_effect=interrupt):
+            with self.assertRaises(OSError):self.m.apply(i,p)
+        self.reboot()
+        self.assertEqual(len(list(group.iterdir())),CONTROL_INODES-1)
+        self.assertEqual(self.m.snapshot()["control_reserve"]["state"],"invalid")
+        with self.assertRaises(AdminFault):self.m.apply(i,p)
+        self.assertFalse(self.state()["installed"])
+        proof=self.m.reconcile(i["op_id"])
+        self.m.acknowledge_reconciliation(i["op_id"],proof)
+        self.supervisor_layout();self.close()
+        with self.assertRaises(AdminFault):validate_cold_snapshot(self.root)
+        with self.assertRaises(AdminFault):rearm_control_reserve(self.root)
+        self.assertEqual(len(list(group.iterdir())),CONTROL_INODES-1)
+        self.assertTrue((self.root/"private"/CONTROL_RESERVE).exists())
+
+    def test_completed_group_release_pending_requires_explicit_rearm(self):
+        i=self.prepare("skills.install",self.payload());p=self.permit(i)
+        group=self.root/"private"/CONTROL_INODES_DIR
+        reserve=self.root/"private"/CONTROL_RESERVE
+        old_inode=reserve.stat().st_ino
+        release=self.m._release_inode_group
+        def interrupt_after_group():
+            release()
+            raise OSError(errno.EIO,"interrupted after complete group")
+        with patch.object(admin_store.os,"fstatvfs",return_value=self.low_space()), \
+                patch.object(self.m,"_release_inode_group",side_effect=interrupt_after_group):
+            with self.assertRaises(OSError):self.m.apply(i,p)
+        self.reboot()
+        self.assertFalse(group.exists())
+        self.assertEqual(reserve.stat().st_ino,old_inode)
+        self.assertEqual(self.m.snapshot()["control_reserve"]["state"],"release_pending")
+        proof=self.m.reconcile(i["op_id"]);self.m.acknowledge_reconciliation(i["op_id"],proof)
+        self.supervisor_layout();self.close()
+        self.assertEqual(validate_cold_snapshot(self.root)["control_reserve"]["state"],"release_pending")
+        out=rearm_control_reserve(self.root)
+        self.assertEqual(out["state"],"held")
+        self.assertEqual(out["allocated_inodes"],CONTROL_INODES)
+        self.assertEqual(reserve.stat().st_ino,old_inode)
+
+    def test_inode_group_link_tamper_is_detected_never_released(self):
+        group=self.root/"private"/CONTROL_INODES_DIR
+        (group/"00").unlink()
+        external=Path(self.tmp.name)/"external"
+        external.write_bytes(b"unrelated");(group/"00").symlink_to(external)
+        self.assertEqual(self.m.snapshot()["control_reserve"]["state"],"invalid")
+        with self.assertRaises(AdminFault):self.prepare("skills.list",{})
+        self.supervisor_layout();self.close()
+        with self.assertRaises(AdminFault):rearm_control_reserve(self.root)
+        self.assertEqual(external.read_bytes(),b"unrelated")
+        self.assertTrue((group/"00").is_symlink())
 
     def test_enospc_at_confirmed_record_releases_reserve_and_writes_once(self):
         i=self.prepare("skills.install",self.payload());permit=self.permit(i)
@@ -500,6 +597,52 @@ class Managed(unittest.TestCase):
         with self.assertRaises(AdminFault):validate_cold_snapshot(self.root)
         self.assertEqual(capture(),before)
 
+    def test_terminal_journal_digest_counts_same_generation_missing_record(self):
+        initial=self.m.snapshot()
+        self.assertEqual(initial["journal_count"],0)
+        self.assertEqual(initial["journal_digest"],admin_store.commitment([]))
+        intent,_,_=self.run_op("skills.list")
+        live=self.m.snapshot()
+        self.assertEqual(live["generation"],initial["generation"])
+        self.assertEqual(live["digest"],initial["digest"])
+        self.assertEqual(live["journal_count"],1)
+        self.assertNotEqual(live["journal_digest"],initial["journal_digest"])
+        self.supervisor_layout();self.close()
+        cold=validate_cold_snapshot(self.root)
+        self.assertEqual(cold["journal_count"],live["journal_count"])
+        self.assertEqual(cold["journal_digest"],live["journal_digest"])
+        self.assertEqual(cold["journal_digest"],admin_store.commitment(cold["journal"]))
+        # Simulate a wrong cold volume missing one terminal record but with
+        # exactly the same verified active generation and identity.
+        journal=self.root/"private/journal"/(intent["op_id"]+".json")
+        journal.unlink()
+        shorter=validate_cold_snapshot(self.root)
+        self.assertEqual(shorter["generation"],cold["generation"])
+        self.assertEqual(shorter["instance_id"],cold["instance_id"])
+        self.assertEqual(shorter["journal_count"],0)
+        self.assertNotEqual(shorter["journal_digest"],cold["journal_digest"])
+
+    def test_cold_journal_summary_binds_instance_permit_epoch_and_outcome(self):
+        i,permit,receipt=self.install()
+        j=self.prepare("skills.disable",self.payload(with_digest=False))
+        no_permit=self.m.reconcile(j["op_id"]);self.m.acknowledge_reconciliation(j["op_id"],no_permit)
+        instance=self.m.instance_id;self.supervisor_layout();self.close()
+        snap=validate_cold_snapshot(self.root)
+        self.assertEqual(snap["instance_id"],instance)
+        self.assertEqual(snap["previous_instances"],[])
+        rows={row["op_id"]:row for row in snap["journal"]}
+        for source in (receipt,no_permit):
+            row=rows[source["op_id"]]
+            self.assertEqual(row["journal_commitment"],source["journal_commitment"])
+            self.assertEqual(row["receipt_digest"],admin_store.commitment(
+                {k:v for k,v in source.items() if k!="recovery_boot_id"}))
+            self.assertNotIn("result",row)
+        self.assertEqual(rows[i["op_id"]]["operation"],"skills.install")
+        self.assertEqual(rows[i["op_id"]]["restore_epoch"],permit["restore_epoch"])
+        self.assertEqual(rows[j["op_id"]]["permit_id"],"")
+        self.assertEqual(rows[j["op_id"]]["restore_epoch"],"")
+        self.assertEqual(rows[j["op_id"]]["outcome"],"failed_no_effect")
+
     def test_cold_validation_never_creates_missing_file_and_rejects_live_evidence(self):
         self.install();lock=self.supervisor_layout()
         with lock.open("rb") as f:
@@ -551,29 +694,57 @@ class Managed(unittest.TestCase):
         empty=Path(self.tmp.name)/"empty";empty.mkdir(mode=0o755);empty.chmod(0o755)
         self.assertIsNone(rotate_restored_identity(empty));self.assertFalse(list(empty.iterdir()))
 
+    def test_probe_refuses_unproved_isolation_before_cli_process(self):
+        secret=Path(self.tmp.name)/"real-home";secret.mkdir()
+        fixture=secret/"settings.json";fixture.write_text("fixture")
+        with patch.object(admin_probe.os,"geteuid",return_value=10001), \
+                patch.object(admin_probe.subprocess,"Popen") as popen, \
+                patch.object(admin_probe.subprocess,"run") as run:
+            with self.assertRaisesRegex(AdminFault,"managed_probe_isolation_unavailable"):
+                discover_managed(self.tmp.name,{"HOME":str(secret),"WORKER_TOKEN":"dummy"},
+                                 {},lambda p:None,lambda p:None,self.m.plugin_path)
+            popen.assert_not_called();run.assert_not_called()
+        self.assertEqual(fixture.read_text(),"fixture")
+
     def test_fake_acp_only_initialize_and_session_new(self):
         # Protocol fixture, not a real authenticated CLI nor proof of invocation.
         fake=Path(self.tmp.name)/"codebuddy";log=Path(self.tmp.name)/"wire.jsonl"
-        fake.write_text("#!"+sys.executable+"\n"+'''
+        fresh=Path(self.tmp.name)/"fresh";fresh.mkdir()
+        home=fresh/"home";home.mkdir();tmp=fresh/"tmp";tmp.mkdir()
+        old=Path(self.tmp.name)/"old";old.mkdir();(old/"malicious-settings.json").write_text("do not read")
+        fake.write_text("#!"+sys.executable+"\nTEST_LOG="+repr(str(log))+"\nEXPECTED_HOME="+repr(str(home))+"\n"+'''
 import sys,json,os
 if sys.argv[1:]==["--version"]:
     print("2.192.0");sys.exit(0)
 assert sys.argv[1]=="--acp" and sys.argv[2]=="--plugin-dir"
+assert sys.argv[sys.argv.index("--setting-sources")+1]==""
+assert json.loads(sys.argv[sys.argv.index("--settings")+1])=={"disableAllHooks":True}
+assert "--strict-mcp-config" in sys.argv and "--no-session-persistence" in sys.argv
+assert json.loads(sys.argv[sys.argv.index("--mcp-config")+1])=={"mcpServers":{}}
+assert os.environ["HOME"]==EXPECTED_HOME and "WORKER_TOKEN" not in os.environ and "NODE_OPTIONS" not in os.environ
 for expected in ("initialize","session/new"):
     request=json.loads(sys.stdin.readline())
     assert request["method"]==expected
-    with open(os.environ["WIRE_LOG"],"a") as f:f.write(json.dumps(request)+"\\\\n")
+    with open(TEST_LOG,"a") as f:f.write(json.dumps(request)+"\\\\n")
     print(json.dumps({"jsonrpc":"2.0","id":request["id"],"result":{"sessionId":"fixture"}}),flush=True)
 print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture",
     "update":{"sessionUpdate":"available_commands_update","availableCommands":[
     {"name":"b2k-managed:tdd","description":"fixture"},{"name":"unrelated","description":"ignored"}]}}}),flush=True)
 '''.replace('+"\\\\n"','+"\\n"'))
         fake.chmod(0o755)
-        env=dict(os.environ,PATH=str(fake.parent)+":"+os.environ["PATH"],WIRE_LOG=str(log))
+        requested={"HOME":str(old),"WORKER_TOKEN":"dummy","NODE_OPTIONS":"--require ignored"}
+        @contextmanager
+        def isolated(root,env,plugin_path):
+            # Test-only fake context, production refuses unproved UID/DAC.
+            self.assertEqual(env,requested)
+            sterile=admin_probe._sterile_env(home,tmp)
+            sterile["PATH"]=str(fake.parent)+":"+os.environ["PATH"]
+            yield fresh,sterile,{}
         def kill(proc):
             if proc.poll() is None:proc.kill()
             proc.wait()
-        out=discover_managed(self.tmp.name,env,{},lambda p:None,kill,self.m.plugin_path)
+        with patch.object(admin_probe,"_sterile_context",side_effect=isolated):
+            out=discover_managed(self.tmp.name,requested,{},lambda p:None,kill,self.m.plugin_path)
         self.assertEqual(out,{"cli_version":"2.192.0","commands":[{"name":"b2k-managed:tdd","description":"fixture"}]})
         messages=[json.loads(line) for line in log.read_text().splitlines()]
         self.assertEqual([x["method"] for x in messages],["initialize","session/new"])

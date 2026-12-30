@@ -2,6 +2,7 @@
 import hashlib
 import json
 import secrets
+import sqlite3
 import time
 
 MANAGE_SCOPE = "worker.manage"
@@ -101,12 +102,16 @@ def management_allowed(c):
     return bool(meta and meta["enabled"] == 1)
 
 
+def real_management_schema(c):
+    return "id" in {r["name"] for r in c.execute("PRAGMA table_info(mgmt_meta)")}
+
+
 def audit_family(c, effect, family, state="committed", *, remaining_scopes=None, actor=None):
     """Minimal same-transaction audit. The standalone legacy fixture has no audit table."""
     if not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mgmt_audit'").fetchone():
         # The actual management schema has a singleton id column. Missing
         # production audit storage is a fault, not permission to skip audit.
-        if "id" in {r["name"] for r in c.execute("PRAGMA table_info(mgmt_meta)")}:
+        if real_management_schema(c):
             raise RuntimeError("Management audit storage unavailable")
         return
     from .management import audit
@@ -144,6 +149,15 @@ def create_family(c, client_id, scopes, t, *, groups=(), expires=None, approval_
     if c.execute("SELECT count(*) FROM mgmt_grants WHERE revoked=0 AND expires>? AND client_id=?",
                  (t,client_id)).fetchone()[0] >= MAX_CLIENT_FAMILIES:
         raise AuthCapacityError("Authorization client family capacity reached")
+    if managing and real_management_schema(c):
+        # Guard only the establishment of new management authority. Existing
+        # credential rotation, revocation/downgrade and jobs-only authority
+        # must remain available when the management budget is exhausted.
+        from .management import ensure_management_budget
+        try:
+            ensure_management_budget(c)
+        except (ValueError, sqlite3.DatabaseError):
+            raise AuthCapacityError("Management authorization budget unavailable") from None
     family_id, grant_id = secrets.token_hex(16), secrets.token_hex(16)
     expiry = min(expires, t+MANAGE_TTL_MAX) if managing else t+JOBS_TTL
     v = dict(family_id=family_id, grant_id=grant_id, client_id=client_id,

@@ -1,0 +1,143 @@
+# 部署与运维
+
+## 一键部署（Debian / Ubuntu + Docker Compose v2）
+
+准备 Docker、Compose v2、Git、OpenSSL、可信本机 Python 3。推荐 1 核 2 GiB、30 GB；默认并发 1。初次测试无需域名。
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/BzKuro/b2k-Agent-Hub/main/install.sh)
+```
+
+安装器提供两个模式，生成随机密码并启动 Hub / Worker，默认目录 `/opt/b2k-agent-hub`。源码不含账号、令牌或用户配置。需要 root 或可管理 Docker 及目录权限的用户。不要把输出中的管理员密码发给模型。
+
+### 1. IP + 端口（临时测试，默认）
+
+安装时选 **1**，输入 VPS IPv4 和后台端口（默认 8765），完成后直接访问 `http://VPS_IP:8765`。无需配置 1Panel 反代、域名或 TLS。可正常在后台新建文本/工作区任务、验证 CLI 登录和免费积分、查看结果及下载成果。此模式不注册 MCP/OAuth 端点，也禁用 GitHub 项目、凭据配置和远程 WorkBuddy 管理。
+
+**HTTP 不加密**：建议先在云防火墙或宿主机防火墙限制该 TCP 端口仅允许自己的来源 IP（Docker 发布端口要结合其防火墙规则），仅处理测试数据。若能使用 SSH 隧道，安装时填写 `127.0.0.1`，安装器会自动绑定回环地址。已有安装修改绑定地址也需要先完成下文的冻结/冷备份流程，再重建并核对端口映射。不要在公网 HTTP 模式中提交秘密、个人资料或生产任务；测试结束后及时切换 HTTPS。HTTP 后台的密码不会继续作为 HTTPS 管理员密码。
+
+非交互安装示例（将示例地址替换为实际 VPS IPv4）：
+
+```bash
+HUB_BASE_URL=http://203.0.113.10:8765 bash <(curl -fsSL https://raw.githubusercontent.com/BzKuro/b2k-Agent-Hub/main/install.sh) --setup
+```
+
+### 2. HTTPS 域名（正式 MCP 接入）
+
+安装时选 **2**，输入 HTTPS 域名。已有 IP 测试部署切换 HTTPS 时，先关闭所有外部及本机绕行入口，按照[运维与迁移](#运维与迁移)执行最终密封冷备份，再在升级命令增加 `--https`，明确 HTTPS 域名。保留已有 SQLite、任务成果及 WorkBuddy 登录目录；从 HTTP 切换会生成新管理员密码，原 HTTP 会话不能继续用于管理。不得把已有正式 HTTPS 安装降级为 HTTP 测试模式。
+
+- **已有 1Panel / Nginx**：在面板建站，反代 `http://127.0.0.1:8765`（如果安装时修改了端口，使用该端口），保留原始 Host 头、启用 HTTPS、禁止外部访问 `/worker/*`，请求体上限建议 48 MiB、超时至少 60 秒。不需要另起反代。
+- **空白 VPS**：80/443 无占用且 DNS 已生效，可使用内置 Caddy 自动 TLS。安装时：
+  ```bash
+  ENABLE_CADDY=1 bash <(curl -fsSL https://raw.githubusercontent.com/BzKuro/b2k-Agent-Hub/main/install.sh) --https
+  ```
+  从已安装测试模式切换时必须先完成密封冷备份，并在 `--upgrade ... --confirm-ingress-blocked --https` 命令前添加 `ENABLE_CADDY=1`。
+
+打开域名并使用安装器输出的随机密码登录后台。健康检查：`curl -fsS https://你的域名/healthz`。
+
+## 运维与迁移
+
+**重要：暂停队列不等于冻结全部写入口。** 升级 / 回滚 / 恢复必须先关闭所有外部和本机入站写（包括直接端口、反代、其它 MCP 客户端），核对执行中/发布中/目录刷新、普通回执 outbox 和管理 journal；不要删除待核对内容。
+
+### 已运行 v0.3.4 等旧版本 → v0.4.0
+
+旧版本没有新版全写栅栏，最终快照前必须在外部停止**全部**入口，新旧服务不可并行写。先完成旧任务/发布/回执对账，停止 Hub 与 Worker，再取新版安装文件（勿先启动新版）：
+
+```bash
+cd /opt/b2k-agent-hub
+# 确认所有外部和本机入口均关闭，核对所有旧任务/PR/目录与回传。
+docker compose stop worker hub
+git pull --ff-only
+# 0.3.4 必须与实际停止镜像内 VERSION 一致；不同旧版替换实际版本。
+bash scripts/backup.sh --legacy-cold --confirm-ingress-blocked --confirm-reconciled 0.3.4 /root/agent-hub-final.tar.gz
+bash install.sh --upgrade /root/agent-hub-final.tar.gz --confirm-ingress-blocked
+```
+
+安装器核对归档的每个文件、实际停止的旧镜像 ID、SQLite；不允许普通 `bash install.sh` 重建已有数据库。原地升级只在恢复态验证，管理默认禁用，不自动解除栅栏。新服务启动后核对实际版本/digest、任务、成果、模型与旧 jobs token；使用下方本机放行办法。CLI override 未核验则远程管理关闭。
+
+### v0.4.0 起普通备份和后续最终升级快照
+
+```bash
+cd /opt/b2k-agent-hub
+# 普通备份：先冻结→排空→密封→物理停机→归档→成功后才重启/解除
+bash scripts/backup.sh /root/agent-hub-backup.tar.gz
+
+# 升级/回滚前最终快照：关闭所有外部/本机入口，备份后保持密封且两端停止
+bash scripts/backup.sh --leave-stopped /root/agent-hub-final.tar.gz
+# 仅在选定、已验证的候选提交上进行安装；不要先打开入口
+bash install.sh --upgrade /root/agent-hub-final.tar.gz --confirm-ingress-blocked
+```
+
+冻结期间拒绝新任务、管理及 OAuth 等入站写；已有合法回执按专用对账路径处理。可信本机可通过维护命令执行紧急暂停和撤权（见下节）；外部接口在冻结期间也拒绝暂停/撤权请求。密封及物理停机后不做业务写。若未排空/备份或启动失败，保持冻结/密封，检查原因后以相同 epoch 重试（`--resume-epoch EPOCH`）；绝不因脚本退出自动放行不确定结果。
+
+### 冻结状态下的本机止损
+
+只有在可信本机已确认当前维护 epoch、操作范围和目标时使用。不解除冻结或恢复栅栏，也不重新执行此前任务：
+
+```bash
+docker compose run -T --rm --no-deps --pull never --entrypoint python hub -m hub.maintenance state
+# 将 EPOCH 和 CLIENT_ID 替换为刚核对的维护 epoch、真实 OAuth 客户端 ID。
+docker compose run -T --rm --no-deps --pull never --entrypoint python hub -m hub.maintenance local-stop EPOCH
+docker compose run -T --rm --no-deps --pull never --entrypoint python hub -m hub.maintenance local-revoke-client EPOCH --client CLIENT_ID
+```
+
+`local-revoke-client` 是完整客户端授权撤销，不是仅撤销管理权限。若只需要撤销管理授权，请在正常开放状态使用后台的管理撤销入口。密封后不可执行上述业务止损命令。
+
+### 历史快照恢复（不是原地普通升级）
+
+保存当前数据；仅在**独立、未存在的新目录**离线验证并恢复经过密封的私有归档：
+
+```bash
+bash scripts/restore.sh --confirm-isolated-offline /root/agent-hub-final.tar.gz /绝对路径/新隔离目录
+```
+
+恢复工具核对归档清单、哈希、SQLite、托管数据与日志，重新产生管理员密码和内部 Worker Token、恢复 epoch 与 Worker 身份，旧 OAuth access/refresh/code、网页 session、nonce 和管理 grant 失效。原 GitHub/WorkBuddy 等外部凭据是否仍有效必须人工确认：本应用不能保证撤销外部服务凭据。确认只有指定恢复实例可运行，按源码与该隔离目录部署，使用 `bash install.sh --recover --confirm-ingress-blocked --confirm-external-credentials`，在实际镜像/账号、任务和结果验收前保持恢复栅栏。
+
+在可信本机检查证据，确认上游凭据及结果无未决后，才可明确放行：
+
+```bash
+docker compose run -T --rm --no-deps --pull never --entrypoint python hub -m hub.maintenance state
+# 读取上一步返回 recovery EPOCH
+docker compose run -T --rm --no-deps --pull never --entrypoint python hub -m hub.maintenance release-recovery EPOCH --confirm-reviewed --confirm-restored
+```
+
+放行不会解除独立健康锁/操作者暂停。若恢复未决或无法确定原操作生效，保留保护门，不重做、不手工编辑回执、不自动回滚未知效果。回退版本必须以最新已确认写的密封快照为基础，不能将早期快照直接覆盖新数据；旧镜像不得在新版恢复态直接开放写入口。
+
+**归档含 SQLite、.env、WorkBuddy 登录、回传及托管日志，是敏感凭据资料。** 私自保存、不上传仓库、不并行运行旧账号副本。Hub 和 Worker 各自的专用控制写余量与磁盘/台账预算会阻止低空间时的新工作；确需释放专用 reserve 的止损/对账后，冷维护核对，恢复空间与专用保留文件后再放行。普通任务的大成果回传不使用止损或管理回执保留空间；低空间时返回可重试错误，Worker 保留原回传证据。预留组一旦消耗，新管理/任务写入停止，直到冷维护恢复。不可手工清理 journal、receipt/guard 或未知文件。仅在双端已物理停止、全入口关闭、无未决证据且已有验证快照时，可信本机可重新武装专属控制预留：
+
+```bash
+# Hub 两组各 16 MiB 非稀疏 + 32 inode 预留（总 32 MiB、64 inode）
+docker compose run -T --rm --no-deps --pull never --entrypoint python hub -m hub.control_space /data/hub.sqlite3 --rearm-offline --confirm-reviewed
+# Worker 专用非稀疏 8 MiB + 32 inode 预留（root，本地素材/日志严格校验）
+python3 -c 'from worker.admin_store import rearm_control_reserve; print(rearm_control_reserve("/opt/b2k-agent-hub/data/managed"))'
+```
+
+若文件系统不支持实际预分配、专用文件损坏、仍有未知状态或冷核对失败，保持关闭；不能用稀疏文件、删 marker 或跳过证据充当恢复。实际目录以安装路径为准。
+
+结果回传目录最多 256 MiB / 16 条记录，领取前预留一份最大结果（48 MiB）。v0.3.2 在新结果的 pending 路径出现前先持久化同任务 `.guard`，仅在结果文件与目录项确认落盘后解除标记。带 `.guard` 的 pending 及未解决文件均计入待核对，另一个槽或进程重启也不会自动发送；孤立标记同样保留供检查。升级前仍需核对旧版本已有的回传记录，不可凭新标记规则追溯确认旧记录。容量不足或持久化失败时 Worker 停止继续领取。执行器页显示待回传/未解决数量；可在宿主机仅列出文件名和大小核对。短暂断线且原租约仍有效会自动补传；更长断线、Hub 发布阶段崩溃、租约过期或冲突会留存未解决记录。此时检查原任务状态、远端分支/PR 与私有结果文件，确认完成或另行审查，再归档相应记录；**不要直接重跑推理，也不要手工编辑回执或解除租约。** 未解决记录及对应 guard 无自动 TTL 删除；确认内容及原任务状态后将关联记录与标记一并移至私有归档，避免为释放空间丢失唯一成果或误解除回传门控。若 Worker 存储失败，保留当前工作区供处理；停止容器可能丢失该临时工作区。
+
+2G 默认 Hub 256 MiB / Worker 896 MiB，上限非实测占用；1G 机器仅建议在隔离环境先试 `HUB_MEMORY=256m`、`WORKER_MEMORY=640m`、`WORKSPACE_SIZE=96m`、`WORKER_SLOTS=1`，需要足够系统余量；CLI、依赖安装与构建可能 OOM，不保证所有任务都能运行。UI 内并发与 .env WORKER_SLOTS 上限均为 1–4，实际取两者较小值；并发>1 同 Worker 共享用于登录的 HOME 与 UID，仅适合信任的同一用户项目，不是多租户沙箱，1 核建议保持 1。任务临时工作目录在有限大小的 tmpfs 中，正常结束即清理，重启自动消失；Hub 日志默认 14 天清理；输入文件、成果和事件长期保存，设置页给出 SQLite/WAL 与附件统计，定期备份并留意整机磁盘。WorkBuddy 自身生成的历史/日志位于其 Home，请按需手动清理，勿删除登录状态。
+
+### 安全边界
+
+单用户系统，jobs OAuth 客户端只有原 Hub 任务权限；远程管理独立非默认 scope 和明确 owner 授权，普通任务不具备管理权限。管理员密码、worker 密钥和项目 token 用于独立权限边界；数据库和备份是私有敏感数据（项目 token 在 SQLite 中明文，靠文件权限保护）。Worker 容器运行非特权 CLI，允许联网、普通用户 Shell；无 Docker socket、无通用宿主机文件挂载；持久化 Worker Home、监督进程专用结果目录（0700）和受保护托管目录（公开技能只读，管理私有 journal 0700）。不要传生产凭据、公司机密或未经允许的代码。Worker 可访问其自身 WorkBuddy 账号授权数据，宿主机与其他容器的隔离不是网络防火墙；应使用无生产服务的专用 VPS 或独立网络。并发任务也不相互隔离。不要设置 CLI 全权限沙箱环境变量（本 Worker 允许网络）；官方 CLI 仍可能拒绝高危命令，无人值守时将按错误/超时处理。
+
+### 手动找回未发布的改动
+
+先从任务详情取得 32 位任务 ID，检查 GitHub 任务分支、提交及草稿 PR。若已发生远端写入，请先核对差异，避免重复提交。对 Worker 的 `data/outbox/<任务ID>.unresolved`，可在安装目录用下列命令只读导出。需要本机 Docker 管理权限，实际文件应私下保存。
+
+```bash
+cd /opt/b2k-agent-hub
+(
+  set -eu
+  umask 077
+  read -r -p '任务 ID: ' id
+  [[ "$id" =~ ^[0-9a-f]{32}$ ]] || exit 1
+  dest=$(mktemp -d)
+  docker compose exec -T worker python3 -m worker.recovery "$id" > "$dest/changes.tar"
+  tar -tf "$dest/changes.tar"
+  printf '私有恢复文件 %s\n' "$dest/changes.tar"
+)
+```
+
+归档内 `files/` 保存新内容，`manifest.json` 记录原路径、删除项、Git 模式和内容 SHA-256（删除项无内容）。导出文件权限为 0600，执行位按清单人工恢复。命令不会发布、重新执行、移除原记录或导出租约及诊断日志。代码本身可能含敏感数据。请在独立目录核对，确认恢复完成后再将对应记录移到私有归档。没有改动、仍有 guard 或文件损坏时不会导出。旧版本已经删除的副本无法补回。

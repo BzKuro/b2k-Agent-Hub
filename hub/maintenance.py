@@ -142,8 +142,8 @@ def admission(path, action, token=None, *, reviewed=False, restored=False, clien
     if action in ("local-stop","local-revoke-client","begin"):
         ctl.guard('stoploss')
     elif action=="seal":
-        ctl.guard('reconcile')
-    elif enforce_reserve or ctl.reserve.exists() or ctl.reserve.is_symlink() or ctl.spent.exists() or ctl.spent.is_symlink():
+        ctl.guard('maintenance')
+    elif enforce_reserve or any(p.exists() or p.is_symlink() for p in (ctl.reserve,ctl.spent,ctl.receipt_reserve,ctl.receipt_spent,ctl.stop_inodes,ctl.receipt_inodes)):
         ctl.guard('new')
     conn = _connect(path)
     conn.row_factory=sqlite3.Row
@@ -185,6 +185,8 @@ def admission(path, action, token=None, *, reviewed=False, restored=False, clien
                     raise ValueError("Explicit recovery review and upstream credential confirmation required")
                 _assert_drained(conn)
                 _quiescent(conn,evidence,epoch,int(time.time()))
+                from .recovery_admin import verify_recovery_release
+                verify_recovery_release(conn,Path(path),epoch)
                 # This never clears the separate health fence or paused flag.
                 conn.execute("UPDATE mgmt_admission SET mode='open',worker_quiescent='{}' WHERE id=1")
                 conn.execute("DELETE FROM settings WHERE key='backup_lock'")

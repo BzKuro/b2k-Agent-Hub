@@ -289,10 +289,15 @@ class OAuth:
     @offload
     def revoke_token(self,token):
         kind="access" if isinstance(token,AccessToken) else "refresh"
-        with self.store.db(True,kind="stoploss") as c:
+        with self.store.db(True,kind="stoploss_check") as c:
             key=hash_key(token.token)
-            d=read_auth(c,kind,key)
-            if not d or d["client_id"]!=token.client_id:return
+            t=now()
+            d=read_auth(c,kind,key,t)
+            if (not d or d["client_id"]!=token.client_id
+                or not read_auth(c,"client",d["client_id"],t)
+                or not token_family_ok(c,d,t)):return
+            if hasattr(self.store,"control"):
+                self.store.control.guard("stoploss")
             if d.get("family_id"):
                 revoke_family(c,d["family_id"])
             else:

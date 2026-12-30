@@ -17,20 +17,20 @@ from hub.recovery_admin import (archive, prepare_legacy, prepare_upgrade, restor
     sealed_state, verify, verify_source)
 from hub.store import Store
 from hub import VERSION
+from fixtures import evidence
 
 ROOT=Path(__file__).resolve().parents[1]
 EPOCH='a'*32
 
 
-def evidence(path, epoch=EPOCH, *, age=0):
-    stamp=int(time.time())-age
-    proof=dict(epoch=epoch,instance_id='b'*32,boot_id='c'*32,observed_at=stamp,
-               quiescent=True,ordinary_outbox_empty=True,management_unresolved=False)
-    with sqlite3.connect(path) as c:
-        c.execute("UPDATE mgmt_admission SET worker_quiescent=?",(json.dumps(proof),))
-        c.execute("DELETE FROM mgmt_worker")
-        c.execute("INSERT INTO mgmt_worker VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?)",
-            ('b'*32,'c'*32,stamp,VERSION,'2.192.0','sha256:'+64*'1',1,1,'{}',epoch,1,0))
+def create_managed(root):
+    from worker.admin_store import SkillManager,validate_cold_snapshot
+    manager=SkillManager(root);manager.close()
+    lock=root/'private/supervisor.lock';lock.touch(mode=0o600);lock.chmod(0o600)
+    delivery=root/'private/delivery';delivery.mkdir(exist_ok=True,mode=0o700);delivery.chmod(0o700)
+    return validate_cold_snapshot(root)
+
+
 
 
 def mode(path):
@@ -44,6 +44,7 @@ class ColdMaintenanceTests(unittest.TestCase):
         self.data=self.root/'data'
         for d in ('hub','worker','outbox'):(self.data/d).mkdir(parents=True)
         self.db=self.data/'hub/hub.sqlite3';self.store=Store(self.db)
+        self.managed=self.data/'managed';self.initial_managed=create_managed(self.managed)
         self.conf=self.root/'.env';self.conf.write_text('ADMIN_PASSWORD=historical-expired-password\nWORKER_TOKEN=historical-worker-token\nHUB_BASE_URL=https://example.invalid\n');self.conf.chmod(0o600)
         (self.data/'worker/session').write_text('synthetic-not-a-credential')
         self.target=self.temp/'sealed.tar.gz'
@@ -90,38 +91,54 @@ class ColdMaintenanceTests(unittest.TestCase):
 
     def test_local_control_reserve_stoploss_rearm_and_io_fault(self):
         from unittest.mock import patch
-        from hub.control_space import ControlSpace,rearm_offline
+        from hub.control_space import ControlSpace,rearm_offline,GROUP_BYTES,RESERVE_BYTES,INODES_PER_GROUP
         ctl=ControlSpace(self.db);self.assertTrue(ctl.valid())
+        self.assertEqual(ctl.status()['reserved_bytes'],RESERVE_BYTES)
+        self.assertEqual(ctl.status()['reserved_inodes'],2*INODES_PER_GROUP)
+        receipt_stat=ctl.receipt_reserve.stat()
+        receipt_inode_ids={p.stat().st_ino for p in ctl.receipt_inodes.iterdir()}
+        self.assertEqual(len(receipt_inode_ids),INODES_PER_GROUP)
+        self.assertEqual(receipt_stat.st_size,GROUP_BYTES)
         admission(self.db,'begin',EPOCH)
         # Total I/O failure cannot acknowledge a stop that never committed.
         with patch.object(ControlSpace,'available',side_effect=OSError('fixture EIO')):
             with self.assertRaises(OSError):admission(self.db,'local-stop',EPOCH)
         self.assertFalse(self.store.settings()['paused']);self.assertTrue(ctl.valid())
         # Simulate low-space detection without filling the actual host disk.
-        with patch.object(ControlSpace,'available',return_value=(0,1000)):
+        with patch.object(ControlSpace,'available',return_value=(0,0)):
             with self.assertRaises(ValueError):admission(self.db,'local-stop','f'*32)
             self.assertTrue(ctl.valid())
             admission(self.db,'local-stop',EPOCH)
             admission(self.db,'local-revoke-client',EPOCH,client='old-client')
         self.assertFalse(ctl.reserve.exists());self.assertTrue(ctl.spent.exists())
+        self.assertFalse(list(ctl.stop_inodes.iterdir()))
+        self.assertTrue(ctl.group_valid('admin_reconcile'))
+        self.assertEqual(ctl.receipt_reserve.stat().st_ino,receipt_stat.st_ino)
+        self.assertEqual({p.stat().st_ino for p in ctl.receipt_inodes.iterdir()},receipt_inode_ids)
+        self.assertEqual(ctl.status()['reserved_bytes'],GROUP_BYTES)
+        self.assertEqual(ctl.status()['reserved_inodes'],INODES_PER_GROUP)
         self.assertTrue(self.store.settings()['paused'])
         self.assertEqual((self.data/'worker/session').read_text(),'synthetic-not-a-credential')
-        evidence(self.db);admission(self.db,'seal',EPOCH)
+        evidence(self.db)
+        with patch.object(ControlSpace,'available',return_value=(0,0)):
+            with self.assertRaises(ValueError):admission(self.db,'seal',EPOCH)
+        self.assertTrue(ctl.group_valid('admin_reconcile'))
+        admission(self.db,'seal',EPOCH)
         with self.assertRaises(ValueError):admission(self.db,'release-sealed',EPOCH,reviewed=True,enforce_reserve=True)
         self.assertEqual(mode(self.db),('sealed',EPOCH))
         rearm_offline(self.db.resolve());self.assertTrue(ctl.valid());self.assertFalse(ctl.spent.exists())
+        self.assertEqual(ctl.status()['reserved_bytes'],RESERVE_BYTES)
+        self.assertEqual(ctl.status()['reserved_inodes'],2*INODES_PER_GROUP)
         admission(self.db,'release-sealed',EPOCH,reviewed=True,enforce_reserve=True)
         self.assertEqual(mode(self.db)[0],'open')
         self.assertTrue(self.store.settings()['paused'])
         with self.assertRaises(ValueError):rearm_offline(self.db.resolve())
 
     def test_archive_checks_actual_cold_managed_state(self):
-        from worker.admin_store import SkillManager,validate_cold_snapshot,AdminFault
-        managed=self.data/'managed';managed.mkdir(mode=0o755);managed.chmod(0o755)
-        manager=SkillManager(managed);old=manager.instance_id;manager.close()
-        lock=managed/'private/supervisor.lock';lock.touch(mode=0o600);lock.chmod(0o600)
-        delivery=managed/'private/delivery';delivery.mkdir(exist_ok=True,mode=0o700);delivery.chmod(0o700)
-        proof=validate_cold_snapshot(managed)
+        from worker.admin_store import validate_cold_snapshot,AdminFault
+        managed=self.managed
+        proof=validate_cold_snapshot(managed);old=proof['instance_id']
+        delivery=managed/'private/delivery'
         self.seal();pending=delivery/'pending.json';pending.write_text('unreconciled')
         with self.assertRaises(AdminFault):archive(self.root,self.target,VERSION)
         self.assertFalse(self.target.exists());self.assertEqual(mode(self.db),('sealed',EPOCH))
@@ -131,9 +148,176 @@ class ColdMaintenanceTests(unittest.TestCase):
         with self.assertRaises(AdminFault):verify_source(self.root,self.target)
         restore(self.target,self.output,offline=True)
         recovered=self.output/'data/managed';after=validate_cold_snapshot(recovered)
-        self.assertEqual(after,proof)
-        identity=json.loads((recovered/'private/identity.json').read_text())
-        self.assertNotEqual(identity['instance_id'],old);self.assertIn(old,identity['previous_instances'])
+        self.assertEqual({k:v for k,v in after.items() if k not in ('instance_id','previous_instances')},
+                         {k:v for k,v in proof.items() if k not in ('instance_id','previous_instances')})
+        self.assertNotEqual(after['instance_id'],old);self.assertIn(old,after['previous_instances'])
+
+    def test_missing_or_independently_valid_wrong_worker_volume_refuses_snapshot(self):
+        from worker.admin_store import validate_cold_snapshot
+        self.seal()
+        original=self.temp/'original-managed';self.managed.rename(original)
+        with self.assertRaisesRegex(ValueError,'no verified cold Worker volume'):
+            archive(self.root,self.target,VERSION)
+        self.assertFalse(self.target.exists())
+        other=self.temp/'other-managed';wrong=create_managed(other)
+        self.assertIsNotNone(validate_cold_snapshot(other));self.assertNotEqual(wrong['instance_id'],self.initial_managed['instance_id'])
+        other.rename(self.managed)
+        with self.assertRaisesRegex(ValueError,'Cold Worker instance'):
+            archive(self.root,self.target,VERSION)
+        self.assertFalse(self.target.exists())
+        self.managed.rename(other);original.rename(self.managed)
+        self.assertIsNotNone(archive(self.root,self.target,VERSION))
+
+    def test_individually_valid_but_mixed_archive_refuses_restore(self):
+        from hub.recovery_admin import inventory,_tarinfo,MANIFEST
+        self.seal()
+        genuine=self.temp/'correct-worker';self.managed.rename(genuine)
+        other=create_managed(self.managed)
+        # Construct a synthetic archive whose own manifest and every file
+        # checksum are correct, but whose DB and Worker came from different
+        # legitimate instances. Byte-only verification cannot detect this.
+        # Ensure fixture connections have really closed before harvesting a
+        # coherent cold DB/WAL; sqlite connection context alone does not close.
+        import gc
+        gc.collect()
+        con=sqlite3.connect(self.db)
+        try:self.assertEqual(con.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0],0)
+        finally:con.close()
+        gc.collect()
+        entries=inventory(self.root)
+        raw=json.dumps({'format':1,'version':VERSION,'epoch':EPOCH,'legacy':False,'entries':entries,'managed':other}).encode()
+        bad=self.temp/'mixed-valid-bytes.tar.gz'
+        with tarfile.open(bad,'w:gz') as tar:
+            for entry in entries:
+                info=_tarinfo(entry)
+                if info.isreg():
+                    with (self.root/entry['path']).open('rb') as f:tar.addfile(info,f)
+                else:tar.addfile(info)
+            info=tarfile.TarInfo(MANIFEST);info.mode=0o600;info.size=len(raw);tar.addfile(info,io.BytesIO(raw))
+        bad.chmod(0o600);self.assertEqual(verify(bad)['managed'],other)
+        with self.assertRaisesRegex(ValueError,'Cold Worker instance'):
+            restore(bad,self.output,offline=True)
+        self.assertFalse(self.output.exists())
+        self.assertFalse(list(self.temp.glob('.agent-hub-restore-*')))
+
+    def test_same_instance_incorrect_inventory_refuses_snapshot(self):
+        self.seal()
+        with sqlite3.connect(self.db) as c:
+            inventory=json.loads(c.execute('SELECT inventory FROM mgmt_worker').fetchone()[0])
+            inventory['generation']='e'*64
+            c.execute('UPDATE mgmt_worker SET inventory=?',(json.dumps(inventory),))
+        with self.assertRaisesRegex(ValueError,'Cold Worker inventory'):
+            archive(self.root,self.target,VERSION)
+        self.assertFalse(self.target.exists())
+
+    def test_cross_bound_actual_management_receipt_and_restored_lineage(self):
+        from worker.admin_store import SkillManager,validate_cold_snapshot
+        from hub.admin_protocol import fingerprint,PACKAGE_DIGESTS
+        from hub.management import Management
+        with sqlite3.connect(self.db) as c:restore_epoch=c.execute('SELECT restore_epoch FROM mgmt_meta').fetchone()[0]
+        m=SkillManager(self.managed,restore_epoch=restore_epoch)
+        try:
+            before=m.snapshot();op_id='d'*32
+            payload={'skill_id':'tdd','package_digest':PACKAGE_DIGESTS['tdd'],'expected_generation':before['generation']}
+            fp=fingerprint('skills.install',payload)
+            intent=m.prepare('skills.install',payload,op_id,fp)
+            permit={k:intent[k] for k in ('op_id','fingerprint','instance_id','boot_id','before','after')}
+            permit.update(permit_id='e'*32,expires_at=int(time.time())+30,restore_epoch=restore_epoch)
+            # Real validated protected effect plus actual Hub worker_finish
+            # implementation; only the claim/permit setup is synthetic SQL.
+            receipt=m.apply(intent,permit)
+            self.assertEqual(receipt['outcome'],'committed_confirmed')
+            stamp=int(time.time());claim='f'*32
+            with sqlite3.connect(self.db) as c:
+                c.execute("INSERT INTO mgmt_worker VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (m.instance_id,m.boot_id,stamp,VERSION,'2.192.0','sha256:'+64*'1',1,1,json.dumps(before),EPOCH,1,0))
+                c.execute("""INSERT INTO mgmt_ops(op_id,actor_kind,actor_key,request_id,fingerprint,operation,payload,expected_revision,catalog_generation,restore_epoch,state,created,deadline,instance_id,boot_id,claim_id,permit_id,permit_expires,before_ref,after_ref) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (op_id,'owner','owner','fixture-receipt',fp,'skills.install',json.dumps(payload),0,0,restore_epoch,'permit_issued',stamp,stamp+30,m.instance_id,m.boot_id,claim,permit['permit_id'],permit['expires_at'],json.dumps(intent['before']),json.dumps(intent['after'])))
+            ack=Management(self.store).worker_finish({'instance_id':m.instance_id,'boot_id':m.boot_id,'op_id':op_id,'claim_id':claim,'fingerprint':fp,'receipt':receipt})
+            self.assertEqual(ack['state'],'committed_confirmed')
+        finally:m.close()
+        self.seal()
+        actual=archive(self.root,self.target,VERSION)
+        self.assertEqual(actual['managed']['journal'][0]['receipt_digest'],ack['receipt_digest'])
+        self.assertEqual(verify_source(self.root,self.target),actual)
+        # A cold Hub can be structurally valid yet hold the wrong confirmed
+        # receipt. The consistency check must reject the paired snapshot.
+        with sqlite3.connect(self.db) as c:
+            c.execute('UPDATE mgmt_receipts SET receipt_digest=?',('0'*64,))
+        with self.assertRaisesRegex(ValueError,'receipt differs'):
+            archive(self.root,self.temp/'wrong-receipt.tar.gz',VERSION)
+        with self.assertRaisesRegex(ValueError,'receipt differs'):
+            verify_source(self.root,self.target)
+        # The previously verified real snapshot still restores. New identity
+        # can seal again; historical journal/receipt identities remain linked.
+        restore(self.target,self.output,offline=True)
+        rdb=self.output/'data/hub/hub.sqlite3';epoch=mode(rdb)[1]
+        evidence(rdb,epoch);admission(rdb,'release-recovery',epoch,reviewed=True,restored=True)
+        new_epoch='9'*32;admission(rdb,'begin',new_epoch);evidence(rdb,new_epoch);admission(rdb,'seal',new_epoch)
+        new_archive=archive(self.output,self.temp/'restored-lineage.tar.gz',VERSION)
+        self.assertEqual(new_archive['managed']['journal'],actual['managed']['journal'])
+        self.assertIn(actual['managed']['instance_id'],new_archive['managed']['previous_instances'])
+
+    def test_no_permit_journal_requires_exact_hub_noeffect_commitment(self):
+        from worker.admin_store import SkillManager
+        from hub.admin_protocol import fingerprint,PACKAGE_DIGESTS
+        from hub.management import Management
+        with sqlite3.connect(self.db) as c:restore_epoch=c.execute('SELECT restore_epoch FROM mgmt_meta').fetchone()[0]
+        m=SkillManager(self.managed,restore_epoch=restore_epoch)
+        try:
+            before=m.snapshot();op_id='d'*32;claim='f'*32;stamp=int(time.time())
+            payload={'skill_id':'tdd','package_digest':PACKAGE_DIGESTS['tdd'],'expected_generation':before['generation']}
+            fp=fingerprint('skills.install',payload);intent=m.prepare('skills.install',payload,op_id,fp)
+            # Hub issued permission but Worker never received/persisted it.
+            proof=m.reconcile(op_id);self.assertEqual(proof['permit_id'],'');self.assertFalse(proof['applied'])
+            with sqlite3.connect(self.db) as c:
+                c.execute("INSERT INTO mgmt_worker VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (m.instance_id,m.boot_id,stamp,VERSION,'2.192.0','sha256:'+64*'1',1,1,json.dumps(before),EPOCH,1,0))
+                c.execute("""INSERT INTO mgmt_ops(op_id,actor_kind,actor_key,request_id,fingerprint,operation,payload,expected_revision,catalog_generation,restore_epoch,state,created,deadline,instance_id,boot_id,claim_id,permit_id,permit_expires,before_ref,after_ref) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (op_id,'owner','owner','fixture-no-ack',fp,'skills.install',json.dumps(payload),0,0,restore_epoch,'permit_issued',stamp,stamp+30,m.instance_id,m.boot_id,claim,'e'*32,stamp+30,json.dumps(intent['before']),json.dumps(intent['after'])))
+            ans=Management(self.store).worker_no_effect({'instance_id':m.instance_id,'boot_id':m.boot_id,'op_id':op_id,'claim_id':claim,'fingerprint':fp,'before':intent['before'],'journal_commitment':proof['journal_commitment']})
+            self.assertEqual(ans['state'],'failed_no_effect')
+            m.acknowledge_reconciliation(op_id,proof)
+        finally:m.close()
+        self.seal();snapshot=archive(self.root,self.target,VERSION)
+        self.assertEqual(snapshot['managed']['journal'][0]['permit_id'],'')
+        with sqlite3.connect(self.db) as c:
+            self.assertIsNone(c.execute('SELECT 1 FROM mgmt_receipts').fetchone())
+            c.execute("UPDATE mgmt_ops SET result='{}'")
+        with self.assertRaisesRegex(ValueError,'without exact durable no-effect'):
+            archive(self.root,self.temp/'bad-noeffect.tar.gz',VERSION)
+        with sqlite3.connect(self.db) as c:c.execute('DELETE FROM mgmt_ops')
+        with self.assertRaisesRegex(ValueError,'does not match terminal Hub operation'):
+            archive(self.root,self.temp/'missing-op.tar.gz',VERSION)
+
+    def test_restore_handoff_private_proof_rejects_wrong_volume_or_epoch(self):
+        from hub.recovery_admin import check_recovery,RECOVERY_PROOF
+        self.seal();archive(self.root,self.target,VERSION);restore(self.target,self.output,offline=True)
+        check_recovery(self.output)
+        recovered=self.output/'data/managed';original=self.temp/'recovered-original';recovered.rename(original)
+        wrong=self.temp/'recovered-wrong';create_managed(wrong);wrong.rename(recovered)
+        with self.assertRaisesRegex(ValueError,'verified recovery proof'):check_recovery(self.output)
+        recovered.rename(wrong);original.rename(recovered)
+        mark=self.output/'data/hub'/RECOVERY_PROOF
+        self.assertEqual(mark.stat().st_mode&0o777,0o600)
+        original_marker=mark.read_bytes();value=json.loads(original_marker);value['epoch']='f'*32;mark.write_text(json.dumps(value))
+        with self.assertRaisesRegex(ValueError,'digest differs|different epoch'):check_recovery(self.output)
+        mark.write_bytes(original_marker);check_recovery(self.output)
+        mark.unlink()
+        with self.assertRaises(OSError):check_recovery(self.output)
+        # The local release cannot bypass a validated installer handoff.
+        rdb=self.output/'data/hub/hub.sqlite3';epoch=mode(rdb)[1];evidence(rdb,epoch)
+        with self.assertRaises(OSError):admission(rdb,'release-recovery',epoch,reviewed=True,restored=True)
+        self.assertEqual(mode(rdb)[0],'recovery')
+        mark.write_bytes(original_marker);mark.chmod(0o600)
+        with sqlite3.connect(rdb) as c:
+            inv=json.loads(c.execute('SELECT inventory FROM mgmt_worker').fetchone()[0]);inv['generation']='d'*64
+            c.execute('UPDATE mgmt_worker SET inventory=?',(json.dumps(inv),))
+        with self.assertRaisesRegex(ValueError,'Cold Worker inventory'):
+            admission(rdb,'release-recovery',epoch,reviewed=True,restored=True)
+        self.assertEqual(mode(rdb)[0],'recovery')
+        evidence(rdb,epoch);admission(rdb,'release-recovery',epoch,reviewed=True,restored=True)
+        self.assertEqual(mode(rdb)[0],'open')
 
     def test_unknown_management_operation_blocks_seal(self):
         admission(self.db,'begin',EPOCH);evidence(self.db)
@@ -193,15 +377,95 @@ class ColdMaintenanceTests(unittest.TestCase):
         self.assertFalse(list(self.temp.glob('.agent-hub-restore-*')))
 
     def test_modern_upgrade_keeps_existing_auth_but_recovery_closed(self):
+        import asyncio
+        from hub.auth import OAuth
+        from hub.admin_auth import create_family
+        from hub.admin_protocol import GROUPS
+        oauth=OAuth(self.store,'https://example.invalid','historical-expired-password')
+        stamp=int(time.time())
+        with self.store.db(True) as c:
+            c.execute('UPDATE mgmt_meta SET enabled=1')
+            family=create_family(c,'old-client',['jobs','offline_access','worker.manage'],stamp,
+                groups=GROUPS,expires=stamp+3600,approval_hash='a'*64)
+            tokens=oauth._issue(c,'old-client',['jobs','offline_access','worker.manage'],stamp,family)
+            c.execute('INSERT INTO auth VALUES(?,?,?,?)',('pending','mgmt-pending',json.dumps({'client_id':'old-client','params':{'scopes':['jobs','worker.manage']}}),stamp+3600))
+            c.execute('INSERT INTO auth VALUES(?,?,?,?)',('code','mgmt-code',json.dumps({'client_id':'old-client','scopes':['jobs','worker.manage'],'management':{'approved':True}}),stamp+3600))
+        old=asyncio.run(oauth.load_access_token(tokens.access_token));self.assertIn('worker.manage',old.scopes)
         self.seal();archive(self.root,self.target,VERSION)
         prepare_upgrade(self.root,self.target)
         self.assertEqual(mode(self.db)[0],'recovery')
         with self.assertRaises(ValueError):self.store.submit('must not run','synthetic')
-        with sqlite3.connect(self.db) as c:self.assertEqual(c.execute("SELECT COUNT(*) FROM auth WHERE kind='access'").fetchone()[0],1)
+        with sqlite3.connect(self.db) as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM auth WHERE kind='access'").fetchone()[0],2)
+            self.assertIsNone(c.execute("SELECT 1 FROM auth WHERE key IN ('mgmt-pending','mgmt-code')").fetchone())
+            self.assertEqual(c.execute('SELECT enabled FROM mgmt_meta').fetchone()[0],0)
+        down=asyncio.run(oauth.load_access_token(tokens.access_token));self.assertEqual(set(down.scopes),{'jobs','offline_access'})
+        # Even if a later owner enables the same image combination, the old
+        # family cannot revive its old management grant.
+        with sqlite3.connect(self.db) as c:c.execute('UPDATE mgmt_meta SET enabled=1')
+        down=asyncio.run(oauth.load_access_token(tokens.access_token));self.assertNotIn('worker.manage',down.scopes)
+
+    def test_modern_inplace_release_checks_actual_new_worker_inventory(self):
+        self.seal();archive(self.root,self.target,VERSION);prepare_upgrade(self.root,self.target)
+        epoch=mode(self.db)[1];evidence(self.db,epoch)
+        # Same persistent Worker instance can nevertheless point at an older
+        # generation; an epoch-only binding would incorrectly reopen it.
+        with sqlite3.connect(self.db) as c:
+            info=json.loads(c.execute('SELECT inventory FROM mgmt_worker').fetchone()[0]);info['generation']='a'*64
+            c.execute('UPDATE mgmt_worker SET inventory=?',(json.dumps(info),))
+        with self.assertRaisesRegex(ValueError,'sealed in-place generation'):
+            admission(self.db,'release-recovery',epoch,reviewed=True,restored=True)
+        self.assertEqual(mode(self.db)[0],'recovery')
+        evidence(self.db,epoch);admission(self.db,'release-recovery',epoch,reviewed=True,restored=True)
+        self.assertEqual(mode(self.db)[0],'open')
+
+    def test_modern_inplace_same_instance_and_generation_but_older_journal_refused(self):
+        from worker.admin_store import SkillManager,validate_cold_snapshot
+        from hub.admin_protocol import fingerprint
+        from hub.management import Management
+        wrong=self.temp/'same-instance-old-journal'
+        # Copy a truly older, valid managed volume before a no-effect read
+        # receipt. Its active generation and instance will stay identical.
+        shutil.copytree(self.managed,wrong,symlinks=True)
+        old=validate_cold_snapshot(wrong)
+        with sqlite3.connect(self.db) as c:restore_epoch=c.execute('SELECT restore_epoch FROM mgmt_meta').fetchone()[0]
+        m=SkillManager(self.managed,restore_epoch=restore_epoch)
+        try:
+            before=m.snapshot();op_id='d'*32;stamp=int(time.time());claim='f'*32
+            payload={};fp=fingerprint('storage.inspect',payload)
+            intent=m.prepare('storage.inspect',payload,op_id,fp)
+            permit={k:intent[k] for k in ('op_id','fingerprint','instance_id','boot_id','before','after')}
+            permit.update(permit_id='e'*32,expires_at=stamp+30,restore_epoch=restore_epoch)
+            receipt=m.apply(intent,permit)
+            self.assertEqual(receipt['outcome'],'committed_confirmed')
+            self.assertEqual(intent['before'],intent['after'])
+            with sqlite3.connect(self.db) as c:
+                c.execute("INSERT INTO mgmt_worker VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (m.instance_id,m.boot_id,stamp,VERSION,'2.192.0','sha256:'+64*'1',1,1,json.dumps(before),EPOCH,1,0))
+                c.execute("""INSERT INTO mgmt_ops(op_id,actor_kind,actor_key,request_id,fingerprint,operation,payload,expected_revision,catalog_generation,restore_epoch,state,created,deadline,instance_id,boot_id,claim_id,permit_id,permit_expires,before_ref,after_ref) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (op_id,'owner','owner','fixture-inspect',fp,'storage.inspect',json.dumps(payload),0,0,restore_epoch,'permit_issued',stamp,stamp+30,m.instance_id,m.boot_id,claim,permit['permit_id'],permit['expires_at'],json.dumps(intent['before']),json.dumps(intent['after'])))
+            ack=Management(self.store).worker_finish({'instance_id':m.instance_id,'boot_id':m.boot_id,'op_id':op_id,'claim_id':claim,'fingerprint':fp,'receipt':receipt})
+            self.assertEqual(ack['state'],'committed_confirmed')
+        finally:m.close()
+        new=validate_cold_snapshot(self.managed)
+        self.assertEqual(new['instance_id'],old['instance_id']);self.assertEqual(new['generation'],old['generation'])
+        self.assertEqual((old['journal_count'],new['journal_count']),(0,1));self.assertNotEqual(new['journal_digest'],old['journal_digest'])
+        self.seal();archive(self.root,self.target,VERSION);prepare_upgrade(self.root,self.target)
+        epoch=mode(self.db)[1];correct=self.temp/'correct-managed-new-journal';self.managed.rename(correct);wrong.rename(self.managed)
+        # This evidence is derived from the actual older volume, not a
+        # hand-edited hash. Stale journal alone is sufficient to fail closed.
+        evidence(self.db,epoch)
+        with self.assertRaisesRegex(ValueError,'sealed in-place generation'):
+            admission(self.db,'release-recovery',epoch,reviewed=True,restored=True)
+        self.assertEqual(mode(self.db)[0],'recovery')
+        self.managed.rename(wrong);correct.rename(self.managed)
+        evidence(self.db,epoch);admission(self.db,'release-recovery',epoch,reviewed=True,restored=True)
+        self.assertEqual(mode(self.db)[0],'open')
 
     def test_legacy_cold_restore_uses_new_worker_token_and_auth_gate(self):
         with sqlite3.connect(self.db) as c:
             for (table,) in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'mgmt_*'").fetchall():c.execute('DROP TABLE '+table)
+        self.managed.rename(self.temp/'legacy-excluded-managed')
         self.assertEqual(protocol(self.db),'legacy')
         self.assertEqual(prepare_legacy(self.root,EPOCH),EPOCH)
         self.assertEqual(sealed_state(self.root,legacy=True),EPOCH)
@@ -212,6 +476,37 @@ class ColdMaintenanceTests(unittest.TestCase):
             self.assertEqual(c.execute('SELECT kind FROM auth').fetchall(),[('client',)])
             lock=json.loads(c.execute("SELECT value FROM settings WHERE key='backup_lock'").fetchone()[0]);self.assertNotEqual(lock,EPOCH)
         self.assertNotIn('historical-worker-token',(self.output/'.env').read_text())
+        from hub.recovery_admin import check_recovery
+        check_recovery(self.output)
+        # Migrate the older restored DB to candidate schema while the legacy
+        # backup lock remains. Only an empty first managed inventory is valid.
+        Store(path);epoch=mode(path)[1];create_managed(self.output/'data/managed');evidence(path,epoch)
+        admission(path,'release-recovery',epoch,reviewed=True,restored=True)
+        self.assertEqual(mode(path)[0],'open')
+
+    def test_legacy_inplace_requires_reviewed_binding_before_candidate_release(self):
+        with sqlite3.connect(self.db) as c:
+            for (table,) in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'mgmt_*'").fetchall():c.execute('DROP TABLE '+table)
+        self.managed.rename(self.temp/'legacy-inplace-excluded-managed')
+        prepare_legacy(self.root,EPOCH)
+        archive(self.root,self.target,'0.3.4',legacy=True)
+        # A separately copied, perfectly valid old locked DB started directly
+        # with candidate code (bypassing verified upgrade) remains recovery.
+        bypass=self.temp/'unreviewed';shutil.copytree(self.root,bypass,symlinks=True)
+        bdb=bypass/'data/hub/hub.sqlite3';Store(bdb)
+        create_managed(bypass/'data/managed');bepoch=mode(bdb)[1];evidence(bdb,bepoch)
+        with self.assertRaisesRegex(ValueError,'no durable reviewed binding'):
+            admission(bdb,'release-recovery',bepoch,reviewed=True,restored=True)
+        self.assertEqual(mode(bdb)[0],'recovery')
+        # Reviewed in-place legacy upgrade binds the old physical gate. New
+        # admission epoch differs; ordinary jobs credentials are retained.
+        prepare_upgrade(self.root,self.target)
+        Store(self.db);epoch=mode(self.db)[1];self.assertNotEqual(epoch,EPOCH)
+        create_managed(self.managed);evidence(self.db,epoch)
+        with sqlite3.connect(self.db) as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM auth WHERE kind='access'").fetchone()[0],1)
+        admission(self.db,'release-recovery',epoch,reviewed=True,restored=True)
+        self.assertEqual(mode(self.db)[0],'open')
 
     def test_shell_keeps_gate_when_archive_fails_and_leaves_stopped(self):
         # Fake only Docker control; gate, verification and archive use actual
@@ -236,7 +531,7 @@ elif [[ "$2" == start ]]; then
   echo running > "$STATE"
 elif [[ "$2" == run ]]; then
   while [[ "$1" != hub.maintenance ]]; do shift; done; shift
-  if [[ "$1" == seal ]]; then "$PYTHON" -c 'import sys;from test_backup_v040 import evidence;evidence(sys.argv[1],sys.argv[2])' "$HUB_DB" "$2"; fi
+  if [[ "$1" == seal ]]; then "$PYTHON" -c 'import sys;from fixtures import evidence;evidence(sys.argv[1],sys.argv[2])' "$HUB_DB" "$2"; fi
   "$PYTHON" -m hub.maintenance "$@"
 fi
 ''');docker.chmod(0o755)

@@ -22,7 +22,7 @@ def admit(c,kind="new"):
     # Central store write gate. Only already leased receipts and controlled
     # tightening/revocation enter while freezing; sealed/recovery are offline.
     mode=admission(c)["mode"]
-    if mode=="open" or mode=="freezing" and kind in ("reconcile","recovery_observe","sweep") or mode=="recovery" and kind=="recovery_observe":return
+    if mode=="open" or mode=="freezing" and kind in ("delivery","heartbeat","admin_reconcile","admin_reconcile_check","recovery_observe","sweep","maintenance") or mode=="recovery" and kind=="recovery_observe":return
     raise ValueError("Inbound writes frozen: "+mode)
 def init_schema(c):
     # Called inside Store's initialization transaction; avoid executescript's
@@ -65,6 +65,11 @@ def init_schema(c):
     c.execute("INSERT OR IGNORE INTO mgmt_admission(id,mode,epoch) VALUES(1,?,?)",(initial,uid()))
     from .admin_auth import init_auth_schema
     init_auth_schema(c)
+def invalidate_quiescence(c):
+    # Management receipts can change durable terminal journal evidence even
+    # with identical Skill generation. Require a new actual Worker report.
+    c.execute("UPDATE mgmt_worker SET quiescent=0 WHERE id=1")
+    c.execute("UPDATE mgmt_admission SET worker_quiescent='{}' WHERE id=1")
 def bump(c,catalog=False):
     c.execute("UPDATE mgmt_meta SET revision=revision+1,catalog_generation=catalog_generation+? WHERE id=1",(int(catalog),))
     c.execute("UPDATE mgmt_admission SET worker_quiescent='{}' WHERE id=1")
@@ -76,11 +81,21 @@ def audit(c,actor,effect,target="",state="recorded",detail=None):
     # Compact audit text separately from the durable operation/receipt records.
     c.execute("DELETE FROM mgmt_audit WHERE created<? AND target NOT IN (SELECT op_id FROM mgmt_ops WHERE finished IS NULL)",(now()-90*86400,))
     c.execute("DELETE FROM mgmt_audit WHERE seq IN (SELECT seq FROM mgmt_audit ORDER BY seq DESC LIMIT -1 OFFSET ?) AND target NOT IN (SELECT op_id FROM mgmt_ops WHERE finished IS NULL)",(P.MAX_AUDIT,))
+    # Independent audit text budget. Keep every unresolved target's records;
+    # terminal/proposal/outcome tombstones are not in this retention table.
+    c.execute("""DELETE FROM mgmt_audit WHERE seq IN (
+      SELECT seq FROM (SELECT seq,SUM(length(CAST(detail AS BLOB))+length(CAST(actor_ref AS BLOB))+length(CAST(effect AS BLOB))+length(CAST(target AS BLOB))+length(CAST(state AS BLOB))+64)
+      OVER (ORDER BY seq DESC) AS retained FROM mgmt_audit) WHERE retained>2097152)
+      AND target NOT IN (SELECT op_id FROM mgmt_ops WHERE finished IS NULL)""")
 def health_stop(c,source="task_failure"):
     f=admission(c)
-    if not f["health_fence"]:
-        c.execute("UPDATE mgmt_admission SET health_fence=?,worker_quiescent='{}' WHERE id=1",(enc({"source":source,"time":now(),"epoch":f["epoch"]}),))
-        bump(c);audit(c,"system","health.pause",source,"active")
+    # Rotate the epoch on every newly observed fault. Reports in flight
+    # for an earlier fence cannot become evidence for this one.
+    epoch=uid() if f["mode"]=="open" else f["epoch"]
+    c.execute("UPDATE mgmt_admission SET health_fence=?,epoch=?,worker_quiescent='{}' WHERE id=1",
+              (enc({"source":source,"time":now(),"epoch":epoch}),epoch))
+    c.execute("UPDATE mgmt_worker SET quiescent=0 WHERE id=1")
+    bump(c);audit(c,"system","health.pause",source,"active")
 def active(c):
     return c.execute("SELECT 1 FROM mgmt_ops WHERE state IN ('queued','draining','claimed_no_permit','permit_issued','needs_recovery') LIMIT 1").fetchone() is not None
 def ordinary_blocked(c):
@@ -114,7 +129,7 @@ def sweep(c):
             state="needs_recovery"
             c.execute("UPDATE mgmt_ops SET state=?,result=? WHERE op_id=?",(state,enc({"code":"permit_outcome_unknown"}),r["op_id"]))
         audit(c,"system",r["operation"],r["op_id"],state)
-        c.execute("UPDATE mgmt_admission SET worker_quiescent='{}' WHERE id=1")
+        invalidate_quiescence(c)
 def cfg_snapshot(store,c):
     s=store.settings(c)
     return {k:s[k] for k in P.CONFIG_FIELDS if k in s}
@@ -157,12 +172,17 @@ def _safe_inventory(v):
     if len({x["skill_id"] for x in out})!=len(out):raise ValueError("Duplicate inventory Skill")
     result={**ref,"skills":out}
     if "control_reserve" in v:result["control_reserve"]=_reserve_status(v["control_reserve"])
+    if "journal_digest" in v or "journal_count" in v:
+        result["journal_digest"]=P.pattern(v.get("journal_digest"),P.SHA,"terminal journal digest")
+        result["journal_count"]=P.integer(v.get("journal_count"),0,P.MAX_RECEIPTS,"terminal journal count")
     return result
 def _reserve_status(v):
-    P.exact_fields(v,("state","allocated_bytes","required_bytes"))
+    P.exact_fields(v,("state","allocated_bytes","required_bytes","allocated_inodes","required_inodes"))
     if v["state"] not in ("held","released","release_pending","allocation_unavailable","missing_unknown","invalid"):raise ValueError("Invalid Worker reserve state")
     P.integer(v["allocated_bytes"],0,32*1024*1024,"physical reserve")
     if v["required_bytes"]!=8*1024*1024 or (v["state"]=="held" and v["allocated_bytes"]<v["required_bytes"]):raise ValueError("Inconsistent Worker reserve")
+    P.integer(v["allocated_inodes"],0,32,"reserved inodes")
+    if v["required_inodes"]!=32 or v["state"]=="held" and v["allocated_inodes"]!=32 or v["state"] in ("released","allocation_unavailable") and (v["allocated_inodes"] or v["allocated_bytes"]):raise ValueError("Inconsistent Worker inode reserve")
     return dict(v)
 
 def _validated_result(operation,v,expected):
@@ -221,7 +241,7 @@ def owner_nonce(csrf,scope,expires=None):
     sig=hmac.new(csrf.encode(),(scope+"|"+raw).encode(),hashlib.sha256).hexdigest()
     return raw+"."+sig
 
-def _consume_nonce(c,actor,scope,nonce):
+def _consume_nonce(c,actor,scope,nonce,before_write=None):
     if not isinstance(nonce,str) or len(nonce)>160:raise ValueError("Fresh owner confirmation required")
     parts=nonce.split(".")
     if len(parts)!=3 or not parts[0].isdecimal():raise ValueError("Invalid owner confirmation")
@@ -231,6 +251,7 @@ def _consume_nonce(c,actor,scope,nonce):
     if not hmac.compare_digest(expected,parts[2]):raise ValueError("Owner confirmation changed")
     key=key_hash(actor["session_key"]+"|"+nonce)
     if c.execute("SELECT 1 FROM mgmt_owner_nonce WHERE nonce_hash=?",(key,)).fetchone():raise ValueError("Owner confirmation already used")
+    if before_write:before_write()
     c.execute("DELETE FROM mgmt_owner_nonce WHERE expires<?",(now(),))
     if c.execute("SELECT COUNT(*) FROM mgmt_owner_nonce").fetchone()[0]>=256:raise ValueError("Owner confirmation budget")
     c.execute("INSERT INTO mgmt_owner_nonce VALUES(?,?)",(key,expiry))
@@ -256,6 +277,33 @@ def _risk(operation,payload,s):
             if k in ("max_turns","timeout","concurrency","daily_limit") and v>s[k]:return True
             if k in ("context_window","effort","context_mode") and v!=s[k]:return True
     return False
+MANAGEMENT_TOTAL=16*1024*1024
+MANAGEMENT_NEW=12*1024*1024
+def management_usage(c):
+    """Budget both logical persisted fields and SQLite b-tree/index pages.
+    Keep tombstones; neither deleting receipts nor pretending logical bytes
+    are physical disk use is an acceptable way to reopen this gate."""
+    names=[r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND substr(name,1,5)='mgmt_'")]
+    if not names:raise ValueError("Management schema unavailable")
+    logical=0
+    for name in names:
+        if not re.fullmatch(r"mgmt_[a-z_]+",name):raise ValueError("Invalid management schema")
+        cols=[r[1] for r in c.execute(f'PRAGMA table_info("{name}")')]
+        if not all(re.fullmatch(r"[a-z_]+",x) for x in cols):raise ValueError("Invalid management columns")
+        expr="+".join(f'COALESCE(length(CAST("{x}" AS BLOB)),0)' for x in cols)
+        logical+=c.execute(f'SELECT COALESCE(SUM({expr}),0) FROM "{name}"').fetchone()[0]
+    names.extend(r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='index' AND substr(tbl_name,1,5)='mgmt_'"))
+    # dbstat equality constraints visit only these b-trees, not potentially
+    # large ordinary task/artifact storage. Include auto/custom indexes.
+    physical=sum(c.execute("SELECT COALESCE(SUM(pgsize),0) FROM dbstat WHERE name=?",(name,)).fetchone()[0] for name in names)
+    if not physical:raise ValueError("Management page accounting unavailable")
+    return {"logical_bytes":logical,"page_bytes":physical,"new_limit":MANAGEMENT_NEW,"total_limit":MANAGEMENT_TOTAL}
+def ensure_management_budget(c):
+    try:v=management_usage(c)
+    except Exception as exc:raise ValueError("Management budget cannot be established") from exc
+    if max(v["logical_bytes"],v["page_bytes"])>=MANAGEMENT_NEW:
+        raise ValueError("Management ledger budget reached; reserved control space remains")
+    return v
 def _limit(store,c,proposal=False):
     # Hard cap irreversible record count; never purge receipts to allow replay.
     if shutil.disk_usage(store.path.parent).free<32*1024*1024:raise ValueError("Management storage reserve reached")
@@ -264,8 +312,7 @@ def _limit(store,c,proposal=False):
     if proposal and (c.execute("SELECT COUNT(*) FROM mgmt_proposals").fetchone()[0]>=P.MAX_PROPOSALS or
                      c.execute("SELECT COUNT(*) FROM mgmt_proposals WHERE state='awaiting_approval' AND expires>=?",(now(),)).fetchone()[0]>=32):
         raise ValueError("Proposal ledger or pending budget full")
-    amount=c.execute("SELECT COALESCE(SUM(length(payload)+length(result)),0) FROM mgmt_ops").fetchone()[0]
-    if amount>16*1024*1024:raise ValueError("Management ledger byte budget reached")
+    ensure_management_budget(c)
 def _read_page(rows,body,key="items"):
     out=[]
     for r in rows:
@@ -322,7 +369,7 @@ class Management:
                     return {"proposal_id":p["proposal_id"],"state":p["state"],"approval_required":p["state"]=="awaiting_approval"}
                 return P.bound(self._read(c,actor,operation,payload),P.PUBLIC_RESULT_LIMIT,"Management response")
         P.pattern(request_id,P.REQUEST,"request ID")
-        kind="stoploss" if operation=="queue.pause" else "new"
+        kind="stoploss_check" if operation=="queue.pause" else "new"
         with self.store.db(True,kind=kind) as c:
             actor=resolve_actor(c,token) if token else None
             if actor and actor["kind"]=="jobs":actor={**actor,"key":"jobs:"+actor["key"]}
@@ -364,6 +411,7 @@ class Management:
         fp=P.fingerprint(operation,payload)
         old=self._lookup(c,actor,rid,fp)
         if old:return old if actor["kind"]!="jobs" else {"proposal_id":old["proposal_id"],"state":old["state"],"approval_required":old["state"]=="awaiting_approval"}
+        self.store.control.guard("new")
         _limit(self.store,c,True)
         if c.execute("SELECT COUNT(*) FROM mgmt_proposals WHERE actor_key=? AND state='awaiting_approval' AND expires>=?",(actor["key"],now())).fetchone()[0]>=8:raise ValueError("Actor pending proposal limit")
         pid=uid();t=now()
@@ -372,6 +420,7 @@ class Management:
         audit(c,actor["key"],"proposal."+operation,pid,"awaiting_approval")
         return {"proposal_id":pid,"state":"awaiting_approval","approval_required":True}
     def _create(self,c,actor,operation,payload,rid,revision,proposal_id=None):
+        if operation=="queue.pause":self.store.control.guard("stoploss")
         if operation!="queue.pause":_limit(self.store,c)
         elif c.execute("SELECT COUNT(*) FROM mgmt_ops").fetchone()[0]>=P.MAX_OPS+64:
             delta=apply_config(self.store,c,{"paused":True},actor["key"],"queue.pause")
@@ -401,7 +450,12 @@ class Management:
                 a=admission(c);w=c.execute("SELECT * FROM mgmt_worker WHERE id=1").fetchone()
                 if actor["kind"]!="owner" or not w or not w["compatible"] or not w["quiescent"] or w["uncertain"] or w["seen"]<t-30 or active(c) or self.store.settings(c).get("backup_lock"):
                     raise ValueError("Owner and fresh quiescent recovery evidence required")
+                from .maintenance import _assert_drained,_quiescent
+                _assert_drained(c)
+                _quiescent(c,a["worker_quiescent"],a["epoch"],t)
                 if a["health_fence"]:
+                    f=dec(a["health_fence"]);q=dec(a["worker_quiescent"])
+                    if q["observed_at"]<f["time"]:raise ValueError("Recovery evidence predates health fence")
                     c.execute("UPDATE mgmt_admission SET health_fence='' WHERE id=1");bump(c)
                 result={"health_fence_cleared":True}
             elif operation=="operation.cancel":
@@ -410,15 +464,22 @@ class Management:
                 if target["state"] not in ("queued","draining","claimed_no_permit"):
                     raise ValueError("Cannot cancel after authorization permit or terminal state")
                 c.execute("UPDATE mgmt_ops SET state='cancelled_unapplied',finished=?,result=? WHERE op_id=?",(t,enc({"code":"cancelled_before_permit"}),target["op_id"]))
+                invalidate_quiescence(c)
                 audit(c,actor["key"],target["operation"],target["op_id"],"cancelled_unapplied")
         c.execute("""INSERT INTO mgmt_ops(op_id,actor_kind,actor_key,family_id,grant_epoch,proposal_id,request_id,fingerprint,operation,payload,
           expected_revision,catalog_generation,restore_epoch,state,created,deadline,result,finished)
           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",(oid,actor["kind"],actor["key"],actor.get("family_id"),actor.get("grant_epoch"),proposal_id,rid,fp,operation,enc(payload),revision,m["catalog_generation"],m["restore_epoch"],newstate,t,t+120,enc(result),t if newstate in P.TERMINAL else None))
         audit(c,actor["key"],operation,oid,newstate)
         return _op(c.execute("SELECT * FROM mgmt_ops WHERE op_id=?",(oid,)).fetchone())
+    def owner_catalog_refresh(self,session_key,csrf):
+        # Legacy account catalog is an owner-only diagnostic, including when
+        # the new manager is unavailable. Same write/admission/revision/audit.
+        with self.store.db(True) as c:
+            a=_actor_owner(c,session_key,csrf)
+            self.store._catalog_request(c,a["key"])
     def owner_request(self,session_key,csrf,operation,payload,request_id):
         payload=P.validate_payload(operation,payload);P.pattern(request_id,P.REQUEST,"request ID")
-        with self.store.db(True,kind="stoploss" if operation=="queue.pause" else "new") as c:
+        with self.store.db(True,kind="stoploss_check" if operation=="queue.pause" else "new") as c:
             a=_actor_owner(c,session_key,csrf);m=meta(c)
             if operation=="queue.pause":
                 old=self._lookup(c,a,request_id,P.fingerprint(operation,payload))
@@ -509,8 +570,8 @@ class Management:
             return r
     def owner_deny(self,session_key,csrf,pid):
         P.pattern(pid,P.ID,"proposal ID")
-        with self.store.db(True,kind="stoploss") as c:
-            a=_actor_owner(c,session_key,csrf)
+        with self.store.db(True,kind="stoploss_check") as c:
+            a=_actor_owner(c,session_key,csrf);self.store.control.guard("heartbeat")
             c.execute("UPDATE mgmt_proposals SET state='denied' WHERE proposal_id=? AND state='awaiting_approval'",(pid,))
             audit(c,a["key"],"proposal.deny",pid)
     def owner_view(self,session_key):
@@ -524,9 +585,10 @@ class Management:
             return {"status":status,"proposals":props,"operations":ops,"grants":grants,"inventory":self._read(c,a,"skills.list",{})}
     def owner_enable(self,session_key,csrf,enabled,nonce):
         P.boolean(enabled,"enabled")
-        with self.store.db(True,kind="new" if enabled else "stoploss") as c:
+        with self.store.db(True,kind="new" if enabled else "stoploss_check") as c:
             a=_actor_owner(c,session_key,csrf);m=meta(c)
-            _consume_nonce(c,a,"enable:"+str(int(enabled)),nonce)
+            _consume_nonce(c,a,"enable:"+str(int(enabled)),nonce,
+                None if enabled else lambda:self.store.control.guard("stoploss"))
             if enabled:
                 w=c.execute("SELECT * FROM mgmt_worker WHERE id=1").fetchone()
                 if not w or not w["compatible"] or w["seen"]<now()-30 or w["uncertain"] or dec(w["inventory"]).get("control_reserve",{}).get("state")!="held" or active(c) or not P.IMAGE.fullmatch(m["hub_image_id"]) or not P.IMAGE.fullmatch(m["worker_image_id"]):
@@ -539,8 +601,8 @@ class Management:
     def owner_revoke(self,session_key,csrf,family_id,nonce):
         P.pattern(family_id,P.ID,"family ID")
         from .admin_auth import downgrade_management
-        with self.store.db(True,kind="stoploss") as c:
-            a=_actor_owner(c,session_key,csrf);_consume_nonce(c,a,"revoke:"+family_id,nonce);downgrade_management(c,family_id);audit(c,a["key"],"grant.revoke",family_id,"committed")
+        with self.store.db(True,kind="stoploss_check") as c:
+            a=_actor_owner(c,session_key,csrf);_consume_nonce(c,a,"revoke:"+family_id,nonce,lambda:self.store.control.guard("stoploss"));downgrade_management(c,family_id);audit(c,a["key"],"grant.revoke",family_id,"committed")
     def set_expected_images(self,hub_image,worker_image):
         # Only trusted deployment environment passes local docker inspect IDs.
         # Missing/unverified override disables administrative capability.
@@ -562,6 +624,8 @@ class Management:
             if not isinstance(b[k],str) or len(b[k])>100:raise ValueError("Invalid Worker identity")
         for k in ("quiescent","ordinary_outbox_empty","management_unresolved"):P.boolean(b[k],k)
         inv=_safe_inventory(b["inventory"])
+        if len(inv["skills"])!=2 or "journal_digest" not in inv or "control_reserve" not in inv:
+            raise ValueError("Incomplete protected Worker inventory or terminal receipt evidence")
         with self.store.db(True,kind="recovery_observe") as c:
             m=meta(c);a=admission(c);t=now()
             w=c.execute("SELECT * FROM mgmt_worker WHERE id=1").fetchone()
@@ -612,6 +676,7 @@ class Management:
             if not r:return {"operation":None}
             if not _grant_still_valid(c,r,_scope_for(r["operation"])) or r["expected_revision"]!=m["revision"] or r["catalog_generation"]!=m["catalog_generation"]:
                 c.execute("UPDATE mgmt_ops SET state='failed_no_effect',finished=?,result=? WHERE op_id=?",(now(),enc({"code":"stale_authorization_or_revision"}),r["op_id"]))
+                invalidate_quiescence(c)
                 audit(c,"worker",r["operation"],r["op_id"],"failed_no_effect");return {"operation":None}
             claim=uid()
             c.execute("UPDATE mgmt_ops SET state='claimed_no_permit',instance_id=?,boot_id=?,claim_id=?,deadline=? WHERE op_id=?",(w["instance_id"],w["boot_id"],claim,now()+60,r["op_id"]))
@@ -629,6 +694,7 @@ class Management:
             if r["boot_id"]!=w["boot_id"] or r["state"]!="claimed_no_permit":raise ValueError("Permit unavailable; reconcile only")
             if r["deadline"]<now() or a["mode"]!="open" or a["health_fence"] or self.store.settings(c).get("backup_lock") or self.store.settings(c)["catalog_job"].get("status")=="running" or c.execute("SELECT 1 FROM tasks WHERE status IN ('running','publishing')").fetchone() or w["seen"]<now()-30 or w["gate_epoch"]!=a["epoch"] or not w["quiescent"] or not w["compatible"] or not m["enabled"] or not _grant_still_valid(c,r,_scope_for(r["operation"])) or r["expected_revision"]!=m["revision"] or r["catalog_generation"]!=m["catalog_generation"]:
                 c.execute("UPDATE mgmt_ops SET state='failed_no_effect',finished=?,result=? WHERE op_id=?",(now(),enc({"code":"authorization_or_fence_changed"}),r["op_id"]))
+                invalidate_quiescence(c)
                 audit(c,"worker",r["operation"],r["op_id"],"failed_no_effect");return {"permit":None}
             if before!={k:dec(w["inventory"])[k] for k in ("generation","digest")}:
                 c.execute("UPDATE mgmt_ops SET state='needs_recovery',result=? WHERE op_id=?",(enc({"code":"inventory_mismatch_before_permit"}),r["op_id"]))
@@ -650,18 +716,20 @@ class Management:
             return {"state":r["state"],"receipt_digest":rr["receipt_digest"] if rr else None}
     def worker_abort(self,b):
         P.exact_fields(b,("instance_id","boot_id","op_id","claim_id","fingerprint"))
-        with self.store.db(True,kind="reconcile") as c:
+        with self.store.db(True,kind="admin_reconcile_check") as c:
             r,w=self._claimed(c,b)
             if r["permit_id"]:raise ValueError("A permit exists; durable evidence required")
             if r["state"] in P.TERMINAL:return {"state":r["state"]}
             if r["state"]!="claimed_no_permit":raise ValueError("Invalid claim state")
+            self.store.control.guard("admin_reconcile")
             c.execute("UPDATE mgmt_ops SET state='failed_no_effect',finished=?,result=? WHERE op_id=?",(now(),enc({"code":"prepare_rejected_before_permit"}),r["op_id"]))
+            invalidate_quiescence(c)
             audit(c,"worker",r["operation"],r["op_id"],"failed_no_effect")
             return {"state":"failed_no_effect"}
     def worker_no_effect(self,b):
         P.exact_fields(b,("instance_id","boot_id","op_id","claim_id","fingerprint","journal_commitment","before"))
         P.pattern(b["journal_commitment"],P.SHA,"journal commitment");before=P.snapshot_ref(b["before"])
-        with self.store.db(True,kind="reconcile") as c:
+        with self.store.db(True,kind="admin_reconcile_check") as c:
             r,w=self._claimed(c,b)
             if r["state"] in P.TERMINAL:
                 if r["state"]=="committed_confirmed":raise ValueError("Cannot replace committed receipt")
@@ -675,7 +743,9 @@ class Management:
                     raise ValueError("Uncertain effect requires manual reconciliation")
             state="failed_no_effect"
             if r["state"] not in ("claimed_no_permit","permit_issued","needs_recovery"):raise ValueError("Invalid no-effect state")
+            self.store.control.guard("admin_reconcile")
             c.execute("UPDATE mgmt_ops SET state=?,finished=?,result=? WHERE op_id=?",(state,now(),enc({"code":"worker_proved_no_permit_applied","journal_commitment":b["journal_commitment"]}),r["op_id"]))
+            invalidate_quiescence(c)
             audit(c,"worker",r["operation"],r["op_id"],state)
             return {"state":state}
     def worker_finish(self,b):
@@ -688,7 +758,7 @@ class Management:
         result=P.bound(P.obj(x["result"]),P.RESULT_LIMIT-4096,"Worker management result")
         # Result keys by operation are checked below; never relay arbitrary
         # private Worker output. All actual effects remain fixed vocabulary.
-        with self.store.db(True,kind="reconcile") as c:
+        with self.store.db(True,kind="admin_reconcile_check") as c:
             r,w=self._claimed(c,b);rh=digest({k:v for k,v in x.items() if k!="recovery_boot_id"})
             old=c.execute("SELECT * FROM mgmt_receipts WHERE op_id=?",(r["op_id"],)).fetchone()
             if old:
@@ -700,6 +770,13 @@ class Management:
             if before!=dec(r["before_ref"]):raise ValueError("Receipt before mismatch")
             outcome=x["outcome"]
             if outcome=="needs_recovery":
+                # A recurring unresolved report is evidence, not a fresh
+                # event. Keep its first trusted commitment; wait for terminal
+                # proof or local review. Do not grow a ledger on every poll.
+                prior=dec(r["result"])
+                if r["state"]=="needs_recovery" and prior.get("commitment"):
+                    return {"state":"needs_recovery"}
+                self.store.control.guard("admin_reconcile")
                 c.execute("UPDATE mgmt_ops SET state='needs_recovery',result=? WHERE op_id=?",(enc({"code":"worker_effect_unknown","commitment":x["journal_commitment"]}),r["op_id"]))
                 audit(c,"worker",r["operation"],r["op_id"],outcome);return {"state":outcome}
             if outcome not in ("committed_confirmed","failed_no_effect","rolled_back_confirmed"):raise ValueError("Invalid management outcome")
@@ -710,6 +787,7 @@ class Management:
                 if r["operation"]=="cache.cleanup":
                     if x["applied"]!=(type(result.get("removed_count")) is int and result["removed_count"]>0):raise ValueError("Inconsistent cleanup evidence")
                 elif x["applied"]!=(before!=expected):raise ValueError("Inconsistent effect evidence")
+            self.store.control.guard("admin_reconcile")
             if r["operation"]=="models.refresh" and outcome=="committed_confirmed":
                 P.exact_fields(result,("models",))
                 models=clean_catalog(result["models"])
@@ -723,9 +801,13 @@ class Management:
                 safe=_validated_result(r["operation"],result,expected)
                 if r["operation"].startswith("skills.") and r["operation"]!="skills.verify":
                     clean=_safe_inventory(result)
-                    c.execute("UPDATE mgmt_worker SET inventory=? WHERE id=1",(enc(clean),))
+                    # Receipt proves generation, not current physical reserve;
+                    # next observe provides fresh reserve evidence before claim.
+                    c.execute("UPDATE mgmt_worker SET inventory=?,quiescent=0 WHERE id=1",(enc(clean),))
+                    c.execute("UPDATE mgmt_admission SET worker_quiescent='{}' WHERE id=1")
                 if before!=expected or x["applied"]:bump(c)
             c.execute("INSERT INTO mgmt_receipts VALUES(?,?,?,?,?,?,?,?,?)",(r["op_id"],r["actor_key"],r["request_id"],r["fingerprint"],rh,r["permit_id"],x["journal_commitment"],outcome,now()))
             c.execute("UPDATE mgmt_ops SET state=?,result=?,finished=? WHERE op_id=?",(outcome,enc(safe),now(),r["op_id"]))
+            invalidate_quiescence(c)
             audit(c,"worker",r["operation"],r["op_id"],outcome)
             return {"state":outcome,"receipt_digest":rh}
