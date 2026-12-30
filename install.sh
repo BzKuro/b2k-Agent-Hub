@@ -34,7 +34,7 @@ while (( $# )); do
   esac
 done
 command -v docker >/dev/null && docker compose version >/dev/null 2>&1 || { echo "请先安装 Docker Engine 和 Compose v2（兼容 1Panel）。"; exit 1; }
-command -v git >/dev/null && command -v openssl >/dev/null || { echo "请先安装 git 和 openssl。"; exit 1; }
+command -v git >/dev/null && command -v openssl >/dev/null && command -v python3 >/dev/null || { echo "请先安装 git、openssl 和 Python 3。"; exit 1; }
 if [[ -f ./compose.yaml && -f ./hub/server.py && -f ./worker/runner.py ]]; then DEST=$(pwd); fi
 if [[ ! -d "$DEST/.git" ]]; then
   mkdir -p "$(dirname "$DEST")"
@@ -146,6 +146,167 @@ d=h.hexdigest()
 print(json.dumps(dict(nonce=sys.argv[1],source=sys.argv[2],release=sys.argv[3],archive=d)))
 PYCODE
 }
+ask(){ read -r -p "$1" "$2" </dev/tty || { echo "无法读取终端输入，请通过 HUB_BASE_URL、HUB_PORT 和 --setup/--https 指定配置。"; exit 1; }; }
+fail(){ echo "$*" >&2; exit 1; }
+valid_port(){ [[ "$1" =~ ^[0-9]{1,5}$ ]] && ((10#$1 >= 1 && 10#$1 <= 65535)); }
+valid_ipv4(){
+  local a b c d octet
+  [[ "$1" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+  IFS=. read -r a b c d <<< "$1"
+  for octet in "$a" "$b" "$c" "$d"; do
+    [[ "$octet" == 0 || "$octet" != 0* ]] && ((10#$octet <= 255)) || return 1
+  done
+  [[ "$1" != 0.0.0.0 && "$1" != 255.255.255.255 ]] && ((10#$a < 224 || 10#$a > 239))
+}
+
+
+FRESH_MARKER=.agent-hub-install.new
+FRESH_STAGE=.env.install-stage
+FRESH=0
+FRESH_RESUME=0
+OLD_MODE="";OLD_URL=""
+[[ ! -L .env ]] || fail "Unsafe configuration path"
+if [[ -f .env && ! -L .env ]]; then OLD_MODE=$(get_env HUB_MODE); OLD_MODE=${OLD_MODE:-https}; OLD_URL=$(get_env HUB_BASE_URL); fi
+if [[ ! -e data/hub/hub.sqlite3 && ! -L data/hub/hub.sqlite3 ]]; then
+  [[ -z "$OPERATION" && ! -e "$AUTO_MARKER" ]] || fail "Existing installation footprint has missing database"
+  if [[ -e "$FRESH_MARKER" || -L "$FRESH_MARKER" ]]; then FRESH_RESUME=1
+  elif [[ -e .env || -L .env || -e data || -L data || -e "$FRESH_STAGE" || -L "$FRESH_STAGE" ]]; then
+    fail "Existing installation footprint has missing database; restore or inspect offline, never initialize fresh."
+  fi
+  FRESH=1
+elif [[ -z "$OPERATION" || "$INGRESS" != 1 ]]; then
+  fail "Existing installation: isolate all ingress and use --upgrade-auto, --upgrade or --recover. No changes made."
+fi
+resolve_config(){
+PORT="${HUB_PORT:-8765}"
+if [[ -f .env ]]; then PORT=${HUB_PORT:-$(get_env HUB_PORT)}; PORT=${PORT:-8765}; fi
+TLS=${ENABLE_CADDY:-0}
+[[ "$TLS" == 0 || "$TLS" == 1 ]] || fail "ENABLE_CADDY must be 0 or 1"
+valid_port "$PORT" || fail "后台端口不合法。"
+URL=${HUB_BASE_URL:-}
+MODE=$REQUEST
+if [[ -z "$MODE" ]]; then
+  if [[ -n "$OLD_MODE" ]]; then MODE=$OLD_MODE
+  elif [[ "$TLS" == 1 || "$URL" == https://* ]]; then MODE=https
+  elif [[ "$URL" == http://* ]]; then MODE=setup
+  else
+    echo "选择部署模式："
+    echo "  1) IP + 端口：仅临时 HTTP 测试 WorkBuddy，不启用 MCP（无需域名）"
+    echo "  2) HTTPS 域名：完整功能，启用 MCP / OAuth"
+    ask "选择 [1/2，默认 1]: " CHOICE
+    case "${CHOICE:-1}" in 1) MODE=setup ;; 2) MODE=https ;; *) fail "无效选项" ;; esac
+  fi
+fi
+if [[ "$OLD_MODE" == https && "$MODE" == setup ]]; then
+  fail "为避免把已有项目或凭据暴露到 HTTP，不支持将正式 HTTPS 安装降级为测试模式。"
+fi
+if [[ "$MODE" == setup && "$TLS" == 1 ]]; then fail "IP 测试模式不启动 Caddy。请去掉 ENABLE_CADDY。"; fi
+if [[ "$MODE" == setup ]]; then
+  if [[ -z "$URL" && "$OLD_MODE" == setup ]]; then
+    URL=$OLD_URL
+    if [[ -n "${HUB_PORT:-}" && "$URL" =~ ^http://([0-9.]+):[0-9]{1,5}$ ]]; then URL="http://${BASH_REMATCH[1]}:$PORT"; fi
+  fi
+  if [[ -z "$URL" ]]; then
+    ask "请输入 VPS IPv4 地址（如 203.0.113.10）: " IP
+    ask "后台端口 [默认 $PORT]: " INPUT_PORT
+    PORT=${INPUT_PORT:-$PORT}
+    URL="http://$IP:$PORT"
+  fi
+  [[ "$URL" =~ ^http://([0-9.]+):([0-9]{1,5})$ ]] || fail "测试模式需要 http://IPv4:port"
+  IP=${BASH_REMATCH[1]}; URL_PORT=${BASH_REMATCH[2]}
+  valid_port "$URL_PORT" || fail "IPv4 地址或端口不合法。"
+  if [[ -n "${HUB_PORT:-}" && $((10#$URL_PORT)) != $((10#$HUB_PORT)) ]]; then fail "HUB_PORT 与 HTTP URL 端口冲突"; fi
+  PORT=$URL_PORT
+  valid_ipv4 "$IP" && valid_port "$PORT" || fail "IPv4 地址或端口不合法。"
+  PORT=$((10#$PORT)); URL="http://$IP:$PORT"
+  BIND=0.0.0.0
+  EXTRA="警告：HTTP 不加密。建议在 VPS/云防火墙只允许你的 IP 访问该端口，仅测试非敏感任务。"
+  if [[ "$IP" == 127.* ]]; then
+    BIND=$IP
+    EXTRA="临时测试模式仅监听 $IP，请使用本机浏览器或 SSH 隧道访问。"
+  fi
+elif [[ "$MODE" == https ]]; then
+  if [[ -z "$URL" && "$OLD_MODE" == https ]]; then URL=$OLD_URL; fi
+  if [[ -z "$URL" ]]; then ask "HTTPS 域名（如 https://hub.example.com）: " URL; fi
+  URL=$(python3 - "$URL" <<'PYCODE'
+import ipaddress,re,sys
+m=re.fullmatch(r'https://([A-Za-z0-9.\-]+)(?::([0-9]{1,5}))?',sys.argv[1])
+if not m:raise SystemExit('Invalid HTTPS origin')
+host,port=m.groups();host=host.lower()
+if re.fullmatch(r'[0-9.]+',host):
+    try: ip=ipaddress.IPv4Address(host)
+    except ValueError:raise SystemExit('Invalid IPv4 HTTPS origin')
+    if ip.is_unspecified or ip.is_multicast or int(ip)==0xffffffff:raise SystemExit('Invalid IPv4 HTTPS origin')
+elif len(host)>253 or any(not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?',x) for x in host.split('.')):
+    raise SystemExit('Invalid HTTPS hostname')
+if port and not 1<=int(port)<=65535:raise SystemExit('Invalid HTTPS origin port')
+print('https://'+host+(':'+str(int(port)) if port else ''))
+PYCODE
+) || fail "请输入有效的 HTTPS origin，不含路径或结尾斜杠。"
+
+  valid_port "$PORT" || fail "后台端口不合法。"
+  PORT=$((10#$PORT)); BIND=127.0.0.1
+else
+  fail "未知部署模式。"
+fi
+
+
+CLI_OVERRIDE=${CODEBUDDY_VERSION:-}
+cli_version=${CLI_OVERRIDE:-$(if [[ -f .env ]]; then get_env CODEBUDDY_VERSION; fi)}
+if [[ -z "$CLI_OVERRIDE" && ( -z "$cli_version" || "$cli_version" == latest ) ]]; then cli_version=2.192.0; fi
+[[ "$cli_version" =~ ^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$ ]] || fail "Invalid CODEBUDDY_VERSION"
+if [[ "$OPERATION" == auto ]]; then
+  pinned_cli=$(python3 -c 'from hub.admin_protocol import CLI_PIN; print(CLI_PIN)')
+  [[ "$cli_version" == "$pinned_cli" ]] || fail "Automatic upgrade requires candidate pinned CLI $pinned_cli; use reviewed manual upgrade for custom CLI"
+fi
+
+}
+config_json(){
+  python3 - "$MODE" "$URL" "$PORT" "$BIND" "$TLS" "$cli_version" <<'PYCODE'
+import json,sys
+print(json.dumps(dict(zip(('mode','url','port','bind','tls','cli'),sys.argv[1:])),sort_keys=True))
+PYCODE
+}
+marker_config(){
+  python3 - "$1" <<'PYCODE'
+import json,os,stat,sys
+p=sys.argv[1];st=os.stat(p,follow_symlinks=False)
+if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode)!=0o600 or st.st_uid!=os.geteuid() or st.st_nlink!=1:raise SystemExit('Unsafe installation marker')
+with open(p) as f:m=json.load(f)
+c=m['config']
+if set(c)!=set(('mode','url','port','bind','tls','cli')) or any(not isinstance(x,str) or '\n' in x for x in c.values()):raise SystemExit('Invalid marker configuration')
+for key in ('mode','url','port','bind','tls','cli'):print(c[key])
+PYCODE
+}
+restore_marker_config(){
+  local saved
+  saved=$(marker_config "$1") || fail "Invalid interrupted installation marker"
+  mapfile -t final <<< "$saved"
+  [[ ${#final[@]} == 6 ]] || fail "Invalid saved configuration"
+  local expected
+  expected=$(python3 - "${final[@]}" <<'PYCODE'
+import json,sys
+print(json.dumps(dict(zip(('mode','url','port','bind','tls','cli'),sys.argv[1:])),sort_keys=True))
+PYCODE
+)
+  REQUEST=${REQUEST:-${final[0]}}
+  HUB_BASE_URL=${HUB_BASE_URL:-${final[1]}};HUB_PORT=${HUB_PORT:-${final[2]}}
+  ENABLE_CADDY=${ENABLE_CADDY:-${final[4]}};CODEBUDDY_VERSION=${CODEBUDDY_VERSION:-${final[5]}}
+  resolve_config
+  [[ "$(config_json)" == "$expected" ]] || fail "Interrupted final configuration differs"
+
+}
+if [[ "$OPERATION" == auto && ( -e "$AUTO_MARKER" || -L "$AUTO_MARKER" ) ]]; then restore_marker_config "$AUTO_MARKER"
+elif (( FRESH_RESUME )); then restore_marker_config "$FRESH_MARKER"
+else
+  if [[ "$OPERATION" == auto && -z "${ENABLE_CADDY:-}" ]]; then
+    active_caddy=$(docker compose --profile tls ps --services --status running caddy)
+    if [[ "$active_caddy" == caddy ]]; then ENABLE_CADDY=1; fi
+  fi
+  resolve_config
+fi
+FINAL_CONFIG=$(config_json)
+
 if [[ -e data/hub/hub.sqlite3 || -L data/hub/hub.sqlite3 ]]; then
   EXISTING=1
   [[ -f data/hub/hub.sqlite3 && ! -L data/hub/hub.sqlite3 && -s data/hub/hub.sqlite3 && -f .env && ! -L .env ]] || fail "Existing installation database/config invalid; no fresh install permitted."
@@ -163,30 +324,8 @@ if [[ -e data/hub/hub.sqlite3 || -L data/hub/hub.sqlite3 ]]; then
     TARGET_RELEASE=$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' hub/__init__.py)
     [[ "$TARGET_RELEASE" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Invalid candidate release"
     AUTO_TREE=$(source_digest)
-    AUTO_CLI=${CODEBUDDY_VERSION:-$(get_env CODEBUDDY_VERSION)}
-    if [[ -z "${CODEBUDDY_VERSION:-}" && ( -z "$AUTO_CLI" || "$AUTO_CLI" == latest ) ]]; then AUTO_CLI=2.192.0; fi
-    pinned_cli=$(python3 -c 'from hub.admin_protocol import CLI_PIN; print(CLI_PIN)')
-    [[ "$AUTO_CLI" == "$pinned_cli" ]] || fail "Automatic upgrade requires candidate pinned CLI $pinned_cli; use reviewed manual upgrade for custom CLI"
-    # Bind caller-supplied configuration overrides before any freeze. They
-    # are not credentials; absence remains distinct from a requested change.
-    auto_url=${HUB_BASE_URL:-};auto_port=${HUB_PORT:-};auto_tls=${ENABLE_CADDY:-0}
-    [[ "$auto_tls" == 0 || "$auto_tls" == 1 ]] || fail "ENABLE_CADDY must be 0 or 1"
-    if [[ -n "$auto_port" ]]; then
-      [[ "$auto_port" =~ ^[0-9]{1,5}$ ]] && ((10#$auto_port >= 1 && 10#$auto_port <= 65535)) || fail "Invalid explicit HUB_PORT"
-    fi
-    if [[ -n "$auto_url" ]]; then
-      if [[ "$REQUEST" == https || "$(get_env HUB_MODE)" == https ]]; then
-        [[ "$auto_url" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || fail "Invalid explicit HTTPS origin"
-      else
-        [[ "$auto_url" =~ ^http://[0-9.]+:[0-9]{1,5}$ ]] || fail "Invalid explicit setup origin"
-      fi
-    fi
-    AUTO_OPTIONS=$(python3 - "$auto_url" "$auto_port" "$auto_tls" <<'PYCODE'
-import json,sys
-url,port,tls=sys.argv[1:]
-print(json.dumps(dict(url=url,port=str(int(port)) if port else '',tls=tls),sort_keys=True))
-PYCODE
-)
+    AUTO_CLI=$cli_version
+    AUTO_OPTIONS=$FINAL_CONFIG
     state=$(python3 -m hub.maintenance state)
     if [[ "$state" != recovery\ * ]]; then mounted_sources hub && mounted_sources worker || fail "Selected service volume mounts differ from the actual installation"; fi
     if [[ ! -e "$AUTO_MARKER" && ! -L "$AUTO_MARKER" ]]; then
@@ -196,25 +335,25 @@ PYCODE
       python3 -m hub.recovery_admin preflight "$(pwd)" "$SNAPSHOT"
       # Durable marker is private and no-clobber. Interrupted attempts keep
       # identity, source bytes and archive name, never generate a blank DB.
-      python3 - "$AUTO_MARKER" "$AUTO_NONCE" "$AUTO_TREE" "$TARGET_RELEASE" "$AUTO_CLI" "$REQUEST" "$caddy_running" "$AUTO_OPTIONS" <<'PYCODE'
+      python3 - "$AUTO_MARKER" "$AUTO_NONCE" "$AUTO_TREE" "$TARGET_RELEASE" "$caddy_running" "$AUTO_OPTIONS" <<'PYCODE'
 import os,sys,json
-p,*args=sys.argv[1:]
+p,nonce,tree,release,caddy,config=sys.argv[1:]
 fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
 with os.fdopen(fd,'w') as f:
-    json.dump(args,f);f.flush();os.fsync(f.fileno())
+    json.dump(dict(nonce=nonce,tree=tree,release=release,caddy=caddy,config=json.loads(config)),f);f.flush();os.fsync(f.fileno())
 fd=os.open('.',os.O_RDONLY|os.O_DIRECTORY);os.fsync(fd);os.close(fd)
 PYCODE
     else
       [[ -f "$AUTO_MARKER" && ! -L "$AUTO_MARKER" ]] || fail "Unsafe automatic upgrade marker"
-      marker=$(python3 - "$AUTO_MARKER" "$AUTO_TREE" "$TARGET_RELEASE" "$AUTO_CLI" "$REQUEST" "$AUTO_OPTIONS" <<'PYCODE'
+      marker=$(python3 - "$AUTO_MARKER" "$AUTO_TREE" "$TARGET_RELEASE" "$AUTO_OPTIONS" <<'PYCODE'
 import json,os,re,stat,sys
-p,tree,release,cli,request,options=sys.argv[1:]
+p,tree,release,options=sys.argv[1:]
 st=os.stat(p,follow_symlinks=False)
 if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode)!=0o600 or st.st_uid!=os.geteuid():raise SystemExit('Unsafe auto marker')
 with open(p) as f:v=json.load(f)
-if len(v)!=7 or not re.fullmatch(r'[0-9a-f]{32}',v[0]) or v[1:5]!=[tree,release,cli,request] or v[5] not in ('','caddy') or v[6]!=options:
+if set(v)!=set(('nonce','tree','release','caddy','config')) or not re.fullmatch(r'[0-9a-f]{32}',v['nonce']) or (v['tree'],v['release'])!=(tree,release) or v['caddy'] not in ('','caddy') or v['config']!=json.loads(options):
     raise SystemExit('Interrupted upgrade source/options differ; keep ingress closed')
-print(v[0]); print(v[5] or '-')
+print(v['nonce']); print(v['caddy'] or '-')
 PYCODE
 )
       AUTO_NONCE=$(head -n1 <<< "$marker")
@@ -257,101 +396,81 @@ PYCODE
     fi
   fi
   unset HUB_DB
-elif [[ -n "$OPERATION" || -e .env || -L .env || -e data || -L data || -e "$AUTO_MARKER" ]]; then
-  fail "Existing installation footprint has missing database; restore or inspect offline, never initialize fresh."
 fi
 
-ask(){ read -r -p "$1" "$2" </dev/tty || { echo "无法读取终端输入，请通过 HUB_BASE_URL、HUB_PORT 和 --setup/--https 指定配置。"; exit 1; }; }
-fail(){ echo "$*" >&2; exit 1; }
-valid_port(){ [[ "$1" =~ ^[0-9]{1,5}$ ]] && ((10#$1 >= 1 && 10#$1 <= 65535)); }
-valid_ipv4(){
-  local a b c d octet
-  [[ "$1" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
-  IFS=. read -r a b c d <<< "$1"
-  for octet in "$a" "$b" "$c" "$d"; do
-    [[ "$octet" == 0 || "$octet" != 0* ]] && ((10#$octet <= 255)) || return 1
-  done
-  [[ "$1" != 0.0.0.0 && "$1" != 255.255.255.255 ]] && ((10#$a < 224 || 10#$a > 239))
-}
-
-OLD_MODE=""
-OLD_URL=""
-PORT="${HUB_PORT:-8765}"
-if [[ -f .env ]]; then
-  OLD_MODE=$(get_env HUB_MODE); OLD_MODE=${OLD_MODE:-https}
-  OLD_URL=$(get_env HUB_BASE_URL)
-  PORT=${HUB_PORT:-$(get_env HUB_PORT)}; PORT=${PORT:-8765}
-fi
-TLS=${ENABLE_CADDY:-0}
-URL=${HUB_BASE_URL:-}
-MODE=$REQUEST
-if [[ -z "$MODE" ]]; then
-  if [[ -n "$OLD_MODE" ]]; then MODE=$OLD_MODE
-  elif [[ "$TLS" == 1 || "$URL" == https://* ]]; then MODE=https
-  elif [[ "$URL" == http://* ]]; then MODE=setup
-  else
-    echo "选择部署模式："
-    echo "  1) IP + 端口：仅临时 HTTP 测试 WorkBuddy，不启用 MCP（无需域名）"
-    echo "  2) HTTPS 域名：完整功能，启用 MCP / OAuth"
-    ask "选择 [1/2，默认 1]: " CHOICE
-    case "${CHOICE:-1}" in 1) MODE=setup ;; 2) MODE=https ;; *) fail "无效选项" ;; esac
-  fi
-fi
-if [[ "$OLD_MODE" == https && "$MODE" == setup ]]; then
-  fail "为避免把已有项目或凭据暴露到 HTTP，不支持将正式 HTTPS 安装降级为测试模式。"
-fi
-if [[ "$MODE" == setup && "$TLS" == 1 ]]; then fail "IP 测试模式不启动 Caddy。请去掉 ENABLE_CADDY。"; fi
-if [[ "$MODE" == setup ]]; then
-  if [[ -z "$URL" && "$OLD_MODE" == setup ]]; then URL=$OLD_URL; fi
-  if [[ -z "$URL" ]]; then
-    ask "请输入 VPS IPv4 地址（如 203.0.113.10）: " IP
-    ask "后台端口 [默认 $PORT]: " INPUT_PORT
-    PORT=${INPUT_PORT:-$PORT}
-    URL="http://$IP:$PORT"
-  fi
-  [[ "$URL" =~ ^http://([0-9.]+):([0-9]{1,5})$ ]] || fail "测试模式需要 http://IPv4:port"
-  IP=${BASH_REMATCH[1]}; PORT=${BASH_REMATCH[2]}
-  valid_ipv4 "$IP" && valid_port "$PORT" || fail "IPv4 地址或端口不合法。"
-  PORT=$((10#$PORT)); URL="http://$IP:$PORT"
-  BIND=0.0.0.0
-  EXTRA="警告：HTTP 不加密。建议在 VPS/云防火墙只允许你的 IP 访问该端口，仅测试非敏感任务。"
-  if [[ "$IP" == 127.* ]]; then
-    BIND=$IP
-    EXTRA="临时测试模式仅监听 $IP，请使用本机浏览器或 SSH 隧道访问。"
-  fi
-elif [[ "$MODE" == https ]]; then
-  if [[ -z "$URL" && "$OLD_MODE" == https ]]; then URL=$OLD_URL; fi
-  if [[ -z "$URL" ]]; then ask "HTTPS 域名（如 https://hub.example.com）: " URL; fi
-  [[ "$URL" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || fail "请输入有效的 HTTPS origin，不含路径或结尾斜杠。"
-  valid_port "$PORT" || fail "后台端口不合法。"
-  PORT=$((10#$PORT)); BIND=127.0.0.1
-else
-  fail "未知部署模式。"
+if (( FRESH )); then
+  # Only retry pre-container creation. A database, nonempty volume, or
+  # unknown existing container is evidence of an installation, not a blank.
+  project=${COMPOSE_PROJECT_NAME:-b2k-agent-hub}
+  [[ "$project" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || fail "Invalid Compose project name"
+  known=$(docker ps -aq --filter "label=com.docker.compose.project=$project")
+  rooted=$(docker ps -aq --filter "label=com.docker.compose.project.working_dir=$(pwd)")
+  [[ -z "$known" && -z "$rooted" ]] || fail "Fresh retry refuses existing containers; inspect offline"
+  FRESH_TREE=$(source_digest)
+  python3 - "$FRESH_MARKER" "$FRESH_STAGE" "$FRESH_TREE" "$FINAL_CONFIG" "$project" "$FRESH_RESUME" <<'PYCODE'
+import hashlib,json,os,stat,sys,secrets
+from pathlib import Path
+marker,stage=map(Path,sys.argv[1:3]);tree,cfg,project,resume=sys.argv[3:];cfg=json.loads(cfg)
+env=Path('.env');data=Path('data')
+def sync():
+    fd=os.open('.',os.O_RDONLY|os.O_DIRECTORY);os.fsync(fd);os.close(fd)
+def clean_dir(path):
+    return path.is_dir() and not path.is_symlink()
+if data.exists() or data.is_symlink():
+    if not clean_dir(data):raise SystemExit('Unsafe fresh data path')
+    for child in data.iterdir():
+        if child.name not in ('hub','worker','outbox','managed') or not clean_dir(child) or any(child.iterdir()):
+            raise SystemExit('Fresh retry refuses nonempty or unknown historical volume')
+def private_read(path):
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
+    with os.fdopen(fd,'rb') as f:
+        st=os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid() or stat.S_IMODE(st.st_mode)!=0o600 or st.st_nlink>2:
+            raise SystemExit('Unsafe fresh configuration metadata')
+        return f.read()
+def create_private(path,raw):
+    fd=os.open(path,os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_WRONLY,0o600)
+    with os.fdopen(fd,'wb') as f:f.write(raw);f.flush();os.fsync(f.fileno())
+if resume=='0':
+    if any(p.exists() or p.is_symlink() for p in (marker,stage,env,data)):raise SystemExit('Existing fresh footprint refused')
+    body=dict(HUB_BASE_URL=cfg['url'],HUB_MODE=cfg['mode'],HUB_BIND=cfg['bind'],
+              ADMIN_PASSWORD=secrets.token_hex(24),WORKER_TOKEN=secrets.token_hex(32),HUB_PORT=cfg['port'],
+              WORKER_SLOTS='1',HUB_MEMORY='256m',WORKER_MEMORY='896m',WORKSPACE_SIZE='192m',
+              CODEBUDDY_VERSION=cfg['cli'],HINDSIGHT_MCP_URL='',HINDSIGHT_TOKEN='')
+    raw=''.join(f'{k}={v}\n' for k,v in body.items()).encode()
+    create_private(stage,raw)
+    create_private(marker,json.dumps(dict(tree=tree,config=cfg,project=project,sha256=hashlib.sha256(raw).hexdigest()),sort_keys=True).encode())
+    sync()
+else:
+    m=json.loads(private_read(marker))
+    if (set(m)!=set(('tree','config','project','sha256')) or
+        (m['tree'],m['config'],m['project'])!=(tree,cfg,project)):
+        raise SystemExit('Fresh retry source or configuration differs')
+    if not (stage.exists() or env.exists()):raise SystemExit('Fresh retry missing exact configuration')
+    if (env.exists() or env.is_symlink()) and not stage.exists() and env.lstat().st_nlink!=1:
+        raise SystemExit('Unsafe fresh configuration hardlink')
+    if stage.exists() and not env.exists() and stage.lstat().st_nlink!=1:
+        raise SystemExit('Unsafe fresh stage hardlink')
+    for p in (stage,env):
+        if p.exists() or p.is_symlink():
+            if hashlib.sha256(private_read(p)).hexdigest()!=m['sha256']:raise SystemExit('Fresh retry configuration digest differs')
+if not env.exists():
+    # No-clobber publication. A crash between link and unlink is recognized
+    # by the marker SHA; the original credentials are never regenerated.
+    os.link(stage,env,follow_symlinks=False);sync()
+if stage.exists():
+    if not os.path.samefile(stage,env):raise SystemExit('Fresh stage does not match published configuration')
+    stage.unlink();sync()
+PYCODE
 fi
 
 if (( AUTO_COMPLETE )); then
   cli_version=$AUTO_CLI
-  MODE=$OLD_MODE;URL=$OLD_URL;PORT=$(get_env HUB_PORT)
+  [[ "$MODE" == "$OLD_MODE" && "$URL" == "$OLD_URL" && "$PORT" == "$(get_env HUB_PORT)" && "$BIND" == "$(get_env HUB_BIND)" ]] || fail "Completed deployment configuration differs from marker"
   hi=$(observed_image hub);wi=$(observed_image worker)
   prove_candidate_packages || fail "Completed candidate package bytes changed"
 else
-if [[ ! -e .env ]]; then
-  cat > .env <<ENV
-HUB_BASE_URL=$URL
-HUB_MODE=$MODE
-HUB_BIND=$BIND
-ADMIN_PASSWORD=$(openssl rand -hex 24)
-WORKER_TOKEN=$(openssl rand -hex 32)
-HUB_PORT=$PORT
-WORKER_SLOTS=1
-HUB_MEMORY=256m
-WORKER_MEMORY=896m
-WORKSPACE_SIZE=192m
-CODEBUDDY_VERSION=2.192.0
-HINDSIGHT_MCP_URL=
-HINDSIGHT_TOKEN=
-ENV
-elif [[ "$MODE" != "$OLD_MODE" || "$URL" != "$OLD_URL" || -n "$REQUEST" || -z "$(get_env HUB_MODE)" || ( "$MODE" == setup && "$BIND" == 127.* && "$(get_env HUB_BIND)" != "$BIND" ) ]]; then
+if (( ! FRESH )) && [[ "$MODE" != "$OLD_MODE" || "$URL" != "$OLD_URL" || "$PORT" != "$(get_env HUB_PORT)" || "$BIND" != "$(get_env HUB_BIND)" || -z "$(get_env HUB_MODE)" ]]; then
   # Preserve the worker auth, SQLite data, project settings and all other env values.
   newenv=$(mktemp .env.XXXXXX)
   trap 'rm -f -- "$newenv"' EXIT
@@ -366,14 +485,6 @@ elif [[ "$MODE" != "$OLD_MODE" || "$URL" != "$OLD_URL" || -n "$REQUEST" || -z "$
   mv "$newenv" .env
   trap - EXIT
 fi
-# Older installers wrote "latest" automatically. Pin that legacy default on
-# upgrade; a caller can still explicitly select a different release/tag.
-cli_override=${CODEBUDDY_VERSION:-}
-cli_version=${cli_override:-$(get_env CODEBUDDY_VERSION)}
-if [[ -z "$cli_override" && ( -z "$cli_version" || "$cli_version" == latest ) ]]; then
-  cli_version=2.192.0
-fi
-[[ "$cli_version" =~ ^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$ ]] || fail "Invalid CODEBUDDY_VERSION"
 if [[ "$(get_env CODEBUDDY_VERSION)" != "$cli_version" ]]; then
   newenv=$(mktemp .env.XXXXXX)
   trap 'rm -f -- "$newenv"' EXIT
@@ -400,6 +511,7 @@ unset HUB_BASE_URL HUB_MODE HUB_BIND HUB_PORT ADMIN_PASSWORD WORKER_TOKEN HUB_IM
 # Build, create without running, then inspect the actual image attached to
 # each container. Never use a tag or a caller's string as provenance.
 if (( AUTOMATIC )); then [[ "$(source_digest)" == "$AUTO_TREE" ]] || fail "Candidate source changed before build"; fi
+if (( FRESH )); then [[ "$(source_digest)" == "$FRESH_TREE" ]] || fail "Fresh candidate source changed"; fi
 docker compose build hub worker
 docker compose create --force-recreate hub worker
 
@@ -441,7 +553,7 @@ if (( AUTOMATIC )); then
   proof=$(auto_proof)
   docker compose exec -T hub python -m hub.check "$release" "$cli_version" "$worker_host" "$proof" "$hi" "$wi" || fail "自动升级自检未通过，保持外部入口关闭；重试同一升级，不要重建数据库。"
   # Release completed only for this exact proof; no Caddy start on failure.
-  if [[ "$TLS" == 1 || "$caddy_running" == caddy ]]; then docker compose --profile tls up -d --no-deps caddy; fi
+  if [[ "$TLS" == 1 ]]; then docker compose --profile tls up -d --no-deps caddy; fi
   rm -- "$AUTO_MARKER"
   echo "自动升级通过。保留原任务、暂停/健康栅栏；备份: $SNAPSHOT。外部入口由 owner 核对后恢复。"
 else
@@ -449,11 +561,12 @@ else
   if (( EXISTING )); then
     echo "迁移/恢复检查完成。持久写栅栏仍关闭；保持所有入口（包括 Caddy）关闭，owner 核对后通过本机维护命令明确放行。"
   elif [[ "$TLS" == 1 ]]; then docker compose --profile tls up -d --no-deps caddy; fi
+  if (( FRESH )); then rm -- "$FRESH_MARKER"; fi
 fi
 
 echo "安装目录: $DEST"
 echo "管理后台: $URL"
-if [[ -z "$OLD_URL" || ( "$OLD_MODE" == setup && "$MODE" == https ) ]]; then
+if (( FRESH )) || [[ -z "$OLD_URL" || ( "$OLD_MODE" == setup && "$MODE" == https ) ]]; then
   echo "管理员密码（请保密）: $(get_env ADMIN_PASSWORD)"
 fi
 if [[ "$MODE" == setup ]]; then

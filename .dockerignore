@@ -3,6 +3,7 @@
 .env.*
 !.env.example
 .agent-hub-backup.*
+.agent-hub-install.new
 .agent-hub-sealed-*
 **/.agent-hub-sealed-*
 data

@@ -13,7 +13,7 @@ from worker import runner
 import sqlite3
 import time
 import pathlib
-from contextlib import nullcontext
+from contextlib import nullcontext,contextmanager
 from worker.runner import WorkBuddy
 from worker.runner import result_text
 from worker.runner import reported_usage
@@ -31,6 +31,125 @@ class JobTests(unittest.TestCase):
         self.s.catalog_request()
         j = self.s.catalog_claim("w", "fake", "ready")
         self.s.catalog_finish("w", j["id"], j["lease"], list(items), "")
+
+    def test_web_snapshot_is_read_only_while_writer_holds_lock(self):
+        # Expired lease and old auth/log data are not swept by owner GETs.
+        # MCP status must still run the original sweep once the writer clears.
+        t=self.s.submit("expired","fixture")
+        running=self.s.claim("worker")
+        self.assertEqual(t["id"],running["id"])
+        old=self.s.submit("finished", "fixture")["id"]
+        self.s.auth_put("fixture","old",{"x":1},int(time.time())-10)
+        with self.s.db(True) as writer:
+            writer.execute("UPDATE tasks SET lease_until=? WHERE id=?",(int(time.time())-10,t["id"]))
+            writer.execute("UPDATE tasks SET status='succeeded',finished=?,log='old log' WHERE id=?",
+                           (int(time.time())-30*86400,old))
+        with self.s.db(True) as writer:
+            writer.execute("UPDATE tasks SET summary='uncommitted' WHERE id=?",(t["id"],))
+            with patch.object(self.s,"reap",side_effect=AssertionError("owner GET must not reap")):
+                snap=self.s.web_snapshot(usage=True,catalog=True)
+                self.assertEqual(snap["status"]["counts"],{"running":1,"succeeded":1})
+                self.assertEqual(snap["status"]["today_started"],1)
+                self.assertEqual(snap["usage"]["tasks"],1)
+                self.assertEqual(self.s.web_task_detail(t["id"])["summary"],"")
+                self.assertEqual(self.s.web_task_detail(old,True)["log"],"old log")
+                self.assertIsNone(snap["catalog"]["observed_at"])
+                self.assertNotIn("catalog_job",snap["settings"])
+                self.assertNotIn("restore_recovery_proof",snap["settings"])
+            self.assertIsNotNone(writer.execute("SELECT 1 FROM auth WHERE kind='fixture' AND key='old'").fetchone())
+        with self.assertRaises(sqlite3.OperationalError), self.s.web_db() as c:
+            c.execute("UPDATE tasks SET title='must-not-write'")
+        self.assertEqual(self.s.status()["counts"],{"interrupted":1,"succeeded":1})
+        self.assertEqual(self.s.web_task_detail(old,True)["log"],"")
+        with self.s.db() as c:
+            self.assertIsNone(c.execute("SELECT 1 FROM auth WHERE kind='fixture' AND key='old'").fetchone())
+
+    def test_web_detail_and_project_projection_never_read_protected_or_heavy_fields(self):
+        project=Projects(self.s)
+        pid=project.save("fixture","owner/repo","main","secret-token-fixture",
+                         rules="private-rules",knowledge_bank="test-bank")
+        t=self.s.submit("fixture","prompt",mode="project",project_id=pid)["id"]
+        with self.s.db(True) as c:
+            c.execute("UPDATE tasks SET log=?,handoff='context',lease='secret-lease' WHERE id=?",("z"*25000,t))
+            self.s._file(c,t,"output","result.txt",b"private-payload")
+        expected=self.s.get(t);expected.update(instruction="prompt",handoff="context")
+        protected=[]
+        orig=self.s.db
+        @contextmanager
+        def traced(*args,**kwargs):
+            with orig(*args,**kwargs) as c:
+                def auth(action,table,column,*_):
+                    if action==sqlite3.SQLITE_READ and (table,column) in {
+                          ("projects","token"),("tasks","log"),("tasks","lease"),
+                          ("tasks","lease_until"),("files","data")}:
+                        protected.append((table,column))
+                        return sqlite3.SQLITE_DENY
+                    return sqlite3.SQLITE_OK
+                c.set_authorizer(auth)
+                yield c
+        with patch.object(self.s,"db",traced):
+            self.assertEqual(self.s.web_task_detail(t),expected)
+            self.assertEqual(project.choices(),[{"id":pid,"name":"fixture","enabled":1}])
+            listing=project.web_list()[0]
+            self.assertNotIn("token",listing);self.assertNotIn("rules",listing)
+            edit=project.web_get(pid)
+            self.assertEqual(edit["rules"],"private-rules")
+            self.assertNotIn("token",edit)
+        self.assertEqual(protected,[])
+        self.assertEqual(self.s.web_task_detail(t,True)["log"],"z"*16000)
+        with self.assertRaises(ValueError):project.web_get("missing")
+        with self.assertRaises(ValueError):self.s.web_task_detail("missing")
+
+    def test_web_catalog_observed_at_retains_last_success_not_failure(self):
+        self.catalog({"id":"m","credits":"x0.03"})
+        before=self.s.web_snapshot(catalog=True)["catalog"]
+        self.assertIsInstance(before["observed_at"],int)
+        self.assertEqual(before["models"][0]["credits"],"x0.03")
+        self.assertNotIn("max_input",before["models"][0])
+        self.s.catalog_request()
+        pending=self.s.web_snapshot(catalog=True)["catalog"]
+        self.assertEqual(pending["observed_at"],before["observed_at"])
+        job=self.s.catalog_claim("w","fake","ready")
+        self.s.catalog_finish("w",job["id"],job["lease"],[],"fixture-error")
+        after=self.s.web_snapshot(catalog=True)["catalog"]
+        self.assertEqual(after["observed_at"],before["observed_at"])
+        self.assertEqual(after["refresh"]["status"],"failed")
+        self.assertEqual(after["models"],before["models"])
+        # The original MCP catalog keys and legacy status contract remain.
+        self.assertNotIn("observed_at",self.s.catalog_status())
+        self.assertNotIn("health_fence",self.s.status())
+
+    def test_web_snapshot_indexes_and_client_counts(self):
+        # Simulate the actual prior database with existing rows and no new
+        # indexes, then reopen without dropping any business data.
+        ids=[self.s.submit("same time "+str(i),"fixture")["id"] for i in range(3)]
+        with self.s.db(True) as c:
+            c.execute("UPDATE tasks SET created=0")
+            for index in ("task_started","task_created","task_project_created","file_kind_size"):
+                c.execute("DROP INDEX "+index)
+        before=self.s.list()
+        self.assertEqual([x["id"] for x in before],ids[::-1])
+        again=Store(self.root/"jobs.db")
+        self.assertEqual(again.list(),before)
+        with again.db() as c:
+            queries=[
+                ("SELECT COUNT(*) FROM tasks WHERE started>=1","task_started"),
+                ("SELECT id,title FROM tasks ORDER BY created DESC,rowid DESC LIMIT 50","task_created"),
+                ("SELECT id,title FROM tasks WHERE project_id='p' ORDER BY created DESC,rowid DESC LIMIT 50","task_project_created"),
+                ("SELECT kind,COUNT(*),COALESCE(SUM(size),0) FROM files GROUP BY kind","file_kind_size"),
+            ]
+            for sql,index in queries:
+                plan=" ".join(r[3] for r in c.execute("EXPLAIN QUERY PLAN "+sql))
+                self.assertIn(index,plan)
+                self.assertNotIn("TEMP B-TREE",plan)
+        now=int(time.time())
+        for kind,key,value,expires in (
+            ("client","a",{"client_name":"Alpha"},0),("client","b",{},0),
+            ("refresh","r1",{"client_id":"a"},now+60),("refresh","r2",{"client_id":"a"},now+60),
+            ("refresh","old",{"client_id":"b"},now-1),("refresh","elsewhere",{"client_id":"c"},now+60),
+            ("access","not-refresh",{"client_id":"b"},now+60),
+        ):self.s.auth_put(kind,key,value,expires)
+        self.assertEqual(self.s.clients(),[{"id":"b","name":"MCP client","active":0},{"id":"a","name":"Alpha","active":2}])
 
     def test_pause_survives_disappearing_default(self):
         self.catalog({"id": "old"})

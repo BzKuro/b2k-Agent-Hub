@@ -591,13 +591,24 @@ class Management:
             a=_actor_owner(c,session_key,csrf);self.store.control.guard("heartbeat")
             c.execute("UPDATE mgmt_proposals SET state='denied' WHERE proposal_id=? AND state='awaiting_approval'",(pid,))
             audit(c,a["key"],"proposal.deny",pid)
-    def owner_view(self,session_key):
-        with self.store.db() as c:
-            c.execute("BEGIN")
-            a=_actor_owner(c,session_key);m=meta(c)
+    def owner_view(self,session_key,*,summary=False):
+        with self.store.web_db() as c:
+            a=_actor_owner(c,session_key)
             status=self._read(c,a,"status",{})
-            props=[_proposal(x,True) for x in c.execute("SELECT * FROM mgmt_proposals WHERE state='awaiting_approval' AND expires>=? ORDER BY created DESC LIMIT 40",(now(),))]
-            ops=[_op(x) for x in c.execute("SELECT * FROM mgmt_ops ORDER BY created DESC,rowid DESC LIMIT 30")]
+            if summary:
+                # The owner can fetch exact result/proposal detail separately.
+                # Only cache cleanup's reviewed plan handle and count belong
+                # to the overview. Other operation evidence stays off-page.
+                props=[dict(x) for x in c.execute("""SELECT proposal_id,operation,expires,created,state
+                    FROM mgmt_proposals WHERE state='awaiting_approval' AND expires>=? ORDER BY created DESC LIMIT 40""",(now(),))]
+                ops=[_op(x) for x in c.execute("""SELECT op_id,operation,state,created,finished,
+                    CASE WHEN operation='storage.inspect' THEN result ELSE '{}' END AS result
+                    FROM mgmt_ops ORDER BY created DESC,rowid DESC LIMIT 30""")]
+                for x in ops:
+                    x["result"]={k:v for k,v in x["result"].items() if k in ("cache_plan_id","reclaimable_count","reclaimable_bytes")}
+            else:
+                props=[_proposal(x,True) for x in c.execute("SELECT * FROM mgmt_proposals WHERE state='awaiting_approval' AND expires>=? ORDER BY created DESC LIMIT 40",(now(),))]
+                ops=[_op(x) for x in c.execute("SELECT * FROM mgmt_ops ORDER BY created DESC,rowid DESC LIMIT 30")]
             from .admin_auth import list_pairs,read_auth
             grants=[{**{k:x[k] for k in ("family_id","client_id","created","expires","revoked","groups")},"authorization":"oauth"} for x in c.execute("SELECT * FROM mgmt_grants WHERE revoked=0 AND groups!='[]' AND expires>strftime('%s','now') ORDER BY created DESC")]
             grants.extend({**x,"authorization":"paired"} for x in list_pairs(c))
@@ -605,6 +616,13 @@ class Management:
                 client=read_auth(c,"client",g["client_id"])
                 g["client_name"]=(client or {}).get("client_name") or "MCP client"
             return {"status":status,"proposals":props,"operations":ops,"grants":grants,"inventory":self._read(c,a,"skills.list",{})}
+    def owner_operation(self,session_key,operation_id):
+        P.pattern(operation_id,P.ID,"operation ID")
+        with self.store.web_db() as c:
+            _actor_owner(c,session_key)
+            row=c.execute("SELECT op_id,operation,state,created,finished,result FROM mgmt_ops WHERE op_id=?",(operation_id,)).fetchone()
+            if not row:raise ValueError("Unknown operation")
+            return _op(row)
     def owner_pair_preview(self,session_key,csrf,challenge):
         from .admin_auth import pair_challenge_details
         with self.store.db() as c:
