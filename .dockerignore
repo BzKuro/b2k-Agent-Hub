@@ -11,3 +11,8 @@ __pycache__
 **/__pycache__
 *.tar.gz
 tests
+/docs
+/.github
+/skill
+/.pytest_cache
+/.agent-hub-maintenance.lock
