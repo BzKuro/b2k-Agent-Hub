@@ -611,7 +611,7 @@ class ReleaseTests(unittest.TestCase):
                     self.assertIn("hub.maintenance",line)
 
     def test_readme_local_document_links_exist(self):
-        required = [ROOT / name for name in ("README.md", "docs/operations.md", "docs/usage.md", "docs/acceptance.md")]
+        required = [ROOT / name for name in ("README.md", "docs/operations.md", "docs/usage.md")]
         for source in required:
             with self.subTest(required=source):
                 self.assertTrue(source.is_file())

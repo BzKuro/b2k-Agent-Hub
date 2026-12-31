@@ -80,7 +80,6 @@ bash install.sh --upgrade-auto --confirm-ingress-blocked
 
 - [部署与运维](docs/operations.md)：安装、反向代理、升级、备份、恢复和安全边界
 - [使用指南](docs/usage.md)：MCP、WorkBuddy 管理、项目及成果
-- [验收标准](docs/acceptance.md)：离线回归、隔离部署、线上验收及历史记录
 - [主控委派规则](skill/SKILL.md)
 
 ## 开发
@@ -90,7 +89,7 @@ python -m pip install -r requirements.txt
 python -m unittest discover -s tests -v
 ```
 
-自动回归使用离线替身，不消耗模型积分。
+自动回归使用离线替身，不消耗模型积分。存储压力专项仅在隔离环境按[测试夹具](tests/control_pressure_fixture.py)的说明执行。
 
 ## 许可证
 

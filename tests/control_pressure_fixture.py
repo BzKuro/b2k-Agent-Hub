@@ -1,6 +1,23 @@
-"""Manual physical storage acceptance. Run ONLY on a dedicated empty
-tmpfs mount in an isolated user+mount namespace (see docs/acceptance.md).
-No external services, credentials, Docker socket or real work.
+"""Manual physical storage regression. Run ONLY on a new dedicated empty
+tmpfs in an isolated user+mount namespace; NEVER point the fixture at a host
+filesystem, real data volume, or existing mount. No external services,
+credentials, Docker socket or real work.
+
+On a Linux test machine supporting user+mount namespaces, from repository root:
+
+PYTHONPATH=. unshare -Urnm bash -c '
+  set -eu
+  for mode in inode bytes; do
+    for phase in stoploss receipt; do
+      tmp=$(mktemp -d)
+      mount -t tmpfs -o size=96m,nr_inodes=512,mode=0700 tmpfs "$tmp"
+      PYTHONPATH=. python tests/control_pressure_fixture.py "$tmp" "$mode" "$phase"
+      umount "$tmp"; rmdir "$tmp"
+    done
+  done'
+
+This runs both storage exhaustion modes (bytes/inodes) and both phases
+(emergency pause/revoke and durable management receipt) on separate tmpfs mounts.
 """
 import hashlib
 import os
