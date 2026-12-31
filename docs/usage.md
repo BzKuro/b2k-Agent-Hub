@@ -47,7 +47,7 @@ docker compose exec -T --user 10001:10001 -e HOME=/home/buddy worker env -u WORK
 
 | MCP 工具 | 用途 |
 |---|---|
-| submit_task | 排队，传目标、限制、验收标准，可选 request_id 防重，立即返回 task ID |
+| submit_task | 提交目标、限制和验收标准，立即返回任务 ID；可选 `model`、`context_window`、`max_turns`、`effort`、`context_mode`，用 `request_id` 防重 |
 | get_task / wait_task / list_tasks | 紧凑状态与摘要；短等待最多 20 秒 |
 | get_artifact | 按字符（`text` / `utf8` / `utf-8`）或字节（`base64`）分页读取成果，默认 `text`；使用 `next_offset` 继续 |
 | cancel_task | 取消排队或执行中任务 |
