@@ -81,7 +81,7 @@ Hub 固定源 commit、下载 GitHub 存档并交给 Worker，不把 GitHub Toke
 2. 让需要授权的现有 MCP 连接调用 `manage_workbuddy(operation="status")`。尚未配对且具备有效 OAuth family 的连接返回 3 分钟有效的配对码和连接 ID，不返回管理状态或 revision。在「管理」页输入配对码，核对客户端与连接 ID，输入管理员密码确认（默认全部权限组、30 天，按需指定组及 1 / 7 / 30 天）。仅当前连接获得管理权限；同名客户端甚至同一 client ID 的其他连接不继承。配对不改变 OAuth scope，正常凭据刷新保留已授权限和原有效期。支持原 OAuth `worker.manage` 请求的客户端也可按原授权页直接授权。过旧、无 family 的旧令牌必须先正常重新授权一次，才能识别具体连接。
    已配对的连接再次调用 `status` 可读取当前 revision（需有状态读取组）。撤销管理权限、关闭总开关、过期、恢复或升级不会复活旧授权；原任务权限继续有效，管理需重新配对。Hub 不控制 ChatGPT 自身的工具确认。
 3. 未配对的有效 jobs family 仅能提交无副作用提议，须由 owner 核对实际差异后批准。新/扩大模型、可能增费的设置、清理、解除健康锁仍须精确确认。每日任务数不是金额上限，目录倍率不是账单。
-4. 只允许两个内置批准包：`tdd` 与 `verification-before-completion`。安装、启停、经审核版本更新、可恢复移除和回滚受固定 manifest、digest、generation 校验；固定保护卷由 root supervisor 管理，UID10001 只读。禁用仅影响托管版本，不删除用户或项目同名 Skill。验证分别记录文件字节完整性、特定 ACP 会话的发现/来源证据及调用状态；仅文件存在、同名或模型自述不能证明选中准确来源。无可信发现或没有账号时报告 unknown/失败，不等同于真实调用。固定 CLI 下的加载和目标客户端授权须分别按[验收标准](acceptance.md)核对。**本版没有 required Skill profile，不保证自动/实际调用，不将 ACP 发现推广为所有普通 `-p` 任务。** 安装时不会自动提交任务、模型调用或登录。
+4. 只允许两个内置批准包：`tdd` 与 `verification-before-completion`。安装、启停、经审核版本更新、可恢复移除和回滚受固定 manifest、digest、generation 校验；固定保护卷由 root supervisor 管理，UID10001 只读。禁用仅影响托管版本，不删除用户或项目同名 Skill。验证分别记录文件字节完整性、特定 ACP 会话的发现/来源证据及调用状态；仅文件存在、同名或模型自述不能证明选中准确来源。无可信发现或没有账号时报告 unknown/失败，不等同于真实调用。固定 CLI 下的实际加载和目标客户端授权须分别核对；合成 SDK 测试不代表真实客户端授权。**本版没有 required Skill profile，不保证自动/实际调用，不将 ACP 发现推广为所有普通 `-p` 任务。** 安装时不会自动提交任务、模型调用或登录。
 
 MCP 管理写提供 `request_id`（同内容重试沿用，主动再做换新键）；使用当前 `expected_revision`（紧急暂停与 jobs-only 提议例外）。Skill 写另提供 `expected_generation` 与精确已审核包 digest，读取 `skills.list` 获取托管清单。操作状态用 `operation.status` 查询，`queued` 和 `running` 不是生效。维护/故障/待对账状态不会自动 resume。管理 API 不提供 shell、宿主机、Docker、凭据读取、任意 URL、外部脚本或未审核包安装。
 
