@@ -611,12 +611,15 @@ class ReleaseTests(unittest.TestCase):
                     self.assertIn("hub.maintenance",line)
 
     def test_readme_local_document_links_exist(self):
-        for name in ("README.md","docs/operations.md","docs/usage.md","docs/history.md"):
-            source=ROOT / name
+        required = [ROOT / name for name in ("README.md", "docs/operations.md", "docs/usage.md", "docs/acceptance.md")]
+        for source in required:
+            with self.subTest(required=source):
+                self.assertTrue(source.is_file())
+        for source in [ROOT / "README.md", *sorted((ROOT / "docs").rglob("*.md"))]:
             for target in re.findall(r"\]\(([^)]+)\)",source.read_text()):
                 if "://" in target or target.startswith("#"):
                     continue
-                with self.subTest(source=name,target=target):
+                with self.subTest(source=source,target=target):
                     self.assertTrue((source.parent / target.split("#",1)[0]).is_file())
 
     def test_check_requires_current_worker_release_and_cli(self):

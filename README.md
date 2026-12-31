@@ -80,8 +80,7 @@ bash install.sh --upgrade-auto --confirm-ingress-blocked
 
 - [部署与运维](docs/operations.md)：安装、反向代理、升级、备份、恢复和安全边界
 - [使用指南](docs/usage.md)：MCP、WorkBuddy 管理、项目及成果
-- [验收记录](docs/acceptance.md)：测试范围、结果及未验证项
-- [历史版本](docs/history.md)
+- [验收标准](docs/acceptance.md)：离线回归、隔离部署、线上验收及历史记录
 - [主控委派规则](skill/SKILL.md)
 
 ## 开发
