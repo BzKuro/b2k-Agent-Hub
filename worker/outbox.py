@@ -8,6 +8,7 @@ import threading
 import time
 from urllib.error import HTTPError
 from contextlib import contextmanager
+from hub.result_wire import large_result
 from datetime import datetime, timedelta, timezone
 
 MAX_PAYLOAD=48*1024*1024
@@ -93,11 +94,15 @@ class Outbox:
         if path.is_symlink() or not path.is_file() or path.stat().st_size>MAX_PAYLOAD:
             raise ValueError("Invalid outbox record")
         raw=path.read_bytes()
-        body=json.loads(raw)
+        digest=hashlib.sha256(raw).hexdigest()
+        text=raw.decode(json.detect_encoding(raw),"surrogatepass")
+        del raw
+        body=json.loads(text)
+        del text
         if (not isinstance(body,dict) or body.get("id")!=path.stem or
                 not all(isinstance(body.get(k),str) and body[k] for k in ("worker","lease"))):
             raise ValueError("Invalid result identity")
-        return body,hashlib.sha256(raw).hexdigest()
+        return body,digest
 
     @contextmanager
     def reserve(self):
@@ -201,7 +206,10 @@ class Outbox:
                     if 0<=age<RENEW_SECONDS:
                         api("heartbeat",identity)
                     try:
-                        receipt=api("finish",body)
+                        # The old Hub's wildcard JSON route may return 400
+                        # for unknown binary actions; never speculate support.
+                        action="finish-v2" if receipt.get("result_wire")==2 and large_result(body) else "finish"
+                        receipt=api(action,body)
                         state=receipt["state"]
                     except HTTPError as exc:
                         if exc.code not in PERMANENT_ERRORS:

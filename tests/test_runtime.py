@@ -358,6 +358,39 @@ d.chmod(0)
 
 
 class UploadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_private_json_encoding_size_and_canonical_digest(self):
+        from starlette.requests import Request
+        from hashlib import sha256
+        from hub.store import json_digest
+        x={"summary":"测试 🧰","artifacts":{"b":"YQ==","a":"AA=="}}
+        async def load(raw,limit,headers=None):
+            calls=[]
+            async def receive():
+                calls.append(1)
+                return {"type":"http.request","body":raw,"more_body":False}
+            req=Request({"type":"http","method":"POST","path":"/worker/finish",
+                         "headers":headers or []},receive)
+            return await server.read_json(req,limit),calls
+        for encoding in ("utf-8","utf-8-sig","utf-16","utf-32"):
+            raw=json.dumps(x,ensure_ascii=False).encode(encoding)
+            actual,calls=await load(raw,len(raw))
+            self.assertEqual(actual,x);self.assertEqual(len(calls),1)
+            self.assertEqual(json_digest(actual),sha256(json.dumps(x,sort_keys=True,ensure_ascii=True,
+                separators=(",",":"),allow_nan=False).encode("ascii")).hexdigest())
+        with self.assertRaisesRegex(ValueError,"too large"):
+            await load(b"{}",1,[(b"content-length",b"2")])
+        with self.assertRaisesRegex(ValueError,"too large"):
+            await load(b"{}",1)
+        with self.assertRaisesRegex(ValueError,"mismatch"):
+            await load(b"{}",10,[(b"content-length",b"3")])
+
+    def test_private_finish_can_release_encoded_files_without_mutating_public_inputs(self):
+        data={"a":"YQ==","b":"AA=="}
+        self.assertEqual(server.decode_files(data),{"a":b"a","b":b"\0"})
+        self.assertEqual(data,{"a":"YQ==","b":"AA=="})
+        self.assertEqual(server.decode_files(data,consume=True),{"a":b"a","b":b"\0"})
+        self.assertEqual(data,{})
+
     async def test_large_posts_serialize_small_calls_bypass_and_cancel_releases(self):
         entered = []
         done = asyncio.Event()

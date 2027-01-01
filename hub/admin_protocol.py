@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 from .options import validate, MODEL
+from .limits import validate_git_change_limit
 
 PROTOCOL=1
 CLI_PIN="2.192.0"
@@ -67,7 +68,7 @@ def bound(value,limit,label):
     if len(canonical(value))>limit:raise ValueError(label+" too large")
     return value
 
-CONFIG_FIELDS=("model","context_window","max_turns","effort","context_mode","timeout","daily_limit","log_retention_days","concurrency","enabled_models","model_policy","paused")
+CONFIG_FIELDS=("model","context_window","max_turns","effort","context_mode","timeout","daily_limit","log_retention_days","concurrency","enabled_models","model_policy","paused","git_change_limit")
 SETTINGS_FIELDS=("context_window","max_turns","effort","context_mode","timeout","daily_limit","log_retention_days")
 MODEL_FIELDS=("model","enabled_models","model_policy","context_window","effort")
 QUEUE_FIELDS=("concurrency",)
@@ -76,6 +77,7 @@ def validate_config(values):
     for k,v in values.items():
         if k in ("model","context_window","max_turns","effort","context_mode"):validate(k,v)
         elif k in ("paused","model_policy"):boolean(v,k)
+        elif k=="git_change_limit":validate_git_change_limit(v)
         elif k=="enabled_models":
             if not isinstance(v,list) or len(v)>200 or any(not isinstance(x,str) for x in v) or len(set(v))!=len(v):raise ValueError("Invalid model list")
             for x in v:pattern(x,MODEL,"model")

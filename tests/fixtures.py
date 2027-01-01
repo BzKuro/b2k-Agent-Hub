@@ -28,7 +28,12 @@ class MockGitHub(Projects):
         super().__init__(s);self.calls=[]
     def client(self,p):return nullcontext(None)
     def api(self,c,method,path,**kwargs):
-        self.calls.append((method,path,kwargs.get("json",{})))
+        value=kwargs.get("json",{})
+        if "content" in kwargs:
+            raw=b"".join(kwargs["content"])
+            if len(raw)!=int(kwargs["headers"]["Content-Length"]):raise AssertionError("Incorrect streamed Git JSON size")
+            value=json.loads(raw)
+        self.calls.append((method,path,value))
         if "/git/commits/" in path:return {"tree":{"sha":"base-tree"}}
         if path.endswith("/blobs"):return {"sha":"blob"}
         if path.endswith("/trees"):return {"sha":"new-tree"}

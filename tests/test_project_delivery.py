@@ -26,6 +26,30 @@ from worker.outbox import MAX_PAYLOAD
 
 
 class ProjectTests(unittest.TestCase):
+    def test_streamed_archive_chunk_alignment_and_exact_size_limit(self):
+        from hub.projects import encode_archive,ProjectError
+        raw=bytes(range(256))*512+b"z"
+        for width in (1,2,3,257,65536):
+            with self.subTest(width=width):
+                self.assertEqual(encode_archive(raw[i:i+width] for i in range(0,len(raw),width)),
+                                 base64.b64encode(raw).decode("ascii"))
+        with patch("hub.projects.MAX_TOTAL",len(raw)):
+            self.assertEqual(encode_archive([raw]),base64.b64encode(raw).decode("ascii"))
+            with self.assertRaises(ProjectError):
+                encode_archive([raw,b"z"])
+
+    def test_exact_git_branch_ref_rejects_prefix_and_malformed_identity(self):
+        from hub.projects import ProjectError
+        p=Projects(None)
+        good={"ref":"refs/heads/topic/x","object":{"type":"commit","sha":"a"*40}}
+        with patch.object(p,"api",return_value=good) as api:
+            self.assertEqual(p.branch_sha(None,"owner/repo","topic/x"),"a"*40)
+            api.assert_called_once_with(None,"GET","/repos/owner/repo/git/ref/heads/topic/x")
+        for error in ([good],{**good,"ref":"refs/heads/topic/x2"},{**good,"object":{"type":"tag","sha":"a"*40}},
+                      {**good,"object":{"type":"commit","sha":"not-sha"}}):
+            with patch.object(p,"api",return_value=error),self.assertRaises(ProjectError):
+                p.branch_sha(None,"owner/repo","topic/x")
+
     def test_blank_token_edit_preserves_concurrent_owner_rotation(self):
         from contextlib import contextmanager
         from threading import Event
@@ -100,6 +124,18 @@ class PublicationTests(unittest.TestCase):
         self.changes = [{"path": "README.md", "base64": "YQ=="}]
         with self.s.db(True) as db:
             db.execute("UPDATE tasks SET base_commit='original' WHERE id=?", (job["id"],))
+
+    def test_late_invalid_change_prevents_all_git_writes(self):
+        bad=self.changes+[{"path":".github/workflows/secret.yml","base64":"YQ=="}]
+        r=self.p.finish(*self.args,bad)
+        self.assertEqual(r["status"],"failed")
+        self.assertEqual(self.p.calls,[])
+
+    def test_noncanonical_base64_is_normalized_before_git_publication(self):
+        r=self.p.finish(*self.args,[{"path":"file","base64":"AB=="}])
+        self.assertEqual(r["status"],"succeeded")
+        blob=[kwargs for method,path,kwargs in self.p.calls if path.endswith("/blobs")]
+        self.assertEqual(blob,[{"content":"AA==","encoding":"base64"}])
 
     def test_publish_excludes_cancel_and_other_finishes_until_commit(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -210,6 +246,9 @@ class ProjectCollection(unittest.TestCase):
         self.enterContext(patch.object(runner, "ROOT", self.root))
         self.enterContext(patch.object(runner, "HOME", self.root))
         self.store = Store(self.root / "hub.db")
+        # The existing 32/33 boundary cases exercise historical task limits;
+        # fresh default64 and per-task snapshot behavior have separate tests.
+        self.store.configure(git_change_limit=32)
         self.projects = MockGitHub(self.store)
         self.enterContext(patch.object(server, "store", self.store))
         self.enterContext(patch.object(server, "projects", self.projects))
@@ -493,6 +532,76 @@ Path('README.md').unlink()
         self.assertEqual(published["notes.txt"], ("100644", b"new\n"))
         self.assertEqual(published["tool.bin"], ("100755", b"\0\xff\r\n"))
 
+
+    def test_git_limit_snapshot_and_sixty_four_changes(self):
+        self.store.configure(git_change_limit=64)
+        self.store.submit("wide","wide","project",project_id=self.task["project_id"])
+        self.store.configure(git_change_limit=1)
+        with self.store.db(True) as conn:
+            conn.execute("UPDATE tasks SET status='failed' WHERE id=?",(self.task["id"],))
+        self.task=self.store.claim("worker",worker_version=VERSION)
+        self.assertEqual(self.task["git_change_limit"],64)
+        self.assertNotIn("git_change_limit",self.store.get(self.task["id"]))
+        with self.store.db(True) as conn:
+            conn.execute("UPDATE tasks SET base_commit='base' WHERE id=?",(self.task["id"],))
+        self.task["project"]={"archive":archive(),"rules":""}
+        script="from pathlib import Path\nfor i in range(64):Path(f'extra{i}').touch()"
+        result=self.deliver(script)
+        self.assertEqual(result["status"],"succeeded",result["error"])
+        self.assertTrue(result["pr_url"])
+        self.store.submit("narrow","narrow","project",project_id=self.task["project_id"])
+        t=self.store.claim("worker",worker_version=VERSION)
+        self.assertEqual(t["git_change_limit"],1)
+        for limit in (0,65,True,"64"):
+            from hub.limits import validate_git_change_limit
+            with self.assertRaises(ValueError):validate_git_change_limit(limit)
+
+    def test_legacy_database_task_keeps_32_change_limit(self):
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/"db"
+            store=Store(path)
+            t=store.submit("old","old")
+            with store.db(True) as conn:
+                conn.execute("ALTER TABLE tasks DROP COLUMN git_change_limit")
+                conn.execute("DELETE FROM settings WHERE key='git_change_limit'")
+            reopened=Store(path)
+            self.assertEqual(reopened.settings()["git_change_limit"],64)
+            self.assertEqual(reopened.claim("worker")["git_change_limit"],32)
+
+    def test_sixty_five_worker_and_hub_bounds_and_recovery(self):
+        import io,tarfile
+        from worker.recovery import export_changes
+        self.task["git_change_limit"]=64
+        script="from pathlib import Path"+chr(10)+"for i in range(65):Path(f'extra{i}').touch()"
+        result=runner.run_task(self.task,lambda:False,OfflineCLI(script))
+        self.assertEqual(result["status"],"failed")
+        self.assertIn("64",result["error"])
+        # Raw and normalized collectors independently enforce the same cap.
+        repo=self.root/"raw-bound";repo.mkdir()
+        runner.git(repo,"init","-q");runner.git(repo,"commit","--allow-empty","-qm","base")
+        baseline=runner.git(repo,"write-tree").decode().strip()
+        for i in range(65):(repo/f"entry{i}").touch()
+        with self.assertRaises(runner.ChangeLimitError):runner.stage_tree(repo,baseline,64)
+        with self.assertRaises(runner.ChangeLimitError):runner.changes(repo,baseline,git_limit=64)
+        with self.store.db(True) as conn:
+            conn.execute("UPDATE tasks SET git_change_limit=64 WHERE id=?",(self.task["id"],))
+        bogus=[{"path":f"wide{i}","mode":"100644","base64":"YQ=="} for i in range(65)]
+        terminal=self.projects.finish(self.task["id"],self.task["lease"],self.task["worker"],bogus)
+        self.assertEqual(terminal["status"],"failed")
+        self.assertFalse(self.projects.calls)
+        # Recovery is review-only and allows a previously legal wide result,
+        # even when the new configured limit is lower.
+        box=Outbox(self.root/"wide-recovery");aid="d"*32
+        changes=[{"path":f"file{i}","mode":"100644","base64":"YQ=="} for i in range(64)]
+        path=box.save({"id":aid,"worker":"fixture","lease":"fixture","changes":changes})
+        path.rename(path.with_suffix(".unresolved"))
+        out=io.BytesIO();export_changes(box.root,aid,out);out.seek(0)
+        with tarfile.open(fileobj=out,mode="r:") as archive:
+            manifest=json.load(archive.extractfile("manifest.json"))
+            self.assertEqual(len(manifest["changes"]),64)
+        aid="e"*32;path=box.save({"id":aid,"worker":"fixture","lease":"fixture","changes":changes+[{"path":"last","mode":"100644","base64":""}]})
+        path.rename(path.with_suffix(".unresolved"))
+        with self.assertRaises(ValueError):export_changes(box.root,aid,io.BytesIO())
 
 class DeliveryV030(unittest.TestCase):
     def setUp(self):

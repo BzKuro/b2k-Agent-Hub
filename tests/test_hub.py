@@ -657,6 +657,25 @@ class WebFormTests(unittest.TestCase):
         self.addCleanup(self.c.close)
         self.headers={"Origin":self.base,"Content-Type":"application/x-www-form-urlencoded"}
 
+    def test_owner_git_limit_form_validation_and_csrf(self):
+        self.assertEqual(self.c.post("/login",data={"password":self.password},follow_redirects=False).status_code,303)
+        page=self.c.get("/settings").text
+        csrf=re.search(r'name="csrf" value="([^"]+)"',page)[1]
+        self.assertIn('name="git_change_limit"',page)
+        body={"csrf":csrf,"do":"settings","concurrency":"1","daily_limit":"12","timeout":"1800",
+              "log_retention_days":"14","initial_paused":"0","git_change_limit":"16"}
+        denied=self.c.post("/action",data={**body,"csrf":"wrong"},follow_redirects=False)
+        self.assertGreaterEqual(denied.status_code,400)
+        self.assertEqual(self.s.settings()["git_change_limit"],64)
+        self.assertEqual(self.c.post("/action",data=body,follow_redirects=False).status_code,303)
+        self.assertEqual(self.s.settings()["git_change_limit"],16)
+        self.assertEqual(self.c.post("/action",data={**body,"git_change_limit":"65"},follow_redirects=False).status_code,400)
+        self.assertEqual(self.s.settings()["git_change_limit"],16)
+        # A legacy form missing the new field must preserve the stored value.
+        del body["git_change_limit"]
+        self.assertEqual(self.c.post("/action",data=body,follow_redirects=False).status_code,303)
+        self.assertEqual(self.s.settings()["git_change_limit"],16)
+
     def test_public_forms_reject_lengths_before_parsing(self):
         for path in ("/login","/oauth/approve"):
             with self.subTest(path=path):
