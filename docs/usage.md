@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 提交、查进度、下载、审查 | 任务中心 | 可按状态、项目和名称筛选。项目任务失败后，先核实远端分支/PR，再手动重试。 |
 | 换模型或设白名单 | 执行器 | 刷新账户目录，等刷新成功再选择默认模型。刷新只获取信息，不发起推理；Auto / Fast 等别名由 CLI 决定实际路由。要固定模型须选择已启用的具体 ID。 |
-| 调整运行参数 | 设置 | 可调并发、超时、每日任务数、日志保留、暂停，以及上下文窗口（如 `default/auto/max/64k/128k`）、回合数（默认 20）和推理强度。窗口和回合都不是积分硬上限。 |
+| 调整运行参数 | 设置 | 可调并发、Git 变更文件数、超时、每日任务数、日志保留、暂停，以及上下文窗口（如 `default/auto/max/64k/128k`）、回合数（默认 20）和推理强度。窗口和回合都不是积分硬上限。 |
 | 接入代码仓库 | 项目 | 每个仓库/基线分支单独登记，可配置项目规则、专用 PAT、Hindsight 库和执行参数，也可停用。只读授权检查不等于有 PR 写权限。 |
 | 授权或撤销客户端 | 接入 / 管理 | 普通任务和远程管理分别授权；开启管理总开关不会给现有连接提权。 |
 
@@ -67,7 +67,7 @@ docker compose exec -T --user 10001:10001 -e HOME=/home/buddy worker env -u WORK
 
 在 GitHub 创建 fine-grained PAT，**只选择一个允许委派的仓库**，权限 Contents: Read and write、Pull requests: Read and write（Metadata read 自动授予），设置到期时间。后台项目页输入 owner/repo、目标分支、Token 和项目规则。不同仓库分别授权。保护主分支，草稿 PR 的 CI 行为由仓库控制。
 
-Hub 固定源 commit、下载 GitHub 存档并交给 Worker，不把 GitHub Token 传给 CLI。Worker 返回差异，Hub 校验路径并用 Git Data API 提交到 `agent-hub/<task-id>`。禁止修改工作流、Git 配置、子模块配置、常见密钥配置；不支持 symlink/submodule/special file 快照。仓库压缩包不超过 16 MiB、解包不超过 80 MiB、每个文件不超过 8 MiB、最多 6000 条目；每任务最多 32 个变更、16 MiB。适合小型项目。发布失败可能留下独立分支，后台错误提示检查草稿分支，先审查再手动修复；不会自动重复创建 PR。
+Hub 固定源 commit、下载 GitHub 存档并交给 Worker，不把 GitHub Token 传给 CLI。Worker 返回差异，Hub 校验路径并用 Git Data API 提交到 `agent-hub/<task-id>`。禁止修改工作流、Git 配置、子模块配置、常见密钥配置；不支持 symlink/submodule/special file 快照。仓库压缩包不超过 16 MiB、解包不超过 80 MiB、每个文件不超过 8 MiB、最多 6000 条目；Git 变更文件数在「设置」中可调 1–64（默认 64），每任务入队时冻结；旧任务沿用 32。总变更数据仍不超过 16 MiB。普通文件的数量上限仍为 32。手工导出未确认记录仅供审查，独立使用 64 的硬上限，不授权发布。适合小型项目。发布失败可能留下独立分支，后台错误提示检查草稿分支，先审查再手动修复；不会自动重复创建 PR。
 
 ### Hindsight 项目知识（可选）
 

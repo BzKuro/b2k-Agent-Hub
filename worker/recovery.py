@@ -11,7 +11,8 @@ import sys
 import tarfile
 
 from worker.outbox import Outbox
-from worker.runner import MAX_FILE, MAX_FILES, MAX_TOTAL, safe
+from worker.runner import MAX_FILE, MAX_TOTAL, safe
+from hub.limits import MAX_GIT_CHANGES
 
 
 def export_changes(directory, task_id, output):
@@ -26,7 +27,7 @@ def export_changes(directory, task_id, output):
 
     body, _ = Outbox._read(directory / (task_id + ".unresolved"))
     changes = body.get("changes")
-    if not isinstance(changes, list) or not 1 <= len(changes) <= MAX_FILES:
+    if not isinstance(changes, list) or not 1 <= len(changes) <= MAX_GIT_CHANGES:
         raise ValueError("Missing or invalid changes")
     entries, files, seen = [], {}, set()
     total = 0

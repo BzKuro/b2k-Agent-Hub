@@ -3,14 +3,16 @@ import base64, errno, io, json, os, pathlib, re, shutil, signal, subprocess, tar
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+from hub.result_wire import MEDIA_TYPE,make_wire,wire_chunks
 from typing import Protocol
 from hub import VERSION
 from hub.usage import reported_usage as parse_usage
 from worker.outbox import Outbox
+from worker.workspace import WorkspaceBudget, WorkspaceCapacityError
 
-MAX_FILE=8*1024*1024
-MAX_TOTAL=16*1024*1024
-MAX_FILES=32
+from hub.limits import (MAX_FILE, MAX_TOTAL, MAX_FILES, LEGACY_GIT_CHANGES,
+                        validate_git_change_limit)
 MAX_CLI_OUTPUT=8*1024*1024
 HOME=pathlib.Path(os.getenv("BUDDY_HOME","/home/buddy"))
 ROOT=pathlib.Path(os.getenv("WORK_ROOT","/work"))
@@ -136,7 +138,8 @@ def prepare_baseline(repo,expected_tree):
     git(repo,"commit","--allow-empty","-qm","baseline")
     return tree,raw
 
-def stage_tree(repo,raw_baseline=None):
+def stage_tree(repo,raw_baseline=None,git_limit=LEGACY_GIT_CHANGES):
+    git_limit=validate_git_change_limit(git_limit)
     if raw_baseline:
         # A blanket add would convert untouched files whose committed blobs
         # predate the current rules. Normalize only files the CLI changed.
@@ -144,7 +147,7 @@ def stage_tree(repo,raw_baseline=None):
         paths=git(repo,"diff","--cached","--name-only","-z","--no-renames",
                   "--no-ext-diff","--no-textconv","--diff-filter=AMT",raw_baseline,"--")
         edited=[safe(p.decode("utf-8")) for p in paths.split(b"\0") if p]
-        if len(edited)>MAX_FILES:raise ChangeLimitError(f"Git change count exceeds {MAX_FILES} files")
+        if len(edited)>git_limit:raise ChangeLimitError(f"Git change count exceeds {git_limit} files")
         if edited:git(repo,"--literal-pathspecs","add","--renormalize","--",*edited)
     else:
         git(repo,"add","-A")
@@ -154,11 +157,12 @@ def stage_tree(repo,raw_baseline=None):
 class ChangeLimitError(ValueError):
     """Safe, locally generated diagnostics without filenames or Git output."""
 
-def changes(repo,baseline,tree=None):
-    if tree is None:tree=stage_tree(repo)
+def changes(repo,baseline,tree=None,git_limit=LEGACY_GIT_CHANGES):
+    git_limit=validate_git_change_limit(git_limit)
+    if tree is None:tree=stage_tree(repo,git_limit=git_limit)
     raw=git(repo,"diff","--raw","--no-abbrev","-z","--no-renames","--no-ext-diff",
             "--no-textconv",baseline,tree,"--").split(b"\0")
-    if len(raw)>2*MAX_FILES+1:raise ChangeLimitError(f"Git change count exceeds {MAX_FILES} files")
+    if len(raw)>2*git_limit+1:raise ChangeLimitError(f"Git change count exceeds {git_limit} files")
     result=[];total=working_total=0
     for i in range(0,len(raw)-1,2):
         _,mode,_,oid,st=raw[i].decode("ascii").split()
@@ -307,12 +311,14 @@ def supervise(proc, stdout, stderr, heartbeat, deadline):
         return heartbeat_reason() if pending is not None else ""
 
 
-def collect_results(root,baseline,with_changes,output,*,allow_patch=True,raw=False):
+def collect_results(root,baseline,with_changes,output,*,allow_patch=True,raw=False,git_limit=LEGACY_GIT_CHANGES):
+    git_limit=validate_git_change_limit(git_limit)
     # Keep both phases unprivileged and within the original collection deadline.
     # Hand off ordinary files first, even if the Git collector later exits or times out.
     deadline=time.monotonic()+45
     def invoke(phase,option):
         args=[sys.executable,"-m","worker.runner",phase,str(root),baseline or "",str(option)]
+        if phase!="--collect":args.append(str(git_limit))
         remaining=deadline-time.monotonic()
         if remaining<=0:return {"collection_error":"collector timed out"}
         try:
@@ -339,23 +345,35 @@ def collect_results(root,baseline,with_changes,output,*,allow_patch=True,raw=Fal
             problem=project.get("collection_error")
     return problem
 
-def run_task(task,heartbeat,executor=None,persist=None,workspace_failed=None,launch_guard=None,managed_plugin=None,authorize_launch=None):
+def run_task(task,heartbeat,executor=None,persist=None,workspace_failed=None,launch_guard=None,managed_plugin=None,authorize_launch=None,workspace_budget=None,consume_payload=False):
     root=None
+    reservation=None
+    preparing_dirs=False
     dirs_created=workspace_prepared=False
     output={"status":"failed","summary":"","error":"","artifacts":{},"changes":[],"log":"","session_id":"","pause":False}
     proc=None
     try:
+        git_limit=validate_git_change_limit(task.get("git_change_limit",LEGACY_GIT_CHANGES))
+        project=task.get("project")
+        raw=base64.b64decode(project["archive"],validate=True) if project else None
+        if workspace_budget is not None:
+            reservation=workspace_budget.reserve(task.get("files",[]),raw,safe)
+        preparing_dirs=True
         root=pathlib.Path(tempfile.mkdtemp(prefix="job-",dir=ROOT))
         ins,out,repo=[root/x for x in ("inputs","out","workspace")]
         for p in (ins,out,repo):p.mkdir()
         dirs_created=True
         for f in task.get("files",[]):put(ins,f["name"],base64.b64decode(f["base64"],validate=True))
-        project=task.get("project")
-        if project:unpack(base64.b64decode(project["archive"]),repo)
+        if raw is not None:unpack(raw,repo)
+        del raw
+        if consume_payload:
+            task.pop("files",None)
+            if project:project.pop("archive",None)
         owned(root)
         expected_tree=project.get("tree") if project else None
         baseline,raw_archive=prepare_baseline(repo,expected_tree) if project else (None,False)
         workspace_prepared=True
+        if workspace_budget is not None:workspace_budget.verify_prepared(reservation)
         prompt="Complete the assigned task independently. Do not access unrelated files or services. Do not modify system/config/credentials. Report concrete results, checks run, and limitations concisely. Never claim tests you did not run.\n"
         prompt+=f"Input files: {ins}\nWrite deliverable files ONLY to {out}.\n"
         if task["mode"]=="text":prompt+="Return final text; no repository changes are needed.\n"
@@ -445,7 +463,7 @@ def run_task(task,heartbeat,executor=None,persist=None,workspace_failed=None,lau
             with_changes=bool(project and (not failed_before_collection or keep_partial))
             try:
                 problem=collect_results(root,baseline,with_changes,output,
-                                        allow_patch=not expected_tree or baseline==expected_tree,raw=raw_archive)
+                                        allow_patch=not expected_tree or baseline==expected_tree,raw=raw_archive,git_limit=git_limit)
             except Exception as exc:
                 # Preserve the primary CLI failure and usage even when a
                 # second collection step fails. Retain actual storage stop.
@@ -472,7 +490,9 @@ def run_task(task,heartbeat,executor=None,persist=None,workspace_failed=None,lau
         if isinstance(e,subprocess.CalledProcessError):
             storage_error=git_storage_failure(e,root)
             output["error"]="Could not prepare local Git workspace"
-        if not dirs_created or storage_error:
+        if isinstance(e,WorkspaceCapacityError):
+            output['pause']=False
+        elif (preparing_dirs and not dirs_created) or storage_error:
             # Count all initial mkdirs as infrastructure setup, and stop on any
             # preparation I/O failure. Invalid task data (e.g. a rejected tar
             # archive) still fails just that job once directories are ready.
@@ -482,9 +502,19 @@ def run_task(task,heartbeat,executor=None,persist=None,workspace_failed=None,lau
             if workspace_failed is not None:workspace_failed()
         elif isinstance(e,FileNotFoundError):output["pause"]=True
     finally:
-        if proc is not None and proc.poll() is None:kill(proc)
-        if persist is not None:persist(output)
-        if root is not None:shutil.rmtree(root,ignore_errors=True)
+        try:
+            if proc is not None and proc.poll() is None:kill(proc)
+            # Preserve the only recoverable workspace if durable saving fails.
+            if persist is not None:persist(output)
+            if root is not None:
+                try:shutil.rmtree(root)
+                except FileNotFoundError:pass
+                except OSError:
+                    if workspace_failed is not None:workspace_failed()
+                    if persist is None:
+                        output.update(pause=True,status="failed",error=(output["error"]+"; " if output["error"] else "")+"Workspace cleanup failed")
+        finally:
+            if reservation is not None:workspace_budget.release(reservation)
     return output
 
 def main():
@@ -493,6 +523,7 @@ def main():
     ROOT.mkdir(parents=True,exist_ok=True);HOME.mkdir(parents=True,exist_ok=True)
     if os.geteuid()==0:os.chown(HOME,RUN_UID,RUN_GID)
     slots=max(1,min(4,int(os.getenv("WORKER_SLOTS","1"))))
+    workspace_budget=WorkspaceBudget(ROOT)
     outbox=Outbox(os.getenv("OUTBOX_DIR","/outbox"));fatal=threading.Event();workspace_unhealthy=threading.Event()
     health_lock=threading.Lock()
     def halt_reason():
@@ -511,6 +542,22 @@ def main():
         try:return outbox.info()
         except OSError:return "回传目录状态不可读取"
     def api(action,body):
+        if action=="receipt":
+            body={**body,"result_wire":2}
+        if action=="finish-v2":
+            # Outbox chooses V2 only after a fresh explicit receipt capability;
+            # the old wildcard endpoint may reject unknown routes with 400.
+            try:prefix,values,length=make_wire(body)
+            except (ValueError,TypeError,RecursionError):action="finish"
+            else:
+                request=Request(url+"/worker/finish-v2",wire_chunks(prefix,values),headers={
+                    "Authorization":"Bearer "+token,"Content-Type":MEDIA_TYPE,"Content-Length":str(length)})
+                try:
+                    with urlopen(request,timeout=720) as r:return json.load(r)
+                except HTTPError as exc:
+                    if exc.code!=404:raise
+                    exc.close()
+                    action="finish"
         request=Request(url+"/worker/"+action,json.dumps(body).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
         with urlopen(request,timeout=720 if action=="finish" else 120 if action=="claim" else 10) as r:
             if action.startswith("admin/"):
@@ -518,6 +565,12 @@ def main():
                 data=r.read(WIRE_LIMIT+1)
                 if len(data)>WIRE_LIMIT:raise ValueError("Management reply too large")
                 return strict_json(data)
+            if action=="claim":
+                raw=r.read(48*1024*1024+1)
+                if len(raw)>48*1024*1024:raise ValueError("Worker claim reply too large")
+                text=raw.decode(json.detect_encoding(raw),"surrogatepass")
+                del raw
+                return json.loads(text)
             return json.load(r)
     try:
         version=subprocess.run(["codebuddy","--version"],env=user_env(),**user_args(),capture_output=True,timeout=20,check=True).stdout.decode()[:100].strip()
@@ -610,7 +663,8 @@ def main():
                             # never calls run_task again, even after a lost ack.
                             run_task(task,lambda:api("heartbeat",args)["cancel"],persist=persist,
                                      workspace_failed=mark_workspace_failed,launch_guard=launch_guard,
-                                     managed_plugin=coordinator.snapshot_plugin(),authorize_launch=lambda:api("launch",args))
+                                     managed_plugin=coordinator.snapshot_plugin(),authorize_launch=lambda:api("launch",args),
+                                     workspace_budget=workspace_budget,consume_payload=True)
                     if not fatal.is_set():outbox.reconcile(api,preferred=task["id"])
                 except Exception as e:
                     print("Worker connection or delivery error:",type(e).__name__,flush=True)
@@ -650,13 +704,13 @@ def collect_entry(root,baseline,project):
         result["patch_budget"]=min(MAX_FILE,remaining) if len(files)<MAX_FILES and not result.get("collection_error") else 0
     print(json.dumps(result))
 
-def collect_git(root,baseline,patch_budget,raw=False):
+def collect_git(root,baseline,patch_budget,raw=False,git_limit=LEGACY_GIT_CHANGES):
     repo=pathlib.Path(root)/"workspace"
     result={"changes":[]}
     try:
         if repo.is_symlink():raise ValueError("Workspace symlink forbidden")
-        tree=stage_tree(repo,baseline if raw else None)
-        result["changes"]=changes(repo,baseline,tree)
+        tree=stage_tree(repo,baseline if raw else None,git_limit)
+        result["changes"]=changes(repo,baseline,tree,git_limit)
         if result["changes"] and patch_budget:
             patch=git(repo,"diff","--no-ext-diff","--no-textconv","--no-renames","--binary",baseline,tree,"--")
             if patch and len(patch)<=patch_budget:
@@ -672,8 +726,9 @@ def collect_git(root,baseline,patch_budget,raw=False):
     print(json.dumps(result))
 if __name__=="__main__":
     if len(sys.argv)==5 and sys.argv[1]=="--collect":collect_entry(*sys.argv[2:])
-    elif len(sys.argv)==5 and sys.argv[1] in ("--changes","--raw-changes"):
-        collect_git(sys.argv[2],sys.argv[3],int(sys.argv[4]),sys.argv[1]=="--raw-changes")
+    elif len(sys.argv) in (5,6) and sys.argv[1] in ("--changes","--raw-changes"):
+        collect_git(sys.argv[2],sys.argv[3],int(sys.argv[4]),sys.argv[1]=="--raw-changes",
+                    int(sys.argv[5]) if len(sys.argv)==6 else LEGACY_GIT_CHANGES)
     elif len(sys.argv)==3 and sys.argv[1]=="--raw-index":
         try:stage_raw(pathlib.Path(sys.argv[2]))
         except subprocess.CalledProcessError as exc:

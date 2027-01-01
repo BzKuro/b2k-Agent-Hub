@@ -22,6 +22,9 @@ from .dispatch import offload
 from .projects import Projects, project_error
 from .web import install_web
 from .uploads import UploadGate,bounded_body
+from .result_receive import SpoolBudget,receive as receive_result
+from .result_wire import MEDIA_TYPE,canonical_hash,canonical_parts,large_result
+from .memory import release_heap
 from .origin import canonical_origin,origin_variants,host_variants
 from starlette.exceptions import HTTPException
 
@@ -92,12 +95,18 @@ mcp=FastMCP("B2K Agent Hub",instructions="Delegate independent, non-sensitive re
     host="0.0.0.0",port=8080,stateless_http=True,json_response=True,streamable_http_path="/mcp",
     max_request_body_size=24*1024*1024,
     transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True,allowed_hosts=list(dict.fromkeys([*host_variants(BASE),"hub:8080","127.0.0.1:8080","localhost:8080"])),allowed_origins=origin_variants(BASE)))
-def decode_files(files):
+def decode_files(files, *, consume=False):
     files=files or {}
     if not isinstance(files,dict) or len(files)>MAX_FILES:raise ValueError("Invalid files")
     if any(not isinstance(x,str) or len(x)>4*((MAX_FILE+2)//3) for x in files.values()):raise ValueError("Invalid file or file exceeds 8 MiB")
     if sum(len(x) for x in files.values())>MAX_TOTAL*4//3+MAX_FILES*4:raise ValueError("Input exceeds size limit")
-    return {k:base64.b64decode(v,validate=True) for k,v in files.items()}
+    if not consume:return {k:base64.b64decode(v,validate=True) for k,v in files.items()}
+    # Only private finish calls opt in after canonical digest verification.
+    # Drop each encoded value as soon as its decoded bytes are available.
+    decoded={}
+    for name in list(files):
+        decoded[name]=base64.b64decode(files.pop(name),validate=True)
+    return decoded
 
 
 def store_tool(*, annotations):
@@ -193,29 +202,43 @@ _admin_model.model_config["extra"]="forbid"
 _admin_model.model_rebuild(force=True)
 _admin_tool.parameters=_admin_model.model_json_schema()
 
-async def read_json(req):
-    b=bytearray()
-    async for chunk in req.stream():
-        b.extend(chunk)
-        if len(b)>48*1024*1024:raise ValueError("Request too large")
-    v=json.loads(b)
+# The private Worker uses at most 48 MiB for a full result (artifacts plus
+# changes). Small protocol messages need no such allowance. A legacy ACP
+# catalog may contain escaped Unicode; 16 MiB covers its 2 MiB source budget.
+WORKER_BODY_LIMITS={"finish":48*1024*1024,"catalog":16*1024*1024,
+                    **dict.fromkeys(("observe","claim","heartbeat","launch","receipt"),64*1024)}
+
+async def read_json(req,limit=48*1024*1024):
+    try:b=await bounded_body(req,limit,"Request")
+    except HTTPException as exc:raise ValueError(exc.detail) from None
+    # Match json.loads(bytes/bytearray)'s BOM/UTF-16/32 and surrogate handling
+    # for old Worker requests, but release the bytes before the JSON parser
+    # constructs a second large object graph.
+    raw=b.decode(json.detect_encoding(b),"surrogatepass")
+    del b
+    v=json.loads(raw)
     if not isinstance(v,dict):raise ValueError("Expected JSON object")
     return v
 
 
 async def claim_json(task):
-    """Stream the existing JSON envelope without widening all base64 to Unicode."""
-    limit = 64 * 1024
-    buf = bytearray()
-    encoder = json.JSONEncoder(ensure_ascii=True, allow_nan=False, separators=(",", ":"))
-    for part in encoder.iterencode({"task": task}):
-        for pos in range(0, len(part), limit):
-            buf.extend(part[pos:pos + limit].encode("ascii"))
-            if len(buf) >= limit:
-                yield bytes(buf)
-                buf.clear()
-    if buf:
-        yield bytes(buf)
+    """Same JSON claim schema, with bounded binary and ASCII encoding chunks."""
+    limit=64*1024
+    buf=bytearray()
+    parts=canonical_parts({"task":task},sort_keys=False)
+    try:
+        for part in parts:
+            for pos in range(0,len(part),limit):
+                buf.extend(part[pos:pos+limit])
+                if len(buf)>=limit:
+                    yield bytes(buf)
+                    buf.clear()
+        if buf:yield bytes(buf)
+    finally:
+        # End the generator before releasing large raw attachments/archives.
+        parts.close()
+        del parts,task
+        await asyncio.to_thread(release_heap)
 
 async def knowledge(task,project):
     """Optional bounded, read-only project context via official MCP client."""
@@ -258,11 +281,82 @@ async def worker_admin(req):
         return JSONResponse({"error":"Management protocol unavailable"},500)
     finally:_admin_slots.release()
 
+def finish_result(body,args,payload_hash,*,staged=False):
+    receipt=store.result_receipt(*args,payload_hash)
+    if receipt["state"]=="acknowledged":return JSONResponse(receipt)
+    if receipt["state"]!="pending":return JSONResponse(receipt,409)
+    status=body["status"];summary=str(body.get("summary",""));error=str(body.get("error",""))
+    files=(body.get("artifacts") or {}) if staged else decode_files(body.get("artifacts"),consume=True)
+    result=dict(summary=summary,error=error,artifacts=files,log=str(body.get("log","")),
+                session_id=str(body.get("session_id","")),pause=body.get("pause") is True,
+                reported_usage=body.get("usage"),receipt_digest=payload_hash,
+                pause_reason=body.get("pause_reason"))
+    if status=="succeeded" and store.get(args[0])["mode"]=="project":
+        r=projects.finish(*args,body.get("changes",[]),**result)
+    else:
+        r=store.finish(*args,status,**result)
+    return JSONResponse({"state":"acknowledged","status":r["status"],"pr_url":r["pr_url"]})
+
+
+_result_upload=asyncio.Lock()
+_result_budget=SpoolBudget()
+
+
+def staged_finish(body,digest,spool):
+    # This thread owns the spool until ALL SQLite/Git work returns, even if
+    # the HTTP request is cancelled. The Worker keeps its durable outbox
+    # until it receives a matching terminal receipt.
+    try:
+        if canonical_hash(body)!=digest:raise ValueError("Result payload hash mismatch")
+        args=(body["id"],body["lease"],bounded(body["worker"],100,"Worker"))
+        return finish_result(body,args,digest,staged=True)
+    finally:
+        spool.close()
+        release_heap()
+
+
+@mcp.custom_route("/worker/finish-v2",methods=["POST"])
+async def worker_finish_v2(req):
+    if not equal(req.headers.get("Authorization"),"Bearer "+WORKER_KEY):return JSONResponse({"error":"Unauthorized"},401)
+    if req.headers.get("Content-Type")!=MEDIA_TYPE:return JSONResponse({"error":"Invalid content type"},400)
+    async def check(body,digest):
+        args=(body["id"],body["lease"],bounded(body["worker"],100,"Worker"))
+        return await asyncio.to_thread(store.result_receipt,*args,digest)
+    try:
+        try:await asyncio.wait_for(_result_upload.acquire(),timeout=2)
+        except asyncio.TimeoutError:return JSONResponse({"error":"Ordinary upload busy","retryable":True},503)
+        try:
+            async with asyncio.timeout(60):
+                receipt,body,digest,spool=await receive_result(req,store,_result_budget,check)
+        finally:_result_upload.release()
+        if receipt is not None:return JSONResponse(receipt,200 if receipt["state"]=="acknowledged" else 409)
+        # run_in_executor submits synchronously; the scheduled function owns
+        # cleanup. Shield does not cancel the executor on client disconnect.
+        try:future=asyncio.get_running_loop().run_in_executor(None,staged_finish,body,digest,spool)
+        except BaseException:
+            spool.close()
+            raise
+        try:return await asyncio.shield(future)
+        except asyncio.CancelledError:
+            # The executor still owns the spool; consume any late exception
+            # without logging potentially sensitive result data.
+            future.add_done_callback(lambda f:f.exception() if not f.cancelled() else None)
+            raise
+    except (DeferredDelivery,OSError,asyncio.TimeoutError):
+        return JSONResponse({"error":"Ordinary delivery deferred","retryable":True},503)
+    except (ValueError,KeyError,TypeError,RecursionError) as e:return JSONResponse({"error":str(e)[:300]},400)
+    except Exception:
+        logger.exception("Private result delivery failed")
+        return JSONResponse({"error":"Internal worker request error"},500)
+
+
 @mcp.custom_route("/worker/{action}",methods=["POST"])
 async def worker(req):
     if not equal(req.headers.get("Authorization"),"Bearer "+WORKER_KEY):return JSONResponse({"error":"Unauthorized"},401)
     try:
-        body=await read_json(req);action=req.path_params["action"]
+        action=req.path_params["action"]
+        if action not in WORKER_BODY_LIMITS:return JSONResponse({"error":"Unknown action"},404)
+        body=await read_json(req,WORKER_BODY_LIMITS[action])
         wid=bounded(body["worker"],100,"Worker")
         if action=="catalog":
             await asyncio.to_thread(store.catalog_finish,wid,body["id"],body["lease"],body.get("items",[]),body.get("error",""))
@@ -279,10 +373,10 @@ async def worker(req):
                 return JSONResponse({"task":None,"blocked":"worker_version_mismatch","hub_version":VERSION})
             job=await asyncio.to_thread(store.catalog_claim,*identity)
             if job:return JSONResponse({"task":None,"maintenance":job})
-            t=await asyncio.to_thread(store.claim,*identity)
+            t=await asyncio.to_thread(store.claim,*identity,stream_files=True)
             if t and t["mode"]=="project":
                 try:
-                    t["project"]=await asyncio.to_thread(projects.prepare,t)
+                    t["project"]=await asyncio.to_thread(projects.prepare,t,stream_archive=True)
                     p=await asyncio.to_thread(projects.get,t["project_id"])
                     if p["knowledge_bank"] and t.get("context_mode")=="project":
                         try:t["knowledge"]=await knowledge(t,p)
@@ -297,26 +391,21 @@ async def worker(req):
         if action=="heartbeat":return JSONResponse(await asyncio.to_thread(store.heartbeat,*args))
         if action=="launch":return JSONResponse(await asyncio.to_thread(store.authorize_launch,*args))
         if action=="receipt":
-            return JSONResponse(await asyncio.to_thread(store.result_receipt,*args,body["payload_hash"]))
+            receipt=await asyncio.to_thread(store.result_receipt,*args,body["payload_hash"])
+            # Explicit capability negotiation: old clients see byte-for-byte
+            # the existing receipt fields; new clients use V2 only when offered.
+            if type(body.get("result_wire")) is int and body["result_wire"]==2 and receipt["state"]=="pending":
+                receipt["result_wire"]=2
+            return JSONResponse(receipt)
         if action=="finish":
-            # Compute from the exact canonical JSON body; the worker is authenticated
-            # but may retry after an ambiguous HTTP acknowledgement.
+            # Legacy private endpoint and old durable JSON payloads retain the
+            # exact canonical digest and acknowledged/replay semantics.
             payload_hash=json_digest(body)
-            receipt=await asyncio.to_thread(store.result_receipt,*args,payload_hash)
-            if receipt["state"]=="acknowledged":return JSONResponse(receipt)
-            if receipt["state"]!="pending":
-                return JSONResponse(receipt,409)
-            status=body["status"];summary=str(body.get("summary",""));error=str(body.get("error",""))
-            files=decode_files(body.get("artifacts"))
-            result=dict(summary=summary,error=error,artifacts=files,log=str(body.get("log","")),
-                        session_id=str(body.get("session_id","")),pause=body.get("pause") is True,
-                        reported_usage=body.get("usage"),receipt_digest=payload_hash,
-                        pause_reason=body.get("pause_reason"))
-            if status=="succeeded" and (await asyncio.to_thread(store.get,args[0]))["mode"]=="project":
-                r=await asyncio.to_thread(projects.finish,*args,body.get("changes",[]),**result)
-            else:
-                r=await asyncio.to_thread(store.finish,*args,status,**result)
-            return JSONResponse({"state":"acknowledged","status":r["status"],"pr_url":r["pr_url"]})
+            trim=large_result(body)
+            try:return await asyncio.to_thread(finish_result,body,args,payload_hash)
+            finally:
+                del body
+                if trim:await asyncio.to_thread(release_heap)
         return JSONResponse({"error":"Unknown action"},404)
     except DeferredDelivery as e:return JSONResponse({"error":str(e)[:300],"retryable":True},503)
     except (ValueError,KeyError,TypeError) as e:return JSONResponse({"error":str(e)[:300]},400)

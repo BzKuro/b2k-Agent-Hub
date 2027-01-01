@@ -10,6 +10,7 @@ from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from python_multipart.multipart import MultipartParser, MultipartState, parse_options_header
 from . import VERSION
+from .resources import deployment_settings
 from .auth import hash_key,equal
 from .dispatch import offload
 from .store import now, TERMINAL
@@ -60,8 +61,8 @@ def approval_complete(redirect):
 
 FIELD_LIMITS={"title":240,"instruction":32000,"name":100,"repo":240,"branch":250,"token":500,"rules":12000,"knowledge_bank":100,"q":240,"note":4000,"challenge":128}
 BYTE_LIMITS={"title":240,"instruction":32000}
-NUMBER_LIMITS={"concurrency":(1,4),"daily_limit":(1,100),"timeout":(30,7200),"log_retention_days":(1,90),"max_turns":(1,100)}
-ERR_MAP={"Invalid concurrency":("concurrency","并发上限为 1–4。"),"Invalid daily_limit":("daily_limit","每日任务上限为 1–100。"),"Invalid timeout":("timeout","超时为 30–7200 秒。"),"Invalid log_retention_days":("log_retention_days","日志保留为 1–90 天。"),"Max turns must be 1–100":("max_turns","最大回合数为 1–100。"),"Invalid repo or branch":("repo","请检查仓库 owner/repo 和目标分支格式。"),"Project token required":("token","请输入有效的 GitHub Token。"),"Select registered project":("project_id","请选择已启用的项目。"),"Project mode required":("project_id","只有 GitHub 项目任务可关联项目。"),"Unknown or disabled project":("project_id","项目不存在或已停用。"),"Select an enabled model":("model","请选择已勾选且可用的模型。"),"Enable at least one discovered model":("enabled_models","启用白名单时至少勾选一个已发现的模型。"),"Selected model does not advertise that effort":("effort","所选模型不支持此推理强度。"),"Selected model does not advertise that context window":("context_window","所选模型不支持此上下文窗口。"),"Context window must be auto/default/max or 32k–16m":("context_window","请输入 auto/default/max 或 32k–16m 范围内的窗口。"),"Create a new project for a different repository or base branch":("repo","仓库或分支变更需要添加新项目。"),"请选择通过或需修改。":("verdict","请选择通过或需修改。")}
+NUMBER_LIMITS={"concurrency":(1,4),"daily_limit":(1,100),"timeout":(30,7200),"log_retention_days":(1,90),"max_turns":(1,100),"git_change_limit":(1,64)}
+ERR_MAP={"Invalid Git change limit":("git_change_limit","Git 变更文件数上限为 1–64。"),"Invalid concurrency":("concurrency","并发上限为 1–4。"),"Invalid daily_limit":("daily_limit","每日任务上限为 1–100。"),"Invalid timeout":("timeout","超时为 30–7200 秒。"),"Invalid log_retention_days":("log_retention_days","日志保留为 1–90 天。"),"Max turns must be 1–100":("max_turns","最大回合数为 1–100。"),"Invalid repo or branch":("repo","请检查仓库 owner/repo 和目标分支格式。"),"Project token required":("token","请输入有效的 GitHub Token。"),"Select registered project":("project_id","请选择已启用的项目。"),"Project mode required":("project_id","只有 GitHub 项目任务可关联项目。"),"Unknown or disabled project":("project_id","项目不存在或已停用。"),"Select an enabled model":("model","请选择已勾选且可用的模型。"),"Enable at least one discovered model":("enabled_models","启用白名单时至少勾选一个已发现的模型。"),"Selected model does not advertise that effort":("effort","所选模型不支持此推理强度。"),"Selected model does not advertise that context window":("context_window","所选模型不支持此上下文窗口。"),"Context window must be auto/default/max or 32k–16m":("context_window","请输入 auto/default/max 或 32k–16m 范围内的窗口。"),"Create a new project for a different repository or base branch":("repo","仓库或分支变更需要添加新项目。"),"请选择通过或需修改。":("verdict","请选择通过或需修改。")}
 def err_info(message):
     for name,label in (("title","任务名称"),("instruction","执行要求")):
         if str(message)==name.capitalize()+" must be nonempty and ≤ "+str(BYTE_LIMITS[name])+" bytes":
@@ -500,9 +501,16 @@ def install_web(mcp,s,p,oauth,base,management=None):
         st=s.settings();data=data or {};v=lambda k:data.get(k,st[k]);paused=('paused' in data) if data else st['paused']
         if data and data.get('initial_paused') in ('0','1') and paused==(data['initial_paused']=='1'):
             paused=st['paused']  # unchanged draft follows the latest operator pause
-        fields='<div class="stack">'+err_banner(error)+hidden('settings')+input_hidden('initial_paused',int(st['paused']))+request_field(data.get('request_id'))+'<div class="options">'+''.join(field(k,l,v(k),'number',True,error=error) for k,l in [('concurrency','并发上限（1–4）'),('daily_limit','每日任务数上限'),('timeout','单任务超时（秒）'),('log_retention_days','日志保留天数')])+'</div><h3>执行参数</h3>'+exec_fields(st,data or st,inherit=False,include_model=False,error=error)+'<label class="check-label"><input type="checkbox" name="paused" '+('checked' if paused else '')+'> 暂停领取新任务</label></div>'
+        fields='<div class="stack">'+err_banner(error)+hidden('settings')+input_hidden('initial_paused',int(st['paused']))+request_field(data.get('request_id'))+'<div class="options">'+''.join(field(k,l,v(k),'number',True,error=error) for k,l in [('concurrency','并发上限（1–4）'),('daily_limit','每日任务数上限'),('timeout','单任务超时（秒）'),('log_retention_days','日志保留天数'),('git_change_limit','Git 变更文件数上限（1–64）')])+'</div><h3>执行参数</h3>'+exec_fields(st,data or st,inherit=False,include_model=False,error=error)+'<label class="check-label"><input type="checkbox" name="paused" '+('checked' if paused else '')+'> 暂停领取新任务</label></div>'
+        deployed=deployment_settings()
+        profile={"light":"轻量","standard":"标准","custom":"自定义"}[deployed["profile"]]
+        effective=min(st["concurrency"],deployed["slots"])
+        resources_line=panel("部署资源",'<dl class="details-list"><div><dt>配置档位</dt><dd>'+e(profile)+'</dd></div>'+
+            '<div><dt>Hub / Worker</dt><dd>'+e(deployed["hub_memory"])+' / '+e(deployed["worker_memory"])+'</dd></div>'+
+            '<div><dt>临时工作区</dt><dd>'+e(deployed["workspace"])+'</dd></div>'+
+            '<div><dt>当前有效并发 / 本地槽位</dt><dd>'+str(effective)+' / '+str(deployed["slots"])+'</dd></div></dl>')
         storage=s.storage_status();stats=''.join('<div><dt>'+e({'input':'输入文件','output':'成果文件'}.get(k,k))+'</dt><dd>'+str(v['count'])+' 个 · '+e(bytes_text(v['bytes']))+'</dd></div>' for k,v in storage['files'].items());storage_line=panel('存储','<dl class="details-list"><div><dt>SQLite（数据库及 WAL）</dt><dd>'+e(bytes_text(storage['db_bytes']))+'</dd></div>'+stats+'</dl>'+folded('精确字节数','<p>SQLite（数据库及 WAL）：'+str(storage['db_bytes'])+' B</p>'+''.join('<p>'+e(k)+'：'+str(v['bytes'])+' B</p>' for k,v in storage['files'].items()))+'<p class="muted">附件、历史事件和未解决结果不随日志自动删除；请定期备份。</p>')
-        return render('设置',heading('运行设置')+(pending_config('settings') if https_management else '')+panel('运行参数',form(a['csrf'],'/action',fields,'保存设置'))+storage_line+panel('会话',form(a['csrf'],'/action',hidden('logout'),'退出登录','')),True,400 if error else 200)
+        return render('设置',heading('运行设置')+(pending_config('settings') if https_management else '')+panel('运行参数',form(a['csrf'],'/action',fields,'保存设置'))+resources_line+storage_line+panel('会话',form(a['csrf'],'/action',hidden('logout'),'退出登录','')),True,400 if error else 200)
     @mcp.custom_route('/settings',methods=['GET'])
     @offload
     def settings(req):
@@ -634,7 +642,7 @@ def install_web(mcp,s,p,oauth,base,management=None):
         b+=field('password','管理员密码（确认此项高风险操作）',kind='password',required=True)
         before,after=v['before'],v['after'];diff=[]
         if v['operation'] in ('owner.config','settings.update','models.configure','queue.configure','queue.pause','queue.resume'):
-            labels={'model':'默认模型','enabled_models':'勾选模型','model_policy':'模型白名单','context_window':'上下文窗口','effort':'推理强度','max_turns':'最大回合数','context_mode':'上下文来源','concurrency':'并发上限','daily_limit':'每日任务上限','timeout':'超时','log_retention_days':'日志保留','paused':'暂停领取'}
+            labels={'model':'默认模型','enabled_models':'勾选模型','model_policy':'模型白名单','context_window':'上下文窗口','effort':'推理强度','max_turns':'最大回合数','context_mode':'上下文来源','concurrency':'并发上限','daily_limit':'每日任务上限','timeout':'超时','log_retention_days':'日志保留','git_change_limit':'Git 变更文件数上限','paused':'暂停领取'}
             for k in sorted(set(before)|set(after)):
                 if before.get(k)!=after.get(k):diff.append('<tr><td>'+e(labels.get(k,k))+'</td><td data-label="当前">'+e(json.dumps(before.get(k),ensure_ascii=False))+'</td><td data-label="变更后">'+e(json.dumps(after.get(k),ensure_ascii=False))+'</td></tr>')
         diff_view=scroll_table(['设置项','当前','变更后'],diff,'无配置差异',label='待确认变更') if diff else '<p>操作：<strong>'+e(op_label(v['operation']))+'</strong></p>'
@@ -750,6 +758,9 @@ def install_web(mcp,s,p,oauth,base,management=None):
                 return RedirectResponse(task_url(f["id"],back_params(f.get("back","/"))),303)
             if op=="settings":
                 values=dict(**{k:int(f[k]) for k in ("concurrency","daily_limit","timeout","log_retention_days")},**{**read_exec(f),"effort":f.get("effort","")})
+                # Preserve an already-rendered legacy form without the new
+                # field; current forms validate the owner's new value.
+                if "git_change_limit" in f:values["git_change_limit"]=int(f["git_change_limit"])
                 desired="paused" in f
                 # A form that did not intentionally change the pause control
                 # must not implicitly resume a queue or overwrite a newer pause.

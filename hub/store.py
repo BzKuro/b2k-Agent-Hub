@@ -15,15 +15,15 @@ from . import VERSION
 from .maintenance import expire_catalog
 from . import management as mg
 from .control_space import ControlSpace
+from .result_wire import WireBlob,BytesBlob
 from .options import DEFAULTS, validate, options, usage, clean_catalog, MODEL
 
+from .limits import MAX_FILE, MAX_TOTAL, MAX_FILES, MAX_GIT_CHANGES, validate_git_change_limit
+
 TERMINAL = {"succeeded", "failed", "cancelled", "interrupted"}
-MAX_FILE = 8 * 1024 * 1024
-MAX_TOTAL = 16 * 1024 * 1024
-MAX_FILES = 32
 ID_RE = re.compile(r"^[0-9a-f]{32}$")
 SETTINGS = {"concurrency": 1, "daily_limit": 12, "timeout": 1800, "paused": False,
-            "log_retention_days": 14, **DEFAULTS, "catalog": [], "enabled_models": [], "model_policy": False, "catalog_job": {}}
+            "log_retention_days": 14, "git_change_limit": MAX_GIT_CHANGES, **DEFAULTS, "catalog": [], "enabled_models": [], "model_policy": False, "catalog_job": {}}
 def now(): return int(time.time())
 def uid(): return uuid.uuid4().hex
 def safe_name(value):
@@ -50,7 +50,10 @@ def digest(data): return hashlib.sha256(data).hexdigest()
 def json_digest(value):
     h=hashlib.sha256()
     for chunk in json.JSONEncoder(sort_keys=True,ensure_ascii=True,separators=(",",":"),allow_nan=False).iterencode(value):
-        h.update(chunk.encode("ascii"))
+        # A single Base64 value can be >10 MiB. Hash the exact same canonical
+        # bytes without constructing another equally large encoded bytes object.
+        for start in range(0,len(chunk),64*1024):
+            h.update(chunk[start:start+64*1024].encode("ascii"))
     return h.hexdigest()
 REQUEST_ID=re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 DIGEST_RE=re.compile(r"^[0-9a-f]{64}$")
@@ -111,7 +114,7 @@ class Store:
               expires INTEGER NOT NULL,PRIMARY KEY(kind,key));
             """)
             # Idempotent, additive migrations. Existing tasks, artifacts, tokens and OAuth survive.
-            for table, columns in {"tasks":{"options":"TEXT NOT NULL DEFAULT '{}'", "handoff":"TEXT NOT NULL DEFAULT ''", "usage":"TEXT NOT NULL DEFAULT '{}'", "delivery_repo":"TEXT NOT NULL DEFAULT ''", "delivery_branch":"TEXT NOT NULL DEFAULT ''", "delivery_commit":"TEXT NOT NULL DEFAULT ''", "delivery_base":"TEXT NOT NULL DEFAULT ''"},
+            for table, columns in {"tasks":{"options":"TEXT NOT NULL DEFAULT '{}'", "handoff":"TEXT NOT NULL DEFAULT ''", "usage":"TEXT NOT NULL DEFAULT '{}'", "delivery_repo":"TEXT NOT NULL DEFAULT ''", "delivery_branch":"TEXT NOT NULL DEFAULT ''", "delivery_commit":"TEXT NOT NULL DEFAULT ''", "delivery_base":"TEXT NOT NULL DEFAULT ''", "git_change_limit":"INTEGER NOT NULL DEFAULT 32"},
                 "projects":{"options":"TEXT NOT NULL DEFAULT '{}'", "enabled":"INTEGER NOT NULL DEFAULT 1", "last_check":"TEXT NOT NULL DEFAULT '{}'"}}.items():
                 existing={r["name"] for r in c.execute("PRAGMA table_info("+table+")")}
                 for name,definition in columns.items():
@@ -233,8 +236,23 @@ class Store:
         if kind not in ("input","output"): raise ValueError("Invalid file kind")
         name=safe_name(name)
         if len(data)>MAX_FILE: raise ValueError("File exceeds 8 MiB")
-        return c.execute("INSERT INTO files VALUES(?,?,?,?,?,?,?)",
-            (uid(),task_id,kind,name,data,len(data),digest(data)))
+        size=len(data)
+        sha=data.sha256 if isinstance(data,WireBlob) else digest(data)
+        row=c.execute("INSERT INTO files VALUES(?,?,?,?,zeroblob(?),?,?)",
+            (uid(),task_id,kind,name,size,size,sha))
+        # Incremental blob I/O avoids SQLite binding an extra large copy.
+        # It remains inside the same artifact/terminal/receipt transaction.
+        if size:
+            parts=data.chunks() if isinstance(data,WireBlob) else (data[i:i+65536] for i in range(0,size,65536))
+            h=hashlib.sha256()
+            count=0
+            with c.blobopen("files","data",row.lastrowid) as blob:
+                for part in parts:
+                    blob.write(part)
+                    h.update(part)
+                    count+=len(part)
+            if count!=size or h.hexdigest()!=sha:raise ValueError("Result file changed")
+        return row
     def _files(self,c,task_id,kind):
         return [dict(r) for r in c.execute("SELECT id,name,size,sha256 FROM files WHERE task_id=? AND kind=? ORDER BY name",(task_id,kind))]
     @staticmethod
@@ -304,9 +322,14 @@ class Store:
                 if size>MAX_TOTAL:raise ValueError("Input exceeds 16 MiB")
                 refs[r["name"]]=aid
             check_files({**files, **dict.fromkeys(refs,b"")})
-            c.execute("""INSERT INTO tasks(id,title,instruction,mode,executor,origin,parent_id,project_id,status,created,timeout,options,handoff)
-                         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                      (task_id,title,instruction,mode,executor,origin,parent_id,project_id,"queued",now(),self.settings(c)["timeout"],json.dumps(opts),handoff[:6000]))
+            # Freeze the owner's Git limit at submission, independent from
+            # model options and ordinary artifact count. Legacy rows default
+            # to 32 through the additive column migration.
+            task_settings=self.settings(c)
+            git_limit=validate_git_change_limit(task_settings["git_change_limit"])
+            c.execute("""INSERT INTO tasks(id,title,instruction,mode,executor,origin,parent_id,project_id,status,created,timeout,options,handoff,git_change_limit)
+                         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                      (task_id,title,instruction,mode,executor,origin,parent_id,project_id,"queued",now(),task_settings["timeout"],json.dumps(opts),handoff[:6000],git_limit))
             c.execute("INSERT INTO task_policy_snapshots VALUES(?,?,?,?)",(task_id,opts["model"],self._catalog_fingerprint(self.settings(c),opts["model"]),"submission"))
             for name,data in files.items(): self._file(c,task_id,"input",name,data)
             for aid in refs.values():
@@ -318,7 +341,7 @@ class Store:
     def get(self,task_id,log=False):
         with self.db() as c:
             d=self._task(c,task_id)
-            for k in ("lease","lease_until","instruction","handoff"): d.pop(k,None)
+            for k in ("lease","lease_until","instruction","handoff","git_change_limit"): d.pop(k,None)
             for k in ("options","usage"):d[k]=json.loads(d[k])
             if not log: d.pop("log",None)
             else: d["log"]=d["log"][-16000:]
@@ -395,7 +418,7 @@ class Store:
             except FileNotFoundError:return 0
         return {"db_bytes":size(self.path)+size(Path(str(self.path)+"-wal")),"files":files}
 
-    def claim(self,worker,version="",info="",worker_version=""):
+    def claim(self,worker,version="",info="",worker_version="",*,stream_files=False):
         worker=bounded(worker,100,"Worker")
         with self.db() as c:
             if mg.admission(c)["mode"]!="open":return None
@@ -423,7 +446,7 @@ class Store:
                       (t,lease,t+180,worker,json.dumps(opts),r["id"]))
             self._event(c,"task.started",r["id"],{"worker":worker})
             task=dict(r);task.update(lease=lease,**opts,started=t,worker=worker,status="running")
-            task["files"]=[{"name":f["name"],"base64":base64.b64encode(f["data"]).decode()}
+            task["files"]=[{"name":f["name"],"base64":BytesBlob(f["data"]) if stream_files else base64.b64encode(f["data"]).decode()}
                 for f in c.execute("SELECT name,data FROM files WHERE task_id=? AND kind='input'",(r["id"],))]
             for k in ("log","summary","error","review_note"):task.pop(k,None)
             return task

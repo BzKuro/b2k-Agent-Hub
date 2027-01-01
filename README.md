@@ -26,7 +26,7 @@ Worker (WorkBuddy Code CLI)
 
 ## 快速开始
 
-要求：Debian / Ubuntu、Docker Engine、Compose v2、Git、OpenSSL、Python 3。推荐 1 核 / 2 GiB RAM / 30 GB 磁盘，默认单并发。
+要求：Debian / Ubuntu、Docker Engine、Compose v2、Git、OpenSSL、Python 3。推荐 1 核 / 2 GiB RAM / 30 GB 磁盘；新装按内存选择轻量或标准资源档，默认单并发。
 
 新安装：
 
@@ -36,7 +36,7 @@ cd b2k-Agent-Hub
 bash install.sh
 ```
 
-安装时填写 HTTPS 域名，通过 1Panel / Nginx 等反向代理接入。Hub 后台端口仅绑定本机回环。反代、旧安装迁移及备份见[部署与运维](docs/operations.md)。管理员密码由安装器生成。
+安装时填写 HTTPS 域名；需要指定资源档时，可用 `bash install.sh --resource-profile light`（默认 auto）。通过 1Panel / Nginx 等反向代理接入。Hub 后台端口仅绑定本机回环。反代、旧安装迁移及备份见[部署与运维](docs/operations.md)。管理员密码由安装器生成。
 
 在安装目录使用官方 CLI 登录 WorkBuddy：
 

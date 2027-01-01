@@ -207,6 +207,7 @@ fi
 
 
 def init_install_checkout(home):
+    shutil.copyfile(ROOT/"hub/resources.py",home/"hub/resources.py")
     shutil.copyfile(ROOT/".gitignore",home/".gitignore")
     with (home/".gitignore").open("a") as f:f.write("\ndocker.log\n")
     subprocess.run(["git","init","-q"],cwd=home,check=True)
@@ -259,7 +260,7 @@ class CLIPinTests(unittest.TestCase):
             start=installer.index("CLI_OVERRIDE=")
             end=installer.index("\n\n}",start)
             resolver='get_env(){ sed -n "s/^$1=//p" .env | tail -n 1; }\nfail(){ echo "$*" >&2; exit 1; }\nOPERATION=auto\n'+installer[start:end]+'\nprintf "%s" "$cli_version"'
-            for member in ("admin_protocol.py","options.py"):
+            for member in ("admin_protocol.py","options.py","limits.py"):
                 shutil.copyfile(ROOT/"hub"/member,home/"hub"/member)
             resolver_env=dict(env,PYTHONPATH=str(ROOT))
             pinned=subprocess.run(["bash","-c",resolver],cwd=home,env=resolver_env,capture_output=True,text=True,timeout=15)
@@ -487,6 +488,9 @@ exit 0
             binpath=root/'bin';binpath.mkdir()
             docker=binpath/'docker';docker.write_text("""#!/bin/sh
 echo "$*" >> "$CALLS"
+if [ -n "${HUB_MEMORY:-}${WORKER_MEMORY:-}${WORKSPACE_SIZE:-}${WORKER_SLOTS:-}${RESOURCE_PROFILE:-}" ]; then
+  echo RESOURCE_OVERRIDE_LEAK >> "$CALLS"
+fi
 if [ "$1" = ps ] && [ "${UNKNOWN_CONTAINER:-0}" = 1 ]; then echo aaaaaaaaaaaa; fi
 if [ "$2" = build ] && [ "${FAIL_BUILD:-0}" = 1 ]; then exit 9; fi
 if [ "$2" = exec ] && [ "$4" = worker ]; then echo local-worker; fi
@@ -494,15 +498,27 @@ exit 0
 """);docker.chmod(0o755)
             chown=binpath/'chown';chown.write_text('#!/bin/sh\nexit 0\n');chown.chmod(0o755)
             calls=root/'calls';env=dict(os.environ,PATH=str(binpath)+':'+os.environ['PATH'],INSTALL_DIR=str(home),CALLS=str(calls))
-            for k in ('HUB_BASE_URL','HUB_PORT','ENABLE_CADDY','CODEBUDDY_VERSION'):env.pop(k,None)
+            for k in ('HUB_BASE_URL','HUB_PORT','ENABLE_CADDY','CODEBUDDY_VERSION','RESOURCE_PROFILE'):env.pop(k,None)
             def run(*args,**extra):
                 return subprocess.run(['bash',str(ROOT/'install.sh'),*args],cwd=home,env=dict(env,**extra),capture_output=True,text=True,timeout=15)
-            first=run('--https',HUB_BASE_URL='https://Example.Invalid:8443',HUB_PORT='18888',FAIL_BUILD='1')
+            self.assertNotEqual(run('--resource-profile','invalid',HUB_BASE_URL='https://Example.Invalid:8443').returncode,0)
+            self.assertFalse((home/'.env').exists())
+            first=run('--https','--resource-profile','light',HUB_BASE_URL='https://Example.Invalid:8443',HUB_PORT='18888',FAIL_BUILD='1',
+                      HUB_MEMORY='128m',WORKER_MEMORY='896m',WORKSPACE_SIZE='64m',WORKER_SLOTS='4')
             self.assertNotEqual(first.returncode,0)
             marker=home/'.agent-hub-install.new';self.assertEqual(marker.stat().st_mode&0o777,0o600)
             raw=(home/'.env').read_bytes();m=json.loads(marker.read_text())
             self.assertEqual(m['sha256'],hashlib.sha256(raw).hexdigest())
             self.assertEqual(m['config']['url'],'https://example.invalid:8443')
+            self.assertEqual(m['resource_request'],'light')
+            self.assertIn(b'RESOURCE_PROFILE=light',raw)
+            self.assertIn(b'HUB_MEMORY=256m',raw)
+            self.assertIn(b'WORKER_MEMORY=640m',raw)
+            self.assertIn(b'WORKSPACE_SIZE=192m',raw)
+            self.assertIn(b'WORKER_SLOTS=2',raw)
+            self.assertNotIn('RESOURCE_OVERRIDE_LEAK',calls.read_text())
+            self.assertNotEqual(run('--resource-profile','standard').returncode,0)
+            self.assertEqual((home/'.env').read_bytes(),raw)
             self.assertNotIn('ADMIN_PASSWORD',marker.read_text())
             self.assertNotEqual(run(HUB_PORT='18889').returncode,0)
             self.assertNotEqual(run(UNKNOWN_CONTAINER='1').returncode,0)
@@ -532,8 +548,8 @@ exit 0
             binpath=root/'bin';binpath.mkdir();docker=binpath/'docker'
             docker.write_text('#!/bin/sh\necho "$*" >> "$CALLS"\nexit 0\n');docker.chmod(0o755)
             calls=root/'calls';env=dict(os.environ,PATH=str(binpath)+':'+os.environ['PATH'],CALLS=str(calls),INSTALL_DIR=str(home))
-            for k in ('HUB_BASE_URL','HUB_PORT','ENABLE_CADDY','CODEBUDDY_VERSION'):env.pop(k,None)
-            for bad in ({'HUB_PORT':'0'},{'HUB_BASE_URL':'https://-bad.invalid'},
+            for k in ('HUB_BASE_URL','HUB_PORT','ENABLE_CADDY','CODEBUDDY_VERSION','RESOURCE_PROFILE'):env.pop(k,None)
+            for bad in ({'RESOURCE_PROFILE':'light'},{'HUB_PORT':'0'},{'HUB_BASE_URL':'https://-bad.invalid'},
                         {'HUB_BASE_URL':'https://good.invalid:65536'},{'HUB_BASE_URL':'https://999.1.1.1'},
                         {'ENABLE_CADDY':'invalid'},{'ENABLE_CADDY':'1','HUB_BASE_URL':'https://good.invalid:8443'},{'CODEBUDDY_VERSION':'2.191.8'}):
                 calls.write_text('')
@@ -806,3 +822,22 @@ class ReleaseTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class ResourceProfiles(unittest.TestCase):
+    def test_fresh_profiles_and_actual_memory_detection(self):
+        from hub.resources import fresh_profile,memory_mib,deployment_settings
+        light=fresh_profile(1024);standard=fresh_profile(2048)
+        self.assertEqual((light["RESOURCE_PROFILE"],light["HUB_MEMORY"],light["WORKER_MEMORY"],light["WORKSPACE_SIZE"]),("light","256m","640m","192m"))
+        self.assertEqual((standard["RESOURCE_PROFILE"],standard["WORKER_MEMORY"],standard["WORKSPACE_SIZE"]),("standard","896m","256m"))
+        self.assertEqual((light["WORKER_SLOTS"],standard["WORKER_SLOTS"]),("2","2"))
+        self.assertEqual(fresh_profile(2048,selection="light")["RESOURCE_PROFILE"],"light")
+        with self.assertRaises(ValueError):fresh_profile(1024,selection="standard")
+        with self.assertRaises(ValueError):fresh_profile(2048,selection="garbled")
+        with tempfile.TemporaryDirectory() as d:
+            info=pathlib.Path(d)/"meminfo";limit=pathlib.Path(d)/"memory.max"
+            info.write_text("MemTotal: 2097152 kB\\n");limit.write_text("1073741824")
+            self.assertEqual(memory_mib(info,limit),1024)
+            limit.write_text("max")
+            self.assertEqual(memory_mib(info,limit),2048)
+        self.assertEqual(deployment_settings({"RESOURCE_PROFILE":"custom","WORKER_SLOTS":"4"})["slots"],4)
+        self.assertEqual(deployment_settings({"WORKER_SLOTS":"garbled"})["slots"],1)

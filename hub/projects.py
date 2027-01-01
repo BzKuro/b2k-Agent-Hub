@@ -1,13 +1,30 @@
 """Project registry and GitHub Git Data API. No repository credential reaches workers."""
-import base64,json,re
+import base64,json,re,hashlib
+from .result_wire import WireBlob,BytesBlob,canonical_parts
 from urllib.parse import quote
 import httpx
 from .store import safe_name, uid, MAX_TOTAL, MAX_FILES, MAX_FILE, check_files, now
 from .options import options
+from .limits import LEGACY_GIT_CHANGES,validate_git_change_limit
 import time
 
 REPO=re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 BRANCH=re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,100}$")
+GIT_SHA=re.compile(r"[0-9a-f]{40}")
+ARCHIVE_CHUNK=64*1024
+
+def encode_archive(chunks):
+    """Keep only encoded chunks; never retain the whole raw archive as well."""
+    encoded=[];remaining=b"";total=0
+    for chunk in chunks:
+        if len(chunk)>MAX_TOTAL-total:raise ProjectError("Repository archive exceeds 16 MiB")
+        total+=len(chunk)
+        block=remaining+chunk
+        n=len(block)//3*3
+        if n:encoded.append(base64.b64encode(block[:n]).decode("ascii"))
+        remaining=block[n:]
+    if remaining:encoded.append(base64.b64encode(remaining).decode("ascii"))
+    return "".join(encoded)
 def valid_branch(s):
     return bool(BRANCH.fullmatch(s) and ".." not in s and "//" not in s and not s.endswith(("/",".",".lock")))
 def protected_path(name):
@@ -71,8 +88,8 @@ class Projects:
         try:
             with self.client(p) as c:
                 self.api(c,"GET",f"/repos/{p['repo']}")
-                commit=self.api(c,"GET",f"/repos/{p['repo']}/commits/{quote(p['branch'],safe='')}")
-            result={"ok":True,"message":"Repository and branch readable; write/PR permissions not proven","sha":commit["sha"][:12]}
+                sha=self.branch_sha(c,p["repo"],p["branch"])
+            result={"ok":True,"message":"Repository and branch readable; write/PR permissions not proven","sha":sha[:12]}
         except Exception as exc:result={"ok":False,"message":project_error(exc)}
         result["time"]=int(time.time())
         with self.s.db(True) as c:
@@ -84,6 +101,16 @@ class Projects:
         r=c.request(method,path,**kwargs)
         if not r.is_success:raise ProjectError(f"GitHub {method} returned HTTP {r.status_code}")
         return r.json()
+    def branch_sha(self,c,repo,branch):
+        # The ordinary commits endpoint includes large, unnecessary diffs.
+        # Resolve an exact Git ref, not a prefix-match list, then pin its SHA.
+        ref=self.api(c,"GET",f"/repos/{repo}/git/ref/heads/{quote(branch,safe='/')}")
+        if not isinstance(ref,dict) or ref.get("ref")!="refs/heads/"+branch:
+            raise ProjectError("GitHub branch reference mismatch")
+        obj=ref.get("object")
+        if not isinstance(obj,dict) or obj.get("type")!="commit" or not isinstance(obj.get("sha"),str) or not GIT_SHA.fullmatch(obj["sha"]):
+            raise ProjectError("Invalid GitHub commit reference")
+        return obj["sha"]
     def draft_parent(self,task,p,c):
         if not task.get("parent_id"):return None
         with self.s.db() as conn:parent=self.s._task(conn,task["parent_id"])
@@ -95,14 +122,18 @@ class Projects:
         if pr.get("state")!="open" or not pr.get("draft") or pr.get("head",{}).get("ref")!=parent["delivery_branch"] or pr.get("head",{}).get("sha")!=parent["delivery_commit"] or pr.get("base",{}).get("ref")!=p["branch"] or (pr.get("head",{}).get("repo") or {}).get("full_name","").lower()!=p["repo"].lower():
             raise ProjectError("Draft PR changed, closed, merged, or marked ready; review before continuing")
         return parent
-    def prepare(self,task):
+    def prepare(self,task,*,stream_archive=False):
         p=self.get(task["project_id"]); repo=p["repo"];branch=p["branch"]
         with self.client(p) as c:
             parent=self.draft_parent(task,p,c)
             if parent:branch=parent["delivery_branch"]
-            commit=self.api(c,"GET",f"/repos/{repo}/commits/{quote(branch,safe='')}")
-            if parent and commit["sha"]!=parent["delivery_commit"]:raise ProjectError("Draft head changed since delivery")
-            sha=commit["sha"];tree=commit["commit"]["tree"]["sha"]
+            sha=self.branch_sha(c,repo,branch)
+            if parent and sha!=parent["delivery_commit"]:raise ProjectError("Draft head changed since delivery")
+            commit=self.api(c,"GET",f"/repos/{repo}/git/commits/{sha}")
+            if not isinstance(commit,dict) or commit.get("sha")!=sha:
+                raise ProjectError("GitHub commit identity mismatch")
+            tree=commit.get("tree",{}).get("sha") if isinstance(commit.get("tree"),dict) else None
+            if not isinstance(tree,str) or not GIT_SHA.fullmatch(tree):raise ProjectError("Invalid GitHub tree identity")
             # GitHub issues a signed temporary codeload URL; never forward token to another host.
             r=c.get(f"/repos/{repo}/tarball/{sha}")
             if r.status_code not in (302,307):raise ProjectError(f"GitHub archive HTTP {r.status_code}")
@@ -110,19 +141,22 @@ class Projects:
             from urllib.parse import urlsplit
             u=urlsplit(url)
             if u.scheme!="https" or u.netloc!="codeload.github.com":raise ProjectError("Unexpected archive host")
-            data=bytearray()
             with httpx.stream("GET",url,timeout=20,follow_redirects=False) as ar:
                 ar.raise_for_status()
-                for chunk in ar.iter_bytes():
-                    data.extend(chunk)
-                    if len(data)>MAX_TOTAL:raise ProjectError("Repository archive exceeds 16 MiB")
+                if stream_archive:
+                    raw=bytearray()
+                    for chunk in ar.iter_bytes(chunk_size=ARCHIVE_CHUNK):
+                        if len(chunk)>MAX_TOTAL-len(raw):raise ProjectError("Repository archive exceeds 16 MiB")
+                        raw.extend(chunk)
+                    data=BytesBlob(raw)
+                else:data=encode_archive(ar.iter_bytes(chunk_size=ARCHIVE_CHUNK))
         with self.s.db(True,kind='delivery') as conn:
             if self.s._lease(conn,task["id"],task["lease"],task["worker"])["cancel"]:
                 raise ProjectError("Cancelled before dispatch")
             conn.execute("UPDATE tasks SET base_commit=? WHERE id=?",(sha,task["id"]))
             conn.execute("UPDATE tasks SET lease_until=strftime('%s','now')+90 WHERE id=?",(task["id"],))
         return {"repo":repo,"branch":branch,"sha":sha,"tree":tree,"rules":p["rules"],
-                "archive":base64.b64encode(data).decode(),"knowledge_enabled":bool(p["knowledge_bank"])}
+                "archive":data,"knowledge_enabled":bool(p["knowledge_bank"])}
     def finish(self, task_id, lease, worker, changes, **result):
         """Reserve one publication, then store delivery and final state together."""
         check_files(result.get("artifacts") or {})
@@ -153,7 +187,8 @@ class Projects:
     def _publish(self,t,changes,summary):
         task_id=t["id"]
         if not t["project_id"] or not t["base_commit"]:raise ProjectError("Not a prepared project")
-        if not isinstance(changes,list) or len(changes)>MAX_FILES:raise ProjectError("Invalid change list")
+        limit=validate_git_change_limit(t.get("git_change_limit",LEGACY_GIT_CHANGES))
+        if not isinstance(changes,list) or len(changes)>limit:raise ProjectError("Invalid change list")
         p=self.get(t["project_id"]);repo=p["repo"];base=t["base_commit"];branch="agent-hub/"+task_id
         def validate_changes():
             total=0;seen=set()
@@ -162,11 +197,24 @@ class Projects:
                 if name in seen or protected_path(name):raise ProjectError("Protected or duplicate path: "+name)
                 seen.add(name)
                 if x.get("delete") is True:yield {"path":name,"mode":"100644","type":"blob","sha":None};continue
-                data=base64.b64decode(x["base64"],validate=True);total+=len(data)
-                if len(data)>MAX_FILE or total>MAX_TOTAL:raise ProjectError("Change size limit")
+                encoded=x["base64"]
+                if isinstance(encoded,WireBlob):
+                    size=len(encoded)
+                else:
+                    if not isinstance(encoded,str) or len(encoded)>4*((MAX_FILE+2)//3):
+                        raise ProjectError("Change size limit")
+                    data=base64.b64decode(encoded,validate=True)
+                    size=len(data)
+                    # Preserve exact old noncanonical padding while retaining
+                    # the original canonical string instead of a second copy.
+                    canonical=base64.b64encode(data).decode("ascii")
+                    if canonical!=encoded:encoded=canonical
+                    del canonical,data
+                total+=size
+                if size>MAX_FILE or total>MAX_TOTAL:raise ProjectError("Change size limit")
                 mode=x.get("mode","100644")
                 if mode not in ("100644","100755"):raise ProjectError("Unsupported file mode")
-                yield name,mode,data
+                yield name,mode,encoded
         validated=list(validate_changes())
         if not validated and not t["parent_id"]:return {}
         with self.client(p) as c:
@@ -180,9 +228,27 @@ class Projects:
                 commit=self.api(c,"GET",f"/repos/{repo}/git/commits/{base}");tree=[]
                 for x in validated:
                     if isinstance(x,dict):tree.append(x);continue
-                    name,mode,data=x
-                    blob=self.api(c,"POST",f"/repos/{repo}/git/blobs",json={"content":base64.b64encode(data).decode(),"encoding":"base64"})
+                    name,mode,encoded=x
+                    path=f"/repos/{repo}/git/blobs"
+                    if isinstance(encoded,WireBlob):
+                        # Validate again before the external side effect, then
+                        # stream the GitHub JSON B64 body with exact length.
+                        h=hashlib.sha256();size=0
+                        for data in encoded.chunks():h.update(data);size+=len(data)
+                        if size!=len(encoded) or h.hexdigest()!=encoded.sha256:
+                            raise ProjectError("Result spool bytes changed")
+                        prefix=b'{"content":';suffix=b',"encoding":"base64"}'
+                        def payload(value=encoded):
+                            yield prefix
+                            yield from canonical_parts(value)
+                            yield suffix
+                        length=len(prefix)+2+4*((size+2)//3)+len(suffix)
+                        blob=self.api(c,"POST",path,content=payload(),headers={
+                            "Content-Type":"application/json","Content-Length":str(length)})
+                    else:
+                        blob=self.api(c,"POST",path,json={"content":encoded,"encoding":"base64"})
                     tree.append({"path":name,"mode":mode,"type":"blob","sha":blob["sha"]})
+                    del encoded
                 tree_sha=self.api(c,"POST",f"/repos/{repo}/git/trees",json={"base_tree":commit["tree"]["sha"],"tree":tree})["sha"]
                 sha=self.api(c,"POST",f"/repos/{repo}/git/commits",json={"message":"Agent Hub: "+t["title"][:100],"tree":tree_sha,"parents":[base]})["sha"]
                 if parent:

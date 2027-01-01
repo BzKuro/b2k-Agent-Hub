@@ -10,6 +10,8 @@ INGRESS=0
 EXTERNAL=0
 PROXY_MIGRATED=0
 LEGACY_CADDY=0
+PROFILE_REQUEST=${RESOURCE_PROFILE:-}
+PROFILE_FLAG=0
 while (( $# )); do
   case "$1" in
     --setup) echo "Public HTTP setup mode was removed. Configure an external HTTPS origin." >&2; exit 1 ;;
@@ -25,11 +27,14 @@ while (( $# )); do
     --recover)
       [[ -z "$OPERATION" ]] || { echo "Only one maintenance operation is allowed."; exit 1; }
       OPERATION=recover; shift ;;
+    --resource-profile)
+      [[ $PROFILE_FLAG == 0 && "${2:-}" =~ ^(auto|light|standard)$ && ( -z "$PROFILE_REQUEST" || "$PROFILE_REQUEST" == "$2" ) ]] || { echo "Use --resource-profile auto|light|standard for a new installation." >&2; exit 1; }
+      PROFILE_REQUEST=$2; PROFILE_FLAG=1; shift 2 ;;
     --confirm-ingress-blocked) INGRESS=1; shift ;;
     --confirm-external-credentials) EXTERNAL=1; shift ;;
     --confirm-external-https) PROXY_MIGRATED=1; shift ;;
     --help|-h)
-      echo "Usage: bash install.sh [--https]"
+      echo "Usage: bash install.sh [--https] [--resource-profile auto|light|standard]"
       echo "Existing modern DB: --upgrade-auto --confirm-ingress-blocked [--https]"
       echo "Existing DB: --upgrade /absolute/final-sealed.tar.gz --confirm-ingress-blocked"
       echo "Prepared historical restore: --recover --confirm-ingress-blocked --confirm-external-credentials"
@@ -38,6 +43,10 @@ while (( $# )); do
     *) echo "Unknown option: $1"; exit 1 ;;
   esac
 done
+[[ -z "$PROFILE_REQUEST" || "$PROFILE_REQUEST" =~ ^(auto|light|standard)$ ]] || { echo "Resource profile must be auto, light or standard." >&2; exit 1; }
+# The selected or already persisted .env is authoritative. Stale resource
+# exports must not change a deployment after its exact configuration was saved.
+unset RESOURCE_PROFILE HUB_MEMORY WORKER_MEMORY WORKSPACE_SIZE WORKER_SLOTS
 [[ -z "${ENABLE_CADDY:-}" || "$ENABLE_CADDY" == 0 ]] || { echo "Bundled Caddy was removed; configure external HTTPS." >&2; exit 1; }
 command -v docker >/dev/null && docker compose version >/dev/null 2>&1 || { echo "请先安装 Docker Engine 和 Compose v2（兼容 1Panel）。"; exit 1; }
 command -v git >/dev/null && command -v openssl >/dev/null && command -v python3 >/dev/null || { echo "请先安装 git、openssl 和 Python 3。"; exit 1; }
@@ -138,7 +147,7 @@ prove_candidate_packages(){
   candidate=$(python3 -c "$PACKAGE_SHA_CODE" hub requirements.txt) || return 1
   actual=$(docker run --rm --network none --read-only --entrypoint python "$hi" -c "$PACKAGE_SHA_CODE" hub requirements.txt) || return 1
   [[ "$candidate" == "$actual" ]] || return 1
-  local paths=(worker hub/__init__.py hub/options.py hub/usage.py hub/admin_protocol.py)
+  local paths=(worker hub/__init__.py hub/options.py hub/usage.py hub/admin_protocol.py hub/limits.py hub/result_wire.py)
   candidate=$(python3 -c "$PACKAGE_SHA_CODE" "${paths[@]}") || return 1
   actual=$(docker run --rm --network none --read-only --entrypoint python3 "$wi" -c "$PACKAGE_SHA_CODE" "${paths[@]}") || return 1
   [[ "$candidate" == "$actual" ]]
@@ -173,6 +182,9 @@ if [[ ! -e data/hub/hub.sqlite3 && ! -L data/hub/hub.sqlite3 ]]; then
   FRESH=1
 elif [[ -z "$OPERATION" || "$INGRESS" != 1 ]]; then
   fail "Existing installation: isolate all ingress and use --upgrade-auto, --upgrade or --recover. No changes made."
+fi
+if [[ $FRESH == 0 && -n "${PROFILE_REQUEST:-}" ]]; then
+  fail "Resource profile selection is for new installations only; existing deployment values are preserved."
 fi
 resolve_config(){
 PORT="${HUB_PORT:-8765}"
@@ -450,10 +462,11 @@ if (( FRESH )); then
   rooted=$(docker ps -aq --filter "label=com.docker.compose.project.working_dir=$(pwd)")
   [[ -z "$known" && -z "$rooted" ]] || fail "Fresh retry refuses existing containers; inspect offline"
   FRESH_TREE=$(source_digest)
-  python3 - "$FRESH_MARKER" "$FRESH_STAGE" "$FRESH_TREE" "$FINAL_CONFIG" "$project" "$FRESH_RESUME" <<'PYCODE'
+  python3 - "$FRESH_MARKER" "$FRESH_STAGE" "$FRESH_TREE" "$FINAL_CONFIG" "$project" "$FRESH_RESUME" "$PROFILE_REQUEST" <<'PYCODE'
 import hashlib,json,os,stat,sys,secrets
 from pathlib import Path
-marker,stage=map(Path,sys.argv[1:3]);tree,cfg,project,resume=sys.argv[3:];cfg=json.loads(cfg)
+from hub.resources import fresh_profile,memory_mib
+marker,stage=map(Path,sys.argv[1:3]);tree,cfg,project,resume,profile_request=sys.argv[3:];cfg=json.loads(cfg)
 env=Path('.env');data=Path('data')
 def sync():
     fd=os.open('.',os.O_RDONLY|os.O_DIRECTORY);os.fsync(fd);os.close(fd)
@@ -476,19 +489,26 @@ def create_private(path,raw):
     with os.fdopen(fd,'wb') as f:f.write(raw);f.flush();os.fsync(f.fileno())
 if resume=='0':
     if any(p.exists() or p.is_symlink() for p in (marker,stage,env,data)):raise SystemExit('Existing fresh footprint refused')
+    profile_request=profile_request or 'auto'
+    visible=memory_mib()
+    try:resources=fresh_profile(visible,selection=profile_request)
+    except ValueError as exc:raise SystemExit(str(exc)) from None
+    if visible is None or visible<1024:
+        print('Warning: less than 1 GiB visible RAM or unavailable memory detection; verify capacity before running heavy tasks.',file=sys.stderr)
     body=dict(HUB_BASE_URL=cfg['url'],HUB_MODE=cfg['mode'],HUB_BIND=cfg['bind'],
               ADMIN_PASSWORD=secrets.token_hex(24),WORKER_TOKEN=secrets.token_hex(32),HUB_PORT=cfg['port'],
-              WORKER_SLOTS='1',HUB_MEMORY='256m',WORKER_MEMORY='896m',WORKSPACE_SIZE='192m',
-              CODEBUDDY_VERSION=cfg['cli'],HINDSIGHT_MCP_URL='',HINDSIGHT_TOKEN='')
+              **resources,CODEBUDDY_VERSION=cfg['cli'],HINDSIGHT_MCP_URL='',HINDSIGHT_TOKEN='')
     raw=''.join(f'{k}={v}\n' for k,v in body.items()).encode()
     create_private(stage,raw)
-    create_private(marker,json.dumps(dict(tree=tree,config=cfg,project=project,sha256=hashlib.sha256(raw).hexdigest()),sort_keys=True).encode())
+    create_private(marker,json.dumps(dict(tree=tree,config=cfg,project=project,resource_request=profile_request,sha256=hashlib.sha256(raw).hexdigest()),sort_keys=True).encode())
     sync()
 else:
     m=json.loads(private_read(marker))
-    if (set(m)!=set(('tree','config','project','sha256')) or
-        (m['tree'],m['config'],m['project'])!=(tree,cfg,project)):
-        raise SystemExit('Fresh retry source or configuration differs')
+    if (set(m)!=set(('tree','config','project','resource_request','sha256')) or
+        (m['tree'],m['config'],m['project'])!=(tree,cfg,project) or
+        m['resource_request'] not in ('auto','light','standard') or
+        profile_request and profile_request!=m['resource_request']):
+        raise SystemExit('Fresh retry source, configuration or resource profile differs')
     if not (stage.exists() or env.exists()):raise SystemExit('Fresh retry missing exact configuration')
     if (env.exists() or env.is_symlink()) and not stage.exists() and env.lstat().st_nlink!=1:
         raise SystemExit('Unsafe fresh configuration hardlink')

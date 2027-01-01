@@ -278,7 +278,7 @@ def _risk(operation,payload,s):
     if operation in ("settings.update","queue.configure"):
         for k,v in payload.items():
             if k=="log_retention_days" and v<s[k]:return True
-            if k in ("max_turns","timeout","concurrency","daily_limit") and v>s[k]:return True
+            if k in ("max_turns","timeout","concurrency","daily_limit","git_change_limit") and v>s[k]:return True
             if k in ("context_window","effort","context_mode") and v!=s[k]:return True
     return False
 MANAGEMENT_TOTAL=16*1024*1024
@@ -517,7 +517,7 @@ class Management:
             a=_actor_owner(c,session_key,csrf);st,_=config_values(self.store,c,values);m=meta(c)
             fp=P.fingerprint("owner.config",values);old=self._lookup(c,a,request_id,fp)
             if old:return old
-            risk=_risk("settings.update",{k:v for k,v in values.items() if k in P.SETTINGS_FIELDS or k=="concurrency"},st) or _risk("models.configure",{k:v for k,v in values.items() if k in P.MODEL_FIELDS},st)
+            risk=_risk("settings.update",{k:v for k,v in values.items() if k in P.SETTINGS_FIELDS or k in ("concurrency","git_change_limit")},st) or _risk("models.configure",{k:v for k,v in values.items() if k in P.MODEL_FIELDS},st)
             if risk:return self._propose(c,a,"owner.config",values,request_id,m["revision"])
             _limit(self.store,c);oid=uid();t=now()
             delta=apply_config(self.store,c,values,a["key"],"owner.config")

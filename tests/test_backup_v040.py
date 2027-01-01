@@ -633,6 +633,7 @@ with TestClient(app,base_url=base) as c:
         for rel in ('compose.yaml','hub/server.py','worker/runner.py'):
             p=home/rel;p.parent.mkdir(parents=True,exist_ok=True);p.touch()
         (home/'hub/__init__.py').write_text('VERSION = "0.4.0"\n')
+        shutil.copyfile(ROOT/'hub/resources.py',home/'hub/resources.py')
         shutil.copyfile(ROOT/'.gitignore',home/'.gitignore')
         subprocess.run(['git','init','-q'],cwd=home,check=True)
         subprocess.run(['git','add','.'],cwd=home,check=True)

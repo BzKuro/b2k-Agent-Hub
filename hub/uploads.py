@@ -1,5 +1,6 @@
 """Bound public request bodies and concurrent large MCP uploads."""
 import asyncio
+from .memory import release_heap
 
 from mcp.server.auth.routes import REGISTRATION_PATH, TOKEN_PATH, REVOCATION_PATH
 from starlette.datastructures import Headers
@@ -104,4 +105,7 @@ class UploadGate:
         finally:
             # The SDK retains the body during validation and tool execution.
             if held:
-                self.slot.release()
+                # The SDK has completed the request; release transient parser
+                # and tool heap pages before another large public upload.
+                try:await asyncio.to_thread(release_heap)
+                finally:self.slot.release()
